@@ -11,6 +11,7 @@ import {
   normalizeAccountDailyMinProfitUsd,
   normalizeProfitLockGivebackPct,
   profitLockGateChanged,
+  profitLockKeepsTrading,
   type AccountDailyMinProfitGateState,
 } from './account-daily-min-profit.util';
 
@@ -42,11 +43,17 @@ export class AccountDailyMinProfitService {
     @InjectModel(BrokerAccount.name) private readonly accounts: Model<BrokerAccount>,
   ) {}
 
-  limitsFrom(account: Pick<BrokerAccount, 'dailyMinProfitUsd' | 'dailyMinProfitApproachUsd' | 'dailyProfitLockGivebackPct'>) {
+  limitsFrom(
+    account: Pick<
+      BrokerAccount,
+      'dailyMinProfitUsd' | 'dailyMinProfitApproachUsd' | 'dailyProfitLockGivebackPct' | 'dailyProfitLockKeepTrading'
+    >,
+  ) {
     const minProfitUsd = normalizeAccountDailyMinProfitUsd(account.dailyMinProfitUsd);
     return {
       minProfitUsd,
       givebackPct: normalizeProfitLockGivebackPct(account.dailyProfitLockGivebackPct),
+      keepTrading: profitLockKeepsTrading(account.dailyProfitLockKeepTrading),
       approachBufferUsd: normalizeAccountDailyMinProfitApproachUsd(
         account.dailyMinProfitApproachUsd,
         minProfitUsd,
@@ -64,6 +71,8 @@ export class AccountDailyMinProfitService {
         lockUsd: row.lockUsd,
         lockHit: Boolean(row.lockHit),
         lockHitAt: row.lockHitAt,
+        lockCount: row.lockCount,
+        bankedUsd: row.bankedUsd,
         floorGuardActive: Boolean(row.lockHit),
         stopReason: row.stopReason,
       };
@@ -77,6 +86,7 @@ export class AccountDailyMinProfitService {
     totalPnlUsd: number;
     /** False when the broker's closed-trade history could not be read (journal fallback used). */
     brokerHistory: boolean;
+    openPositions: number;
   }> {
     const dayStart = istPeriodStart('day');
     const [brokerRealized, journalRealized, open] = await Promise.all([
@@ -85,14 +95,17 @@ export class AccountDailyMinProfitService {
       this.brokers.listOpenPositions(ownerId, accountId, { includeAccountSummary: false }),
     ]);
     const realizedUsd = brokerRealized !== null ? brokerRealized : journalRealized;
-    const floatingUsd = round2(
-      open.positions
-        .filter((p) => p.accountId === accountId)
-        .reduce((sum, p) => sum + (p.profit ?? 0), 0),
-    );
+    const mine = open.positions.filter((p) => p.accountId === accountId);
+    const floatingUsd = round2(mine.reduce((sum, p) => sum + (p.profit ?? 0), 0));
     const realized = round2(realizedUsd);
     const totalPnlUsd = round2(realized + floatingUsd);
-    return { realizedUsd: realized, floatingUsd, totalPnlUsd, brokerHistory: brokerRealized !== null };
+    return {
+      realizedUsd: realized,
+      floatingUsd,
+      totalPnlUsd,
+      brokerHistory: brokerRealized !== null,
+      openPositions: mine.length,
+    };
   }
 
   async snapshotOwner(ownerId: string): Promise<AccountDailyMinProfitPnlRow[]> {
@@ -107,7 +120,7 @@ export class AccountDailyMinProfitService {
       const limits = this.limitsFrom(doc);
       const pnl = await this.accountPnlToday(ownerId, accountId);
       const gate = this.gateForAccount(doc, istDay);
-      const { brokerHistory: _history, ...money } = pnl;
+      const { brokerHistory: _history, openPositions: _open, ...money } = pnl;
       out.push({
         accountId,
         istDay,
@@ -135,8 +148,8 @@ export class AccountDailyMinProfitService {
     const istDay = istCalendarDayKey();
     const prior = this.gateForAccount(account, istDay);
 
-    // Day already locked: no P&L needed, just keep the account flat.
-    if (prior.lockHit) {
+    // Day locked for good (keep-trading off): no P&L needed, just keep the account flat.
+    if (prior.lockHit && !limits.keepTrading) {
       await this.closeAllOpen(ownerId, accountId);
       return;
     }
@@ -149,6 +162,7 @@ export class AccountDailyMinProfitService {
       totalPnlUsd: pnl.totalPnlUsd,
       startUsd: limits.minProfitUsd,
       givebackPct: limits.givebackPct,
+      keepTrading: limits.keepTrading,
       gate: prior,
     });
 
@@ -157,8 +171,9 @@ export class AccountDailyMinProfitService {
       await account.save();
     }
     if (evald.shouldCloseAll) {
+      // Keep-trading mode: this is the one close at the hit; the lock has already re-armed and orders stay open.
       this.logger.warn(
-        `Profit lock hit account=${accountId.slice(-6)} P&L=${pnl.totalPnlUsd} lock=${evald.gate.lockUsd} peak=${evald.gate.peakPnlUsd}`,
+        `Profit lock hit account=${accountId.slice(-6)} P&L=${pnl.totalPnlUsd} lock=${evald.gate.lockUsd} peak=${evald.gate.peakPnlUsd}${limits.keepTrading ? ' (keep trading: re-armed)' : ''}`,
       );
       await this.closeAllOpen(ownerId, accountId);
     }

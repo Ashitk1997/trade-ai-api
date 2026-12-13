@@ -141,6 +141,7 @@ Indexes: `{ status, createdAt }` · `{ ownerId, createdAt: -1 }`.
 
 - `brokerAccounts.dailyProfitLockGivebackPct` (default 30). `dailyMinProfitUsd` is now the lock start.
 - `brokerAccounts.dailyMinProfitGate` adds `peakPnlUsd`, `lockUsd`, `lockHit`, `lockHitAt` (per IST day).
+- `brokerAccounts.dailyProfitLockKeepTrading` (default false, opt-in): close once at a lock hit, re-arm at once, never refuse orders. The gate adds `lockCount`, `bankedUsd`.
 
 ## Changed for the loss guard in dollars
 

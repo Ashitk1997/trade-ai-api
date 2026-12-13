@@ -164,6 +164,7 @@ Per MT5 account, IST day, every source (manual, multi, Telegram, Fusion, auto-tr
 - If the broker's closed-trade history cannot be read, the lock does nothing on that tick (it never closes on a guessed P&L).
 - `dailyMinProfitGate` adds `peakPnlUsd`, `lockUsd`, `lockHit`, `lockHitAt`; `floorGuardActive` now mirrors `lockHit`. `GET /brokers/accounts/daily-min-profit-pnl` adds `profitLockGivebackPct`, `peakPnlUsd`, `lockUsd`, `lockHit`.
 - `dailyMinProfitApproachUsd` is still accepted and stored but no longer used.
+- New optional `dailyProfitLockKeepTrading` (boolean, default `false`) on `PATCH /brokers/accounts/:id` and in the account response. When `true`, new orders are never refused. At a hit the open positions are closed once, and the lock re-arms at once from the booked P&L (peak = booked, lock = booked × (100 − giveback) / 100; `lockHit` stays false). A hit at or below $0 disarms the lock until the start is reached again. The gate adds `lockCount` and `bankedUsd`.
 
 ## Loss guard in dollars (added)
 

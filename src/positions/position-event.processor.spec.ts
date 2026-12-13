@@ -110,6 +110,43 @@ describe('PositionEventProcessor', () => {
     expect(gateway.emitToOwner).toHaveBeenCalledWith('owner', 'positions:closed', expect.any(Object));
   });
 
+  describe('pending orders follow MT5', () => {
+    const make = () => new PositionEventProcessor(repository as never, gateway as never, liveTicks as never, connections as never);
+    const order = { ticket: 77, symbol: 'XAUUSD', volume: 0.1, priceOpen: 2400 };
+
+    it('stores a new limit order but not a market order', async () => {
+      await make().handleStream('OnTrade', {
+        eventData: { newOrders: [{ ...order, type: 'ORDER_TYPE_BUY_LIMIT' }, { ...order, ticket: 78, type: 0 }] },
+      }, context);
+      expect(repository.upsertPendingOrder).toHaveBeenCalledTimes(1);
+      expect(repository.upsertPendingOrder).toHaveBeenCalledWith('owner', 'acc', 'term', expect.objectContaining({ ticket: 77 }));
+    });
+
+    it('drops a filled order instead of keeping it as pending', async () => {
+      await make().handleStream('OnTrade', {
+        eventData: { stateChangedOrders: [{ ...order, type: 2, state: 'SUB_ORDER_STATE_FILLED' }] },
+      }, context);
+      expect(repository.upsertPendingOrder).not.toHaveBeenCalled();
+      expect(repository.removePendingOrder).toHaveBeenCalledWith('acc', 77);
+    });
+
+    it('drops rejected and expired orders', async () => {
+      await make().handleStream('OnTrade', {
+        eventData: { stateChangedOrders: [{ ...order, state: 5 }, { ...order, ticket: 79, state: 'ORDER_STATE_EXPIRED' }] },
+      }, context);
+      expect(repository.removePendingOrder).toHaveBeenCalledWith('acc', 77);
+      expect(repository.removePendingOrder).toHaveBeenCalledWith('acc', 79);
+      expect(repository.upsertPendingOrder).not.toHaveBeenCalled();
+    });
+
+    it('keeps updating a placed pending order', async () => {
+      await make().handleStream('OnTrade', {
+        eventData: { stateChangedOrders: [{ ...order, type: 'ORDER_TYPE_SELL_STOP', state: 1 }] },
+      }, context);
+      expect(repository.upsertPendingOrder).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('throttles profit updates', async () => {
     jest.useFakeTimers();
     const processor = new PositionEventProcessor(

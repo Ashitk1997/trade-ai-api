@@ -86,6 +86,53 @@ describe('daily profit lock', () => {
     expect(profitLockBlocksNewOrder({ dailyMinProfitUsd: 50 }, day)).toBeNull();
   });
 
+  describe('keep trading after the lock (opt-in)', () => {
+    const at = (total: number, gate: AccountDailyMinProfitGateState, keepTrading?: boolean) =>
+      evaluateDailyProfitLock({ totalPnlUsd: total, startUsd: 50, givebackPct: 30, gate, keepTrading, now: new Date('2026-12-13T10:00:00Z') });
+    const armedAt120 = () => step(120, step(50, fresh).gate).gate;
+
+    it('is off unless explicitly turned on', () => {
+      expect(at(84, armedAt120()).gate.lockHit).toBe(true);
+      expect(at(84, armedAt120(), false).gate.lockHit).toBe(true);
+    });
+
+    it('closes once at the hit and re-arms at once from the booked profit', () => {
+      const hit = at(84, armedAt120(), true);
+      expect(hit.shouldCloseAll).toBe(true);
+      expect(hit.gate).toMatchObject({ lockHit: false, peakPnlUsd: 84, lockUsd: 58.8, bankedUsd: 84, lockCount: 1 });
+      // Next tick: nothing more is closed, so re-entries keep running.
+      expect(at(80, hit.gate, true).shouldCloseAll).toBe(false);
+    });
+
+    it('trails a new peak and books again at the next hit', () => {
+      let g = at(84, armedAt120(), true).gate;
+      g = at(150, g, true).gate;
+      expect(g.lockUsd).toBe(105);
+      const hit2 = at(105, g, true);
+      expect(hit2.shouldCloseAll).toBe(true);
+      expect(hit2.gate).toMatchObject({ lockHit: false, bankedUsd: 105, lockUsd: 73.5, lockCount: 2 });
+    });
+
+    it('a gap into loss closes once and disarms until the start is reached again', () => {
+      const r = at(-20, step(60, fresh).gate, true);
+      expect(r.shouldCloseAll).toBe(true);
+      expect(r.gate).toMatchObject({ lockHit: false, minProfitMet: false, lockCount: 1 });
+      expect(at(30, r.gate, true).shouldCloseAll).toBe(false);
+    });
+
+    it('a day locked under the old mode re-arms without closing when turned on', () => {
+      const locked = at(84, armedAt120(), false).gate;
+      const r = at(90, locked, true);
+      expect(r.shouldCloseAll).toBe(false);
+      expect(r.gate).toMatchObject({ lockHit: false, lockUsd: 63 });
+    });
+
+    it('never refuses a new order', () => {
+      const acc = { dailyMinProfitUsd: 50, dailyProfitLockKeepTrading: true, dailyMinProfitGate: { istDay: day, lockHit: true } };
+      expect(profitLockBlocksNewOrder(acc, day)).toBeNull();
+    });
+  });
+
   it('detects gate changes worth saving', () => {
     const g = step(80, fresh).gate;
     expect(profitLockGateChanged(g, fresh)).toBe(true);

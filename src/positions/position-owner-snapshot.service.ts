@@ -39,13 +39,15 @@ export class PositionOwnerSnapshotService {
       .select('_id displayName brokerName accountLogin platform connectionStatus')
       .exec();
     const accountById = new Map(accounts.map((row) => [String(row.id), row]));
+    // Only accounts live on MT5 right now: a disconnected (or removed) account shows nothing.
+    const isLive = (id: unknown) => accountById.get(String(id))?.connectionStatus === 'CONNECTED';
 
     const [positions, pending] = await Promise.all([
       this.repository.listOpenPositions(ownerId, accountId),
       this.repository.listPendingOrders(ownerId, accountId),
     ]);
 
-    const enrichedPositions = positions.map((row) => {
+    const enrichedPositions = positions.filter((row) => isLive(row.accountId)).map((row) => {
       const aid = String(row.accountId);
       const account = accountById.get(aid);
       return {
@@ -68,7 +70,7 @@ export class PositionOwnerSnapshotService {
       };
     });
 
-    const enrichedPending = pending.map((row) => {
+    const enrichedPending = pending.filter((row) => isLive(row.accountId)).map((row) => {
       const aid = String(row.accountId);
       const account = accountById.get(aid);
       return {

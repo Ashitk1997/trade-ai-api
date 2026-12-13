@@ -17,6 +17,7 @@ import { MetaRpcConnectionService } from '../brokers/metarpc-connection.service'
 import { MetaRpcLiveTicksService } from '../brokers/metarpc-live-ticks.service';
 import { PositionRepository } from './position.repository';
 import { PositionGateway } from './position.gateway';
+import { isPendingMt5Type } from '../brokers/mt5-order-kind.util';
 
 @Injectable()
 export class PositionEventProcessor {
@@ -96,19 +97,18 @@ export class PositionEventProcessor {
     }
 
     for (const row of readArray(event, 'newOrders', 'new_orders')) {
+      // A market order also shows up here for a moment; only real pending types are stored.
+      if (orderRowIsMarket(row)) continue;
       await this.applyPendingRow(context, row, 'PENDING_ORDER_CREATED');
     }
     for (const row of readArray(event, 'updatedPositions', 'updated_positions')) {
       /* market positions only above */
     }
     for (const row of readArray(event, 'stateChangedOrders', 'state_changed_orders')) {
-      const state = readString(row, 'state', 'State', 'orderState', 'OrderState');
-      const stateNum = readNumber(row, 'state', 'State', 'orderState', 'OrderState');
-      const filled = state === 'SUB_ORDER_STATE_FILLED' || stateNum === 4;
-      const cancelled = state === 'SUB_ORDER_STATE_CANCELED' || stateNum === 2;
-      if (filled) await this.applyPendingRow(context, row, 'PENDING_ORDER_FILLED');
-      else if (cancelled) await this.applyPendingCancel(context, row);
-      else await this.applyPendingRow(context, row, 'PENDING_ORDER_MODIFIED');
+      const done = pendingOrderFinalState(row);
+      // Filled, cancelled, rejected or expired: the order is no longer pending on MT5, so drop it.
+      if (done) await this.applyPendingCancel(context, row, done === 'FILLED' ? 'PENDING_ORDER_FILLED' : 'PENDING_ORDER_CANCELLED');
+      else if (!orderRowIsMarket(row)) await this.applyPendingRow(context, row, 'PENDING_ORDER_MODIFIED');
     }
     for (const row of readArray(event, 'disappearedOrders', 'disappeared_orders')) {
       await this.applyPendingCancel(context, row);
@@ -304,15 +304,19 @@ export class PositionEventProcessor {
     await this.emitPendingSnapshot(context);
   }
 
-  private async applyPendingCancel(context: MonitoredAccountContext, row: Record<string, unknown>) {
+  private async applyPendingCancel(
+    context: MonitoredAccountContext,
+    row: Record<string, unknown>,
+    eventType: 'PENDING_ORDER_CANCELLED' | 'PENDING_ORDER_FILLED' = 'PENDING_ORDER_CANCELLED',
+  ) {
     const ticket = readNumber(row, 'ticket', 'Ticket');
     if (!ticket) return;
     await this.repository.removePendingOrder(context.accountId, ticket);
-    await this.persistEvent(context, ticket, 'PENDING_ORDER_CANCELLED', 'OnTrade', row);
+    await this.persistEvent(context, ticket, eventType, 'OnTrade', row);
     this.gateway.emitToOwner(context.ownerId, 'pending-orders:updated', {
       accountId: context.accountId,
       ticket,
-      eventType: 'PENDING_ORDER_CANCELLED',
+      eventType,
     });
     await this.emitPendingSnapshot(context);
   }
@@ -441,4 +445,20 @@ function readPositionMark(row: Record<string, unknown>): number | undefined {
     'price',
     'Price',
   );
+}
+
+/** Order row whose type is a market BUY/SELL (not a pending limit/stop). Unknown type is not treated as market. */
+export function orderRowIsMarket(row: Record<string, unknown>): boolean {
+  const type = row.type ?? row.Type ?? row.orderType ?? row.OrderType;
+  if (type === undefined || type === null || type === '') return false;
+  return !isPendingMt5Type(type);
+}
+
+/** MT5 order state that ends a pending order (ORDER_STATE_CANCELED 2, FILLED 4, REJECTED 5, EXPIRED 6). */
+export function pendingOrderFinalState(row: Record<string, unknown>): 'FILLED' | 'CANCELED' | null {
+  const state = (readString(row, 'state', 'State', 'orderState', 'OrderState') ?? '').toUpperCase();
+  const num = readNumber(row, 'state', 'State', 'orderState', 'OrderState');
+  if (state.endsWith('_FILLED') || num === 4) return 'FILLED';
+  if (/_(CANCELED|CANCELLED|REJECTED|EXPIRED)$/.test(state) || num === 2 || num === 5 || num === 6) return 'CANCELED';
+  return null;
 }
