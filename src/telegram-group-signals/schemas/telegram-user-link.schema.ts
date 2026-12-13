@@ -22,6 +22,16 @@ export class LossGuardSettingsRow {
 
   @Prop({ default: 10, min: 3, max: 600 })
   reEntryDelaySec!: number;
+
+  /** AI re-entry: early re-entry between the SL and X when the Fusion direction agrees. */
+  @Prop({ default: false })
+  aiReentry?: boolean;
+
+  @Prop({ default: 5, min: 0.1, max: 5000 })
+  aiReentrySlPoints?: number;
+
+  @Prop({ default: 5, min: 1, max: 10 })
+  aiReentryMinScore?: number;
 }
 
 @Schema({ _id: false })

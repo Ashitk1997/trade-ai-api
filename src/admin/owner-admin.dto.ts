@@ -103,7 +103,7 @@ class OwnerPlanCoreDto {
   @IsOptional()
   @IsNumber()
   @Min(0)
-  priceMonthlyUsd?: number;
+  priceMonthlyInr?: number;
 
   @IsOptional()
   @IsInt()

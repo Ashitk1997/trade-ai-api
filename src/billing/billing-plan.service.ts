@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { BillingPlanRecord } from './billing-plan.schema';
@@ -10,7 +11,7 @@ export type BillingPlan = {
   id: PlanId;
   kind: PlanKind;
   name: string;
-  priceMonthlyUsd: number;
+  priceMonthlyInr: number;
   mt5Accounts: number;
   strategies: number;
   periodType: 'market_days' | 'calendar_month';
@@ -29,7 +30,7 @@ export type BillingPlanPatch = Partial<
   Pick<
     BillingPlanRecord,
     | 'name'
-    | 'priceMonthlyUsd'
+    | 'priceMonthlyInr'
     | 'mt5Accounts'
     | 'strategies'
     | 'features'
@@ -47,7 +48,7 @@ type PlanRow = {
   planId: PlanId;
   kind?: PlanKind;
   name: string;
-  priceMonthlyUsd: number;
+  priceMonthlyInr: number;
   mt5Accounts: number;
   strategies: number;
   features?: string[];
@@ -67,10 +68,14 @@ const PURCHASABLE = { active: { $ne: false }, defaultForNewCustomers: { $ne: tru
 export class BillingPlanService implements OnModuleInit {
   private readonly logger = new Logger(BillingPlanService.name);
 
-  constructor(@InjectModel(BillingPlanRecord.name) private readonly plans: Model<BillingPlanRecord>) {}
+  constructor(
+    @InjectModel(BillingPlanRecord.name) private readonly plans: Model<BillingPlanRecord>,
+    private readonly config: ConfigService,
+  ) {}
 
   async onModuleInit() {
     try {
+      await this.migrateUsdPricesToInr();
       await this.upsertCatalogPlans();
     } catch (error) {
       this.logger.warn(
@@ -93,7 +98,7 @@ export class BillingPlanService implements OnModuleInit {
             planId: seed.planId,
             kind: seed.kind,
             name: seed.name,
-            priceMonthlyUsd: seed.priceMonthlyUsd,
+            priceMonthlyInr: seed.priceMonthlyInr,
             mt5Accounts: seed.mt5Accounts,
             strategies: seed.strategies,
             features: seed.features,
@@ -113,6 +118,28 @@ export class BillingPlanService implements OnModuleInit {
         { $set: { featureAccess: seed.featureAccess } },
       );
     }
+  }
+
+  /**
+   * Plans used to be priced in USD and converted at MANUAL_PAYMENT_USD_INR when charged. Converts each
+   * stored USD price once, at that same rate, so customers keep paying what they paid before; then drops
+   * the USD field. Rows that already have an INR price are left alone.
+   */
+  async migrateUsdPricesToInr() {
+    const raw = Number(this.config.get<string>('MANUAL_PAYMENT_USD_INR') ?? '84');
+    const rate = Number.isFinite(raw) && raw > 0 ? raw : 84;
+    const result = await this.plans.collection.updateMany(
+      { priceMonthlyInr: { $exists: false }, priceMonthlyUsd: { $exists: true } },
+      [
+        { $set: { priceMonthlyInr: { $round: [{ $multiply: [{ $ifNull: ['$priceMonthlyUsd', 0] }, rate] }, 0] } } },
+        { $unset: 'priceMonthlyUsd' },
+      ],
+    );
+    if (result.modifiedCount > 0) {
+      this.logger.log(`Converted ${result.modifiedCount} plan price(s) from USD to INR at ₹${rate}/USD.`);
+    }
+    // Any row left with both fields (written by an old process) keeps its INR price.
+    await this.plans.collection.updateMany({ priceMonthlyUsd: { $exists: true } }, { $unset: { priceMonthlyUsd: '' } });
   }
 
   /** @deprecated use upsertCatalogPlans */
@@ -178,7 +205,7 @@ export class BillingPlanService implements OnModuleInit {
         planId,
         kind: input.kind,
         name: input.name.trim(),
-        priceMonthlyUsd: input.priceMonthlyUsd ?? 0,
+        priceMonthlyInr: input.priceMonthlyInr ?? 0,
         mt5Accounts: input.mt5Accounts ?? (input.kind === 'addon' ? 0 : 1),
         strategies: input.strategies ?? 0,
         features: input.features ?? [],
@@ -256,7 +283,7 @@ export class BillingPlanService implements OnModuleInit {
       id: row.planId,
       kind: row.kind ?? 'plan',
       name: row.name,
-      priceMonthlyUsd: row.priceMonthlyUsd,
+      priceMonthlyInr: row.priceMonthlyInr,
       mt5Accounts: row.mt5Accounts,
       strategies: row.strategies,
       periodType: row.periodType ?? 'calendar_month',

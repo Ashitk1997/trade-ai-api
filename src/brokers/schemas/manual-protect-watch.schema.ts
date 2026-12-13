@@ -81,6 +81,18 @@ export class ManualProtectWatch {
   /** Set on a loss-guard re-entry row so the closed-ticket sweep gives the broker time to list it. */
   @Prop()
   lossGuardReenteredAt?: Date;
+
+  /** After a profit book closed a re-entry in full: re-enter only past this peak. */
+  @Prop()
+  lossGuardReentryLevel?: number;
+
+  /** Worst price since the exit, for the AI re-entry bounce. */
+  @Prop()
+  lossGuardWorstSinceExit?: number;
+
+  /** An AI re-entry: no early exit at X; the cycle ends when its own SL is hit. */
+  @Prop()
+  lossGuardAi?: boolean;
 }
 
 export const ManualProtectWatchSchema = SchemaFactory.createForClass(ManualProtectWatch);

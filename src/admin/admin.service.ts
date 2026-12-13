@@ -57,7 +57,8 @@ export class AdminService {
   async listUsers(skip = 0, limit = 40, q?: string) {
     const filter: Record<string, unknown> = {};
     if (q?.trim()) {
-      filter.email = { $regex: q.trim(), $options: 'i' };
+      const term = q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      filter.$or = [{ email: { $regex: term, $options: 'i' } }, { phone: { $regex: term.replace(/\D/g, '') || term } }];
     }
     const capped = Math.min(Math.max(limit, 1), 100);
     const [rows, total] = await Promise.all([
@@ -66,7 +67,7 @@ export class AdminService {
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(capped)
-        .select('_id email role suspended createdAt')
+        .select('_id email phone role suspended createdAt')
         .lean()
         .exec(),
       this.users.countDocuments(filter).exec(),
@@ -91,7 +92,8 @@ export class AdminService {
         const sub = subByUser.get(id);
         return {
           id,
-          email: row.email,
+          email: row.email || row.phone || '',
+          phone: row.phone ?? null,
           role: row.role,
           suspended: Boolean(row.suspended),
           createdAt: (row as { createdAt?: Date }).createdAt,

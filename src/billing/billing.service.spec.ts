@@ -19,7 +19,7 @@ import type { BillingPlanService } from './billing-plan.service';
 const starterPlan = {
   id: 'starter' as const,
   name: 'Starter',
-  priceMonthlyUsd: 0,
+  priceMonthlyInr: 0,
   mt5Accounts: 1,
   strategies: 3,
   features: [],
@@ -119,7 +119,7 @@ describe('BillingService entitlements', () => {
 
   describe('new customer', () => {
     const freePlan = {
-      id: 'free', kind: 'plan', name: 'FREE', priceMonthlyUsd: 5, mt5Accounts: 1, strategies: 1,
+      id: 'free', kind: 'plan', name: 'FREE', priceMonthlyInr: 420, mt5Accounts: 1, strategies: 1,
       periodType: 'market_days', marketDaysInPeriod: 2, features: [], featureAccess: ['auto_trade'], active: true,
       sortOrder: 50, defaultForNewCustomers: true,
     };

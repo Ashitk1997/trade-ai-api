@@ -119,6 +119,18 @@ export class TelegramSignalTradeExecution {
 
   @Prop()
   lossGuardLastError?: string;
+
+  /** After a profit book closed a re-entry in full: re-enter only past this peak. */
+  @Prop()
+  lossGuardReentryLevel?: number;
+
+  /** Worst price since the exit, for the AI re-entry bounce. */
+  @Prop()
+  lossGuardWorstSinceExit?: number;
+
+  /** An AI re-entry: no early exit at X; the cycle ends when its own SL is hit. */
+  @Prop()
+  lossGuardAi?: boolean;
 }
 
 @Schema({ collection: 'telegram_ingested_signals', timestamps: true })

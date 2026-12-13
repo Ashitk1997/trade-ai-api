@@ -21,6 +21,7 @@ import { NewsModule } from './news';
 import { MrpcScalpAnalysisModule } from './mrpc-scalp-analysis/mrpc-scalp-analysis.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { FusionAgentModule } from './fusion-agent/fusion-agent.module';
+import { FusionDirectionModule } from './fusion-agent/direction/fusion-direction.module';
 import { CandlestickStrategiesModule } from './candlestick-strategies/candlestick-strategies.module';
 import { IndiaCandlestickStrategiesModule } from './india-candlestick-strategies/india-candlestick-strategies.module';
 import { PositionModule } from './positions/position.module';
@@ -82,6 +83,7 @@ function resolveEnvFiles(): string[] {
     MrpcScalpAnalysisModule,
     NotificationsModule,
     FusionAgentModule,
+    FusionDirectionModule,
     CandlestickStrategiesModule,
     IndiaCandlestickStrategiesModule,
     PositionModule,

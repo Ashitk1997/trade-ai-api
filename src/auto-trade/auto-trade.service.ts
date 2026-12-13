@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -13,11 +14,16 @@ import { BrokerAccountService } from '../brokers/broker-account.service';
 import {
   lossGuardDistance,
   lossGuardLevels,
+  lossGuardReentryBookVolume,
+  lossGuardReentryShouldBook,
   lossGuardShouldExit,
   lossGuardStopStillWide,
   lossGuardWaitDecision,
+  lossGuardWantsAiScore,
   normalizeLossGuard,
 } from './loss-guard.util';
+import { FusionDirectionService } from '../fusion-agent/direction/fusion-direction.service';
+import { peakFavorableFromMark } from '../strategies/half-profit-trail.util';
 import { MetaRpcConnectionService } from '../brokers/metarpc-connection.service';
 import { ExecutionService } from '../execution/execution.service';
 import { StrategyAssignment } from '../strategies/strategy-assignment.schema';
@@ -231,6 +237,7 @@ export class AutoTradeService {
     private readonly newsRisk: NewsRiskFilterService,
     private readonly pushNotify: PushNotificationService,
     private readonly symbolAccess?: SymbolAccessService,
+    @Optional() private readonly fusionDirections?: FusionDirectionService,
   ) {}
 
   private async resolveXauusdScalpNewsStatus(
@@ -688,6 +695,9 @@ export class AutoTradeService {
           lossGuardBufferMode: input.lossGuardBufferMode ?? previous?.lossGuardBufferMode,
           lossGuardBufferUsd: input.lossGuardBufferUsd ?? previous?.lossGuardBufferUsd ?? 1,
           lossGuardReEntryDelaySec: input.lossGuardReEntryDelaySec ?? previous?.lossGuardReEntryDelaySec ?? 10,
+          lossGuardAiReentry: input.lossGuardAiReentry ?? previous?.lossGuardAiReentry ?? false,
+          lossGuardAiSlPoints: input.lossGuardAiSlPoints ?? previous?.lossGuardAiSlPoints ?? 5,
+          lossGuardAiMinScore: input.lossGuardAiMinScore ?? previous?.lossGuardAiMinScore ?? 5,
           closeOnOppositeSignal:
             input.closeOnOppositeSignal
             ?? (enableTargetTrailing ? false : previous?.closeOnOppositeSignal ?? true),
@@ -1801,7 +1811,8 @@ export class AutoTradeService {
           if (isManualTradeOrderComment(position.comment)) continue;
           const markPrice = positionCloseMarkPrice(position.side, tick);
           const plan = findManagedTradePlan((session.managedTradePlans ?? []) as ManagedTradePlan[], position.ticket);
-          if (plan && this.lossGuardEligible(session, managedPositions.length)) {
+          // An AI re-entry is protected by its own SL: no early exit at X.
+          if (plan && !plan.lossGuardAi && this.lossGuardEligible(session, managedPositions.length)) {
             if (await this.lossGuardMaybeExit(session, position, plan, markPrice)) {
               closedAny = true;
               continue;
@@ -1812,6 +1823,11 @@ export class AutoTradeService {
             && (session.enableProfitProtect ?? false);
           const retracePct = session.profitProtectRetracePct ?? 50;
           const bookPct = session.profitProtectBookPct ?? 50;
+          // A loss-guard re-entry with profit protection on: book on the retrace, no minimum move (loss-guard.util.ts).
+          if (plan && profitProtectOn && (plan.lossGuardCycles ?? 0) >= 1 && (session.lossGuardEnabled ?? false)) {
+            if (await this.lossGuardReentryBook(session, position, plan, markPrice, retracePct)) closedAny = true;
+            continue;
+          }
           if (plan && profitProtectOn) {
             const minMfe = resolveProfitProtectMinMfe(plan, session, session.strategyId);
             const fullRetrace = session.profitProtectFullCloseRetracePct ?? 0;
@@ -2618,7 +2634,118 @@ export class AutoTradeService {
       bufferPips: session.lossGuardBufferPips ?? 30,
       bufferUsdPer001: session.lossGuardBufferUsd ?? 1,
       reEntryDelaySec: session.lossGuardReEntryDelaySec ?? 10,
+      aiReentry: session.lossGuardAiReentry ?? false,
+      aiReentrySlPoints: session.lossGuardAiSlPoints ?? 5,
+      aiReentryMinScore: session.lossGuardAiMinScore ?? 5,
     });
+  }
+
+  /**
+   * Re-entry trade: 0.01 lot closes in full, more books half and the rest runs on. After a full close the cycle
+   * goes on: the next re-entry waits for the price to pass this peak again (or the usual rule below X).
+   * Returns true when the position closed in full.
+   */
+  private async lossGuardReentryBook(
+    session: AutoTradeDocument,
+    position: { ticket: number; side: 'BUY' | 'SELL'; volume: number },
+    plan: ManagedTradePlan,
+    markPrice: number,
+    retracePct: number,
+  ): Promise<boolean> {
+    const peak = peakFavorableFromMark(position.side, plan.maxFavorablePrice ?? plan.entryPrice, markPrice);
+    const setPlan = (next: ManagedTradePlan) => {
+      session.managedTradePlans = ((session.managedTradePlans ?? []) as ManagedTradePlan[]).map((row) =>
+        row.ticket === plan.ticket ? next : row,
+      );
+    };
+    if (peak !== plan.maxFavorablePrice) setPlan({ ...plan, maxFavorablePrice: peak });
+    const book = lossGuardReentryShouldBook({
+      side: position.side,
+      symbol: session.symbol,
+      entryPrice: plan.entryPrice,
+      peak,
+      mark: markPrice,
+      retracePct,
+      bookedPeak: plan.profitProtectPeakBooked,
+    });
+    if (!book) return false;
+    const closeVol = lossGuardReentryBookVolume(position.volume, 50);
+    try {
+      await this.brokerAccounts.closePosition(String(session.ownerId), String(session.accountId), {
+        ticket: position.ticket,
+        volume: closeVol,
+        slippage: session.closeSlippage ?? 30,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.appendLog(session, 'ERROR', `Loss guard re-entry book failed ticket ${position.ticket}: ${msg.slice(0, 120)}`);
+      return false;
+    }
+    const full = closeVol <= 0;
+    await this.journal.recordClose({
+      ownerId: String(session.ownerId),
+      accountId: String(session.accountId),
+      ticket: position.ticket,
+      symbol: session.symbol,
+      side: position.side,
+      volume: full ? position.volume : closeVol,
+      entryPrice: plan.entryPrice,
+      exitPrice: markPrice,
+      exitReason: full ? 'PROFIT_PROTECT_FULL' : 'PROFIT_PROTECT',
+      stopLoss: plan.stopLoss,
+      takeProfit1: plan.takeProfit1,
+      takeProfit2: plan.takeProfit2,
+      strategyId: session.strategyId,
+      ...levelHits(plan),
+    });
+    this.syncRangeTradeClose(session, {
+      ticket: position.ticket,
+      exitPrice: markPrice,
+      exitReason: full ? 'PROFIT_PROTECT_FULL' : 'PROFIT_PROTECT',
+    });
+    session.lastTradeAt = new Date();
+    if (!full) {
+      setPlan({ ...plan, profitProtectPeakBooked: peak, maxFavorablePrice: markPrice });
+      this.appendLog(session, 'CLOSE', `Loss guard re-entry half booked ticket ${position.ticket} · ${closeVol} lot @ ${markPrice} (peak ${peak})`);
+      return false;
+    }
+    session.managedTickets = (session.managedTickets ?? []).filter((t) => t !== position.ticket);
+    session.managedTradePlans = ((session.managedTradePlans ?? []) as ManagedTradePlan[]).filter((p) => p.ticket !== position.ticket);
+    if (plan.lossGuardExitPrice && plan.lossGuardStopLoss) {
+      session.reentryWatch = {
+        side: position.side,
+        entryPrice: plan.lossGuardExitPrice,
+        symbol: session.symbol,
+        stopLoss: plan.lossGuardStopLoss,
+        takeProfit: plan.takeProfit3 ?? plan.takeProfit2,
+        takeProfit1: plan.takeProfit1,
+        takeProfit2: plan.takeProfit2,
+        takeProfit3: plan.takeProfit3,
+        source: 'loss_guard',
+        lossGuard: {
+          exitPrice: plan.lossGuardExitPrice,
+          stopLoss: plan.lossGuardStopLoss,
+          takeProfit: plan.takeProfit3 ?? plan.takeProfit2,
+          exitedAt: new Date(),
+          cycles: plan.lossGuardCycles ?? 0,
+          reentryLevel: peak,
+        },
+      };
+    }
+    this.appendLog(
+      session,
+      'CLOSE',
+      `Loss guard re-entry closed in profit ticket ${position.ticket} @ ${markPrice} (peak ${peak}) · next re-entry past ${peak}`,
+    );
+    this.pushNotify.notifyOwner(String(session.ownerId), {
+      title: `Profit protect · ${session.symbol} ${position.side} closed in profit`,
+      body: `Re-entry closed at ${markPrice} (peak ${peak}). Next re-entry when the price passes ${peak} again.`,
+      kind: 'success',
+      source: 'auto-trade',
+      href: '/auto-trade',
+      dedupKey: `lg:auto:book:${String(session._id)}:${position.ticket}`,
+    });
+    return true;
   }
 
   /** Close the whole position at the fixed exit level while the broker SL is still wider; then watch to re-enter. */
@@ -2730,11 +2857,21 @@ export class AutoTradeService {
       return false;
     }
     const mark = watch.side === 'BUY' ? bid : ask;
-    const decision = lossGuardWaitDecision(
-      { side: watch.side, exitPrice: lg.exitPrice, stopLoss: lg.stopLoss, takeProfit: lg.takeProfit, exitedAt: lg.exitedAt, backSince: lg.backSince },
-      mark,
-      settings,
-    );
+    const state = {
+      side: watch.side,
+      symbol: session.symbol,
+      exitPrice: lg.exitPrice,
+      stopLoss: lg.stopLoss,
+      takeProfit: lg.takeProfit,
+      exitedAt: lg.exitedAt,
+      backSince: lg.backSince,
+      reentryLevel: lg.reentryLevel,
+      worstSinceExit: lg.worstSinceExit,
+    };
+    const aiScore = this.fusionDirections && lossGuardWantsAiScore(state, mark, settings)
+      ? await this.fusionDirections.latestScore(String(session.ownerId), session.symbol)
+      : null;
+    const decision = lossGuardWaitDecision(state, mark, settings, new Date(), aiScore);
     if (decision.action === 'complete') {
       session.reentryWatch = undefined;
       this.appendLog(
@@ -2748,12 +2885,21 @@ export class AutoTradeService {
     }
     if (decision.action === 'wait') {
       const next = decision.backSince ?? undefined;
-      if ((lg.backSince ? new Date(lg.backSince).getTime() : 0) !== (next?.getTime() ?? 0)) {
-        session.reentryWatch = { ...watch, lossGuard: { ...lg, backSince: next } };
+      const level = decision.reentryLevel ?? undefined;
+      const worst = decision.worstSinceExit ?? undefined;
+      if (
+        (lg.backSince ? new Date(lg.backSince).getTime() : 0) !== (next?.getTime() ?? 0)
+        || lg.reentryLevel !== level
+        || lg.worstSinceExit !== worst
+      ) {
+        session.reentryWatch = { ...watch, lossGuard: { ...lg, backSince: next, reentryLevel: level, worstSinceExit: worst } };
         session.markModified('reentryWatch');
       }
       return false;
     }
+    // AI re-entry: its own SL (aiReentrySlPoints away). Otherwise the original SL.
+    const reStopLoss = decision.ai ? decision.stopLoss : lg.stopLoss;
+    const backPast = lg.reentryLevel ?? lg.exitPrice;
 
     const marketPrice = watch.side === 'BUY' ? ask : bid;
     const dbOnly = this.usesDbOnlyTakeProfits(session);
@@ -2763,10 +2909,10 @@ export class AutoTradeService {
       session,
       watch.side,
       marketPrice,
-      lg.stopLoss,
+      reStopLoss,
       dbOnly ? undefined : watch.takeProfit,
       dbOnly,
-      { logLabel: 'Loss guard re-entry' },
+      { logLabel: decision.ai ? 'Loss guard AI re-entry' : 'Loss guard re-entry' },
     );
     if (!placed.ok || !session.lastOrderTicket) {
       this.appendLog(session, 'ERROR', 'Loss guard re-entry was not confirmed; the loss guard stopped for this trade. Check MT5 positions.');
@@ -2780,7 +2926,7 @@ export class AutoTradeService {
         ticket: session.lastOrderTicket,
         side: watch.side,
         entryPrice: placed.fill ?? marketPrice,
-        stopLoss: lg.stopLoss,
+        stopLoss: reStopLoss,
         takeProfit1: tp1,
         takeProfit2: tp2,
         takeProfit3: watch.takeProfit3 ?? watch.takeProfit ?? tp2,
@@ -2788,15 +2934,22 @@ export class AutoTradeService {
       lossGuardExitPrice: lg.exitPrice,
       lossGuardStopLoss: lg.stopLoss,
       lossGuardCycles: cycles,
+      lossGuardAi: decision.ai,
     };
     session.managedTradePlans = [
       ...((session.managedTradePlans ?? []) as ManagedTradePlan[]).filter((row) => row.ticket !== plan.ticket),
       plan,
     ];
-    this.appendLog(session, 'OPEN', `Loss guard re-entry #${cycles} ${watch.side} ticket ${session.lastOrderTicket} · SL ${lg.stopLoss}`);
+    this.appendLog(
+      session,
+      'OPEN',
+      `Loss guard ${decision.ai ? `AI (Fusion ${decision.score}) ` : ''}re-entry #${cycles} ${watch.side} ticket ${session.lastOrderTicket} · SL ${reStopLoss}`,
+    );
     this.pushNotify.notifyOwner(String(session.ownerId), {
-      title: `Loss guard · ${session.symbol} ${watch.side} re-entry`,
-      body: `Back past ${lg.exitPrice}: SL ${lg.stopLoss}. Re-entry #${cycles}.`,
+      title: `Loss guard · ${session.symbol} ${watch.side} ${decision.ai ? 'AI ' : ''}re-entry`,
+      body: decision.ai
+        ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: entry ${placed.fill ?? marketPrice}, SL ${reStopLoss}. Re-entry #${cycles}.`
+        : `Back past ${backPast}: SL ${reStopLoss}. Re-entry #${cycles}.`,
       kind: 'success',
       source: 'auto-trade',
       href: '/auto-trade',
@@ -4326,6 +4479,9 @@ export class AutoTradeService {
       lossGuardBufferMode: session.lossGuardBufferMode === 'usd' ? 'usd' : 'pips',
       lossGuardBufferUsd: session.lossGuardBufferUsd ?? 1,
       lossGuardReEntryDelaySec: session.lossGuardReEntryDelaySec ?? 10,
+      lossGuardAiReentry: session.lossGuardAiReentry ?? false,
+      lossGuardAiSlPoints: session.lossGuardAiSlPoints ?? 5,
+      lossGuardAiMinScore: session.lossGuardAiMinScore ?? 5,
       closeOnOppositeSignal: session.closeOnOppositeSignal ?? false,
       closeSlippage: session.closeSlippage ?? 30,
       telegramAlertsEnabled: session.telegramAlertsEnabled ?? false,

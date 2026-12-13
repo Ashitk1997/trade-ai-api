@@ -20,7 +20,8 @@ export type BillingPlanSeed = {
   /** New rows only. The Telegram plans start hidden until the owner sets a price. */
   active: boolean;
   name: string;
-  priceMonthlyUsd: number;
+  /** ₹ per period, before GST. */
+  priceMonthlyInr: number;
   mt5Accounts: number;
   strategies: number;
   periodType: BillingPeriodType;
@@ -37,7 +38,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     featureAccess: ['auto_trade', 'backtest', 'reports'],
     active: true,
     name: 'Starter',
-    priceMonthlyUsd: 50,
+    priceMonthlyInr: 4200,
     mt5Accounts: 1,
     strategies: 2,
     periodType: 'market_days',
@@ -51,7 +52,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     featureAccess: ['auto_trade', 'telegram_signals', 'candlestick', 'india_candlestick', 'backtest', 'reports'],
     active: true,
     name: 'Pro',
-    priceMonthlyUsd: 100,
+    priceMonthlyInr: 8400,
     mt5Accounts: 2,
     strategies: 5,
     periodType: 'calendar_month',
@@ -66,7 +67,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     featureAccess: ['auto_trade', 'telegram_signals', 'candlestick', 'india_candlestick', 'fusion_agent', 'multi_trade', 'backtest', 'reports'],
     active: true,
     name: 'Nexus AI',
-    priceMonthlyUsd: 250,
+    priceMonthlyInr: 21000,
     mt5Accounts: 5,
     strategies: 10,
     periodType: 'calendar_month',
@@ -80,7 +81,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     featureAccess: ['telegram_signals', 'telegram_auto_trade', 'reports'],
     active: false,
     name: 'Telegram Auto-Trade',
-    priceMonthlyUsd: 0,
+    priceMonthlyInr: 0,
     mt5Accounts: 1,
     strategies: 0,
     periodType: 'calendar_month',
@@ -94,7 +95,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     featureAccess: ['telegram_signals', 'telegram_auto_trade'],
     active: false,
     name: 'Telegram Auto-Trade Add-on',
-    priceMonthlyUsd: 0,
+    priceMonthlyInr: 0,
     mt5Accounts: 0,
     strategies: 0,
     periodType: 'calendar_month',

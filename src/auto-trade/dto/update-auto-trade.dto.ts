@@ -210,6 +210,23 @@ export class UpdateAutoTradeDto {
   @Max(600)
   lossGuardReEntryDelaySec?: number;
 
+  /** Loss guard AI re-entry (Fusion direction). */
+  @IsOptional()
+  @IsBoolean()
+  lossGuardAiReentry?: boolean;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.1)
+  @Max(5000)
+  lossGuardAiSlPoints?: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 1 })
+  @Min(1)
+  @Max(10)
+  lossGuardAiMinScore?: number;
+
   @IsOptional()
   @IsBoolean()
   closeOnOppositeSignal?: boolean;

@@ -28,6 +28,16 @@ export class SubscriptionAddon {
 
   @Prop()
   grantedAt?: Date;
+
+  /**
+   * A paid add-on pauses while the customer has no active paid plan: currentPeriodEnd is set to the
+   * moment it paused and the time that was left is kept here, to be given back when a plan is active again.
+   */
+  @Prop({ min: 0 })
+  pausedRemainingMs?: number;
+
+  @Prop()
+  pausedAt?: Date;
 }
 export const SubscriptionAddonSchema = SchemaFactory.createForClass(SubscriptionAddon);
 

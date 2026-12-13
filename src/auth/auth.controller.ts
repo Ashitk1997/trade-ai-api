@@ -22,6 +22,7 @@ export class AuthController {
   @UseGuards(AuthGuard)
   async me(@Req() request: AuthenticatedRequest) {
     const user = await this.auth.findPublicUser(request.user.id);
-    return { user };
+    // Accounts made with a mobile number only have no email: clients show (and older apps require) a contact here.
+    return { user: user ? { ...user, email: user.email || user.phone || '' } : null };
   }
 }

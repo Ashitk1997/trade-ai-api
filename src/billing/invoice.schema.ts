@@ -12,8 +12,28 @@ export class InvoiceSeller {
 }
 const InvoiceSellerSchema = SchemaFactory.createForClass(InvoiceSeller);
 
+/** GST charged on a sale (see gst.util.ts). Missing = no GST (seller not registered at the time). */
+@Schema({ _id: false })
+export class InvoiceTax {
+  @Prop({ required: true }) ratePercent!: number;
+  @Prop({ required: true }) taxableInr!: number;
+  @Prop({ default: 0 }) cgstInr!: number;
+  @Prop({ default: 0 }) sgstInr!: number;
+  @Prop({ default: 0 }) igstInr!: number;
+  @Prop({ required: true }) totalTaxInr!: number;
+  @Prop({ required: true }) totalInr!: number;
+  @Prop({ required: true }) intraState!: boolean;
+  @Prop({ required: true }) sellerGstin!: string;
+  @Prop({ required: true }) sellerStateCode!: string;
+  /** Buyer's state code (place of supply). */
+  @Prop({ required: true }) placeOfSupply!: string;
+  @Prop() buyerGstin?: string;
+  @Prop({ default: '' }) sacCode!: string;
+}
+export const InvoiceTaxSchema = SchemaFactory.createForClass(InvoiceTax);
+
 /**
- * One invoice / payment receipt (no GST). Created when the owner approves a UPI payment,
+ * One invoice / payment receipt (with a GST breakdown in `tax` when GST was charged). Created when the owner approves a UPI payment,
  * or as a ₹0 "complimentary" invoice when the owner grants days or an add-on.
  * The seller details are copied in, so later settings changes never alter an issued invoice.
  */
@@ -50,14 +70,16 @@ export class Invoice {
   @Prop() periodStart?: Date;
   @Prop() periodEnd?: Date;
 
+  /** What the customer paid, GST included when `tax` is set. */
   @Prop({ required: true, min: 0 })
   amountInr!: number;
 
-  @Prop({ required: true, min: 0 })
-  amountUsd!: number;
 
-  @Prop({ type: String, enum: ['upi', 'complimentary'], required: true })
-  method!: 'upi' | 'complimentary';
+  @Prop({ type: InvoiceTaxSchema })
+  tax?: InvoiceTax;
+
+  @Prop({ type: String, enum: ['upi', 'razorpay', 'complimentary'], required: true })
+  method!: 'upi' | 'razorpay' | 'complimentary';
 
   @Prop({ type: String, enum: ['payment', 'owner_grant'], required: true, index: true })
   source!: 'payment' | 'owner_grant';
@@ -107,5 +129,13 @@ export class InvoiceSettings {
   @Prop({ default: '' }) phone!: string;
   @Prop({ default: '' }) pan!: string;
   @Prop({ default: '' }) footer!: string;
+
+  /** GST: off until the owner has a GSTIN. Prices are before GST; GST is added on top. */
+  @Prop({ default: false }) gstEnabled!: boolean;
+  @Prop({ default: '' }) gstin!: string;
+  /** Seller's GST state code (first two digits of the GSTIN). */
+  @Prop({ default: '' }) gstStateCode!: string;
+  @Prop({ default: 18 }) gstRatePercent!: number;
+  @Prop({ default: '' }) sacCode!: string;
 }
 export const InvoiceSettingsSchema = SchemaFactory.createForClass(InvoiceSettings);

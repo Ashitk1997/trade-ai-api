@@ -34,6 +34,8 @@ export type ManagedTradePlan = {
   lossGuardExitPrice?: number;
   lossGuardStopLoss?: number;
   lossGuardCycles?: number;
+  /** An AI re-entry: its own SL protects it, so no early exit at X; the cycle ends when that SL is hit. */
+  lossGuardAi?: boolean;
 };
 
 /** Live bot exits use `simulateHalfProfitTrail` for every strategy when target trailing is on. */

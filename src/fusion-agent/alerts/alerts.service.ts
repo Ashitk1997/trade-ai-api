@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, PipelineStage } from 'mongoose';
@@ -13,6 +13,7 @@ import { SettingsService } from '../settings/settings.service';
 import { shouldSkipSymbolAlerts } from '../common/market-hours';
 import { AlertOutcomeService } from './alert-outcome.service';
 import { PushNotificationService } from '../../notifications/push-notification.service';
+import { FusionDirectionService } from '../direction/fusion-direction.service';
 
 @Injectable()
 export class AlertsService implements OnModuleInit {
@@ -31,6 +32,7 @@ export class AlertsService implements OnModuleInit {
     private readonly config: ConfigService,
     private readonly outcomes: AlertOutcomeService,
     private readonly fusionMt5: FusionAlertMt5Service,
+    @Optional() private readonly directions?: FusionDirectionService,
   ) {}
 
   /** One stored row per symbol + timeframe + side (no time bucket). */
@@ -241,6 +243,8 @@ export class AlertsService implements OnModuleInit {
     ownerId: string,
   ): Promise<{ created: number; marketPulse: string; marketBias: MarketBiasSummary }> {
     const pulse = await this.fusion.evaluateMarket(ownerId);
+    // Loss-guard AI re-entry (position workers) reads the latest direction from the database.
+    await this.directions?.record(ownerId, pulse.symbols);
     const bias = pulse.bias!;
     this.lastMarketBiasByOwner.set(ownerId, bias);
     const settings = await this.settings.getOrCreate(ownerId);

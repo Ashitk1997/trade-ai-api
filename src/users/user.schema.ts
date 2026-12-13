@@ -5,8 +5,9 @@ export type UserDocument = HydratedDocument<User>;
 
 @Schema({ timestamps: true, collection: 'users' })
 export class User {
-  @Prop({ required: true, lowercase: true, trim: true, unique: true, index: true })
-  email!: string;
+  /** Optional: a customer signs up with an email, a mobile number (phone) or both. Unique when present. */
+  @Prop({ lowercase: true, trim: true })
+  email?: string;
 
   @Prop({ required: true, select: false })
   passwordHash!: string;
@@ -22,6 +23,7 @@ export class User {
   @Prop({ trim: true, maxlength: 80 })
   fullName?: string;
 
+  /** Mobile number, stored as +<country><number> (see normalizePhone). Also a login id; one account per number. */
   @Prop({ trim: true, maxlength: 24 })
   phone?: string;
 
@@ -43,6 +45,10 @@ export class User {
   @Prop({ trim: true, maxlength: 32 })
   telegramUsername?: string;
 
+  /** App language for help text: en | mr | hi. Missing = en. */
+  @Prop({ enum: ['en', 'mr', 'hi'] })
+  language?: string;
+
   /** Small square photo as a data URL (resized on the device before upload). Never selected by default. */
   @Prop({ select: false })
   avatarDataUrl?: string;
@@ -57,3 +63,9 @@ export class User {
 }
 
 export const UserSchema = SchemaFactory.createForClass(User);
+
+/** Replaces the old email_1 index (unique for every row) so accounts without an email are allowed. */
+export const USER_EMAIL_INDEX = 'email_unique_present';
+UserSchema.index({ email: 1 }, { name: USER_EMAIL_INDEX, unique: true, partialFilterExpression: { email: { $type: 'string' } } });
+/** Not unique in the database (older profiles may share a number); AuthService/ProfileService keep it one-per-account. */
+UserSchema.index({ phone: 1 }, { name: 'phone_lookup', sparse: true });

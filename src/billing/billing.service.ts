@@ -16,10 +16,13 @@ import {
   TELEGRAM_ADDON_ID,
 } from './billing-plans.defaults';
 import {
+  addonCurrentEnd,
   addonEndAfterPurchase,
+  addonPauseChange,
   effectiveFeatures,
   extendAddonEnd,
   isAddonActive,
+  isAddonPaused,
   PLAN_FEATURES,
   type PlanFeature,
 } from './plan-features';
@@ -33,6 +36,15 @@ import { PlanId, Subscription, SubscriptionAddon, SubscriptionStatus } from './s
 import { AutomationEntitlement, evaluateAutomationEntitlement } from './subscription-entitlement.util';
 
 export type { BillingPlan } from './billing-plan.service';
+
+/**
+ * A paid plan is running: status active and, for market-open-day plans, days still left.
+ * The free trial and the signup plan are 'trialing', so they do not count.
+ */
+export function isPaidPlanActive(status: string, trial: { active: boolean; marketOpenDaysOnly?: boolean }): boolean {
+  if (status !== 'active') return false;
+  return !(trial.marketOpenDaysOnly && !trial.active);
+}
 
 /** Shown as the owner's limits (no real cap is applied). */
 export const OWNER_UNLIMITED = 9999;
@@ -127,19 +139,24 @@ export class BillingService {
         })
       ).toObject();
     }
-    const addons = (row.addons ?? []) as SubscriptionAddon[];
-    const plans = await this.billingPlans.featureMap([row.planId, ...addons.map((a) => a.planId)]);
+    const storedAddons = (row.addons ?? []) as SubscriptionAddon[];
+    const plans = await this.billingPlans.featureMap([row.planId, ...storedAddons.map((a) => a.planId)]);
     const plan = plans.get(row.planId) ?? (await this.billingPlans.getPlan(row.planId, { includeInactive: true }));
     const marketDays = isMarketDayPlan(plan);
     const synced = await this.syncSubscriptionPeriod(userId, row, plan);
     const trial = this.buildMarketPeriodSnapshot(synced, marketDays);
     const now = new Date();
+    const planActive = isPaidPlanActive(synced.status, trial);
+    const addons = await this.syncAddonPauses(oid, storedAddons, planActive, now, synced.currentPeriodEnd);
     const addonViews = addons.map((a) => ({
       planId: a.planId,
       name: plans.get(a.planId)?.name ?? a.planId,
       currentPeriodEnd: a.currentPeriodEnd,
       source: a.source,
       active: isAddonActive(a, now),
+      /** Bought add-on waiting for a paid plan; pausedDaysLeft is given back when one is active. */
+      paused: isAddonPaused(a),
+      pausedDaysLeft: isAddonPaused(a) ? Math.round((a.pausedRemainingMs! / 86_400_000) * 10) / 10 : undefined,
     }));
     const features = effectiveFeatures({
       planFeatures: plan.featureAccess,
@@ -161,6 +178,8 @@ export class BillingService {
           },
       plan,
       trial,
+      /** A paid plan is running (not the free trial / signup plan). Add-ons can be bought only then. */
+      planActive: owner || planActive,
       addons: addonViews,
       /** What the customer may use. Every feature when featureAccessEnforced is false, or for the owner. */
       features: owner ? PLAN_FEATURES.map((f) => f.key) : features,
@@ -168,15 +187,71 @@ export class BillingService {
     };
   }
 
+  /**
+   * Bought add-ons pause while no paid plan is active and resume (with the time that was left) once one is.
+   * Owner-granted and free-trial add-ons are never paused.
+   */
+  private async syncAddonPauses(
+    userId: Types.ObjectId,
+    addons: SubscriptionAddon[],
+    planActive: boolean,
+    now: Date,
+    planPeriodEnd?: Date,
+  ): Promise<SubscriptionAddon[]> {
+    const planEndedAt = planPeriodEnd ? new Date(planPeriodEnd) : null;
+    const out: SubscriptionAddon[] = [];
+    for (const addon of addons) {
+      const change = addonPauseChange(addon, planActive, now, planEndedAt);
+      if (!change) {
+        out.push(addon);
+        continue;
+      }
+      if ('pause' in change) {
+        await this.subscriptions.updateOne(
+          { userId, addons: { $elemMatch: { planId: addon.planId, source: 'payment', pausedRemainingMs: { $in: [null, 0] } } } },
+          {
+            $set: {
+              'addons.$.currentPeriodEnd': change.pause.at,
+              'addons.$.pausedAt': change.pause.at,
+              'addons.$.pausedRemainingMs': change.pause.remainingMs,
+            },
+          },
+        );
+        out.push({ ...addon, currentPeriodEnd: change.pause.at, pausedAt: change.pause.at, pausedRemainingMs: change.pause.remainingMs });
+      } else {
+        await this.subscriptions.updateOne(
+          { userId, addons: { $elemMatch: { planId: addon.planId, pausedRemainingMs: { $gt: 0 } } } },
+          {
+            $set: { 'addons.$.currentPeriodEnd': change.resume.end },
+            $unset: { 'addons.$.pausedAt': '', 'addons.$.pausedRemainingMs': '' },
+          },
+        );
+        out.push({ ...addon, currentPeriodEnd: change.resume.end, pausedAt: undefined, pausedRemainingMs: undefined });
+      }
+    }
+    return out;
+  }
+
+  /** Buying an add-on needs an active paid plan (the free trial does not count). */
+  async assertCanBuyAddon(userId: string, addonName: string) {
+    if (await this.isOwnerAccount(userId)) return;
+    const subscription = await this.getSubscription(userId);
+    if (!subscription.planActive) {
+      throw new BadRequestException(
+        `${addonName} works only with an active paid plan. Choose a plan first, then add ${addonName}.`,
+      );
+    }
+  }
+
   /** ₹0 invoice for the signup plan. A failure is logged and never blocks the customer. */
   private async issueSignupInvoice(userId: string, plan: BillingPlan, row: { trialStartedAt?: Date; currentPeriodEnd?: Date }) {
     if (!this.invoices) return;
     try {
-      const user = await this.users?.findById(userId).select('email').lean().exec();
+      const user = await this.users?.findById(userId).select('email phone').lean().exec();
       const marketDays = isMarketDayPlan(plan);
       await this.invoices.issueSignup({
         userId,
-        customerEmail: String((user as { email?: string } | null)?.email ?? ''),
+        customerEmail: String((user as { email?: string; phone?: string } | null)?.email || (user as { phone?: string } | null)?.phone || ''),
         planId: plan.id,
         periodStart: row.trialStartedAt ?? new Date(),
         periodEnd: row.currentPeriodEnd,
@@ -485,13 +560,18 @@ export class BillingService {
     const row = await this.subscriptions.findOne({ userId: oid }).lean().exec();
     const existing = (row?.addons ?? []).find((a) => a.planId === addonId);
     const now = new Date();
+    // A paused add-on counts its remaining time from now, so nothing already paid for is lost.
+    const currentEnd = addonCurrentEnd(existing, now);
     const end = grant.days !== undefined
-      ? extendAddonEnd(existing?.currentPeriodEnd, grant.days, now)
-      : addonEndAfterPurchase(existing?.currentPeriodEnd, now);
+      ? extendAddonEnd(currentEnd, grant.days, now)
+      : addonEndAfterPurchase(currentEnd, now);
     if (existing) {
       await this.subscriptions.updateOne(
         { userId: oid, 'addons.planId': addonId },
-        { $set: { 'addons.$.currentPeriodEnd': end, 'addons.$.source': grant.source, 'addons.$.grantedAt': now } },
+        {
+          $set: { 'addons.$.currentPeriodEnd': end, 'addons.$.source': grant.source, 'addons.$.grantedAt': now },
+          $unset: { 'addons.$.pausedAt': '', 'addons.$.pausedRemainingMs': '' },
+        },
       );
     } else {
       await this.subscriptions.updateOne(
@@ -506,7 +586,10 @@ export class BillingService {
   async revokeAddon(userId: string, addonId: string) {
     const result = await this.subscriptions.updateOne(
       { userId: new Types.ObjectId(userId), 'addons.planId': addonId },
-      { $set: { 'addons.$.currentPeriodEnd': new Date() } },
+      {
+        $set: { 'addons.$.currentPeriodEnd': new Date() },
+        $unset: { 'addons.$.pausedAt': '', 'addons.$.pausedRemainingMs': '' },
+      },
     );
     if (result.matchedCount === 0) throw new NotFoundException('This customer does not have that add-on.');
     return this.getSubscription(userId);

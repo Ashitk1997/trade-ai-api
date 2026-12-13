@@ -34,7 +34,7 @@ export class OwnerAdminController {
 
   @Get('invoice-settings')
   invoiceSettings() {
-    return this.invoices.getSettings();
+    return this.invoices.getOwnerSettings();
   }
 
   /** Seller details printed on NEW invoices; issued invoices keep their copy. */

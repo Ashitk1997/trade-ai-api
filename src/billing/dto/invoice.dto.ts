@@ -1,4 +1,4 @@
-import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { IsBoolean, IsIn, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { PaginationQueryDto } from '../../modules/platform/pagination.dto';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -30,4 +30,10 @@ export class InvoiceSettingsDto {
   @IsOptional() @IsString() @MaxLength(40) phone?: string;
   @IsOptional() @IsString() @MaxLength(20) pan?: string;
   @IsOptional() @IsString() @MaxLength(400) footer?: string;
+
+  @IsOptional() @IsBoolean() gstEnabled?: boolean;
+  @IsOptional() @IsString() @MaxLength(15) gstin?: string;
+  @IsOptional() @IsString() @MaxLength(2) gstStateCode?: string;
+  @IsOptional() @IsNumber() @Min(0) @Max(40) gstRatePercent?: number;
+  @IsOptional() @IsString() @MaxLength(8) sacCode?: string;
 }

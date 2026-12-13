@@ -1,4 +1,4 @@
-import { IsISO8601, IsOptional, IsString, Matches, MaxLength, MinLength, ValidateIf } from 'class-validator';
+import { IsEmail, IsIn, IsISO8601, IsOptional, IsString, Matches, MaxLength, MinLength, ValidateIf } from 'class-validator';
 
 /** An empty string clears the field. */
 const filled = (_: unknown, value: unknown) => value !== '' && value !== null && value !== undefined;
@@ -42,6 +42,12 @@ export class UpdateProfileDto {
   @IsString()
   @Matches(/^@?[A-Za-z0-9_]{5,32}$/, { message: 'telegramUsername: 5–32 letters, digits or "_".' })
   telegramUsername?: string;
+
+  /** App language: en | mr | hi. An empty string resets it to English. */
+  @IsOptional()
+  @ValidateIf(filled)
+  @IsIn(['en', 'mr', 'hi'])
+  language?: string;
 }
 
 export class UpdateAvatarDto {
@@ -59,10 +65,25 @@ export class ChangePasswordDto {
   currentPassword!: string;
 
   @IsString()
-  @MinLength(12)
+  @MinLength(6)
   @MaxLength(72)
   @Matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z\d]).+$/, {
     message: 'Password must include upper, lower, numeric, and special characters.',
   })
   newPassword!: string;
+}
+
+
+/** Add, change or (with a mobile number on the account) remove the email. An empty email removes it. */
+export class ChangeEmailDto {
+  @IsString()
+  @ValidateIf((_, value) => value !== '')
+  @IsEmail()
+  @MaxLength(254)
+  email!: string;
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(72)
+  currentPassword!: string;
 }

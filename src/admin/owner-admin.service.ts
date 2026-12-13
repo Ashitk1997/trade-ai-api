@@ -15,6 +15,7 @@ import type {
   OwnerPlanFieldsDto,
   OwnerUpdateSubscriptionDto,
 } from './owner-admin.dto';
+import { normalizePhone } from '../users/phone.util';
 
 const DAY_MS = 86_400_000;
 const INTENTS_NEEDING_CHECK = ['unknown', 'not_found', 'unresolved'];
@@ -148,16 +149,15 @@ export class OwnerAdminService {
 
   private async revenue(from: Date, to: Date) {
     const [row] = await this.col('payment_requests')
-      .aggregate<{ amountInr: number; amountUsd: number; count: number }>([
+      .aggregate<{ amountInr: number; count: number }>([
         { $match: { status: 'approved', reviewedAt: { $gte: from, $lt: to } } },
-        { $group: { _id: null, amountInr: { $sum: '$amountInr' }, amountUsd: { $sum: '$amountUsd' }, count: { $sum: 1 } } },
+        { $group: { _id: null, amountInr: { $sum: '$amountInr' }, count: { $sum: 1 } } },
       ])
       .toArray();
     return {
       from,
       to,
       amountInr: row?.amountInr ?? 0,
-      amountUsd: row?.amountUsd ?? 0,
       payments: row?.count ?? 0,
     };
   }
@@ -192,16 +192,24 @@ export class OwnerAdminService {
   private async emailsById(ids: Array<Types.ObjectId | string>) {
     if (ids.length === 0) return new Map<string, string>();
     const users = await this.col('users')
-      .find({ _id: { $in: [...new Set(ids.map(String))].map((id) => new Types.ObjectId(id)) } }, { projection: { email: 1 } })
+      .find({ _id: { $in: [...new Set(ids.map(String))].map((id) => new Types.ObjectId(id)) } }, { projection: { email: 1, phone: 1 } })
       .toArray();
-    return new Map(users.map((u) => [String(u._id), u.email as string]));
+    return new Map(users.map((u) => [String(u._id), (u.email || u.phone || '') as string]));
   }
 
   // ── Customers ─────────────────────────────────────────────────────────
 
   async listCustomers(query: OwnerCustomersQueryDto, page: number, limit: number, skip: number) {
     const userFilter: Record<string, unknown> = {};
-    if (query.search?.trim()) userFilter.email = { $regex: escapeRegex(query.search.trim().toLowerCase()) };
+    if (query.search?.trim()) {
+      const term = query.search.trim();
+      const phone = normalizePhone(term);
+      const digits = term.replace(/\D/g, '');
+      userFilter.$or = [
+        { email: { $regex: escapeRegex(term.toLowerCase()) } },
+        ...(phone ? [{ phone }] : digits.length >= 4 ? [{ phone: { $regex: escapeRegex(digits) } }] : []),
+      ];
+    }
     if (query.suspended) userFilter.suspended = query.suspended === 'true' ? true : { $ne: true };
     if (query.planId || query.status) {
       const subFilter: Record<string, unknown> = {};
@@ -212,7 +220,7 @@ export class OwnerAdminService {
     }
     const [users, total] = await Promise.all([
       this.col('users')
-        .find(userFilter, { projection: { email: 1, role: 1, suspended: 1, createdAt: 1 } })
+        .find(userFilter, { projection: { email: 1, phone: 1, role: 1, suspended: 1, createdAt: 1 } })
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -238,16 +246,22 @@ export class OwnerAdminService {
         const link = linkBy.get(String(u._id));
         return {
           id: String(u._id),
-          email: u.email,
+          // Customers who signed up with a mobile number only are listed by that number.
+          email: u.email || u.phone || '',
+          phone: u.phone ?? null,
           role: u.role,
           suspended: Boolean(u.suspended),
           createdAt: u.createdAt,
           planId: s?.planId ?? null,
           status: s?.status ?? null,
           currentPeriodEnd: s?.currentPeriodEnd ?? null,
-          activeAddons: ((s?.addons ?? []) as Array<{ planId: string; currentPeriodEnd: Date }>)
-            .filter((a) => new Date(a.currentPeriodEnd).getTime() > now.getTime())
-            .map((a) => ({ planId: a.planId, currentPeriodEnd: a.currentPeriodEnd })),
+          activeAddons: ((s?.addons ?? []) as Array<{ planId: string; currentPeriodEnd: Date; pausedRemainingMs?: number }>)
+            .filter((a) => new Date(a.currentPeriodEnd).getTime() > now.getTime() || (a.pausedRemainingMs ?? 0) > 0)
+            .map((a) => ({
+              planId: a.planId,
+              currentPeriodEnd: a.currentPeriodEnd,
+              paused: (a.pausedRemainingMs ?? 0) > 0,
+            })),
           brokerAccounts: accountsBy.get(String(u._id)) ?? 0,
           telegram: link ? { status: link.status, autoTradeEnabled: Boolean(link.autoTradeEnabled) } : null,
         };
@@ -260,7 +274,7 @@ export class OwnerAdminService {
 
   async customerDetail(customerId: string) {
     const oid = this.oid(customerId);
-    const user = await this.col('users').findOne({ _id: oid }, { projection: { email: 1, role: 1, suspended: 1, createdAt: 1 } });
+    const user = await this.col('users').findOne({ _id: oid }, { projection: { email: 1, phone: 1, role: 1, suspended: 1, createdAt: 1 } });
     if (!user) throw new NotFoundException('Customer not found.');
     const hasSubscription = (await this.col('subscriptions').countDocuments({ userId: oid })) > 0;
     const monthStartAt = monthStart(0);
@@ -288,7 +302,7 @@ export class OwnerAdminService {
     ]);
     const mine = usage?.rows.find((r) => 'customerId' in r && r.customerId === customerId) ?? null;
     return {
-      customer: { id: customerId, email: user.email, role: user.role, suspended: Boolean(user.suspended), createdAt: user.createdAt },
+      customer: { id: customerId, email: user.email || user.phone || '', phone: user.phone ?? null, role: user.role, suspended: Boolean(user.suspended), createdAt: user.createdAt },
       subscription,
       brokerAccounts: accounts.map((a) => ({ id: String(a._id), ...a, _id: undefined })),
       terminals: terminals.map((t) => ({ ...t, _id: undefined, brokerAccountId: String(t.brokerAccountId) })),
@@ -343,10 +357,10 @@ export class OwnerAdminService {
     input: { kind: 'plan' | 'addon'; planId: string; periodStart?: Date; periodEnd?: Date; note?: string },
   ) {
     try {
-      const user = await this.col('users').findOne({ _id: this.oid(customerId) }, { projection: { email: 1 } });
+      const user = await this.col('users').findOne({ _id: this.oid(customerId) }, { projection: { email: 1, phone: 1 } });
       await this.invoices.issueComplimentary({
         userId: customerId,
-        customerEmail: String(user?.email ?? ''),
+        customerEmail: String(user?.email || user?.phone || ''),
         ...input,
       });
     } catch (error) {

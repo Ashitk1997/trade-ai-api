@@ -22,7 +22,8 @@ async function bootstrap() {
     json({
       limit: '3mb',
       verify: (req, _res, buf) => {
-        if (req.url?.includes('/billing/webhook/stripe')) {
+        // Gateway webhooks sign the exact bytes, so keep them (Stripe, Razorpay, Cashfree, PayU).
+        if (req.url?.includes('/billing/webhook/')) {
           (req as { rawBody?: Buffer }).rawBody = buf;
         }
       },
