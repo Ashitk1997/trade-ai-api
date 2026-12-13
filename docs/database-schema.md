@@ -166,6 +166,16 @@ Recharge + ledger entry, and reconciliation + ledger entry, are written in one t
 | `avatarDataUrl` | String | `select: false`; 256×256 photo as a data URL |
 | `avatarUpdatedAt` | Date | changes when the photo is set or removed |
 
+### `users` (symbols)
+
+| Field | Type | Notes |
+|---|---|---|
+| `disabledSymbols` | [String] | symbols this user switched off; only names from the owner list are stored |
+
+### `symbol_settings` (new)
+
+One document, `key: "global"` (unique). `symbols: [{ symbol, enabled }]` is the owner master list; created with the default list (only XAUUSD enabled) on first read. `updatedBy` holds the last owner user id.
+
 ### `billing_plans`
 
 | Field | Type | Notes |

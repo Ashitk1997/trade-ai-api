@@ -37,6 +37,7 @@ import { isStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParam
 import { AutoTradeBrokerSyncService } from './auto-trade-broker-sync.service';
 import { BillingService } from '../billing/billing.service';
 import { PushNotificationService } from '../notifications/push-notification.service';
+import { SymbolAccessService } from '../symbols/symbol-access.service';
 import { AutoTradeSession, AutoTradeDocument, AutoTradeLogKind, AutoTradeSignal } from './auto-trade.schema';
 import { UpdateAutoTradeDto } from './dto/update-auto-trade.dto';
 import { mergeTelegramChatIdForSave } from '../telegram-group-signals/telegram-chat-id.util';
@@ -229,6 +230,7 @@ export class AutoTradeService {
     private readonly billing: BillingService,
     private readonly newsRisk: NewsRiskFilterService,
     private readonly pushNotify: PushNotificationService,
+    private readonly symbolAccess?: SymbolAccessService,
   ) {}
 
   private async resolveXauusdScalpNewsStatus(
@@ -433,6 +435,10 @@ export class AutoTradeService {
       );
     }
     await this.findOwnedAccount(ownerId, input.accountId);
+    // A disabled symbol cannot be started (MT5 or Telegram alerts); a save that turns both off is still allowed.
+    if (input.enabled !== false || input.telegramAlertsEnabled === true) {
+      await this.symbolAccess?.assertTradeAllowed(ownerId, input.symbol);
+    }
     const previous = await this.sessions.findOne({
       ownerId: new Types.ObjectId(ownerId),
       accountId: new Types.ObjectId(input.accountId),

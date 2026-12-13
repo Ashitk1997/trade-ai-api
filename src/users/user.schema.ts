@@ -50,6 +50,10 @@ export class User {
   /** Changes when the photo changes; clients use it to refresh a cached photo. */
   @Prop()
   avatarUpdatedAt?: Date;
+
+  /** Symbols this user switched off (from the owner's enabled list). New trades on them are refused. */
+  @Prop({ type: [String], default: undefined })
+  disabledSymbols?: string[];
 }
 
 export const UserSchema = SchemaFactory.createForClass(User);

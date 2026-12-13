@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 jest.mock('@nestjs/common', () => {
   class HttpException extends Error {}
   return {
@@ -141,6 +142,36 @@ describe('BrokerAccountService account isolation', () => {
       connectionMode: 'CLUSTER',
     };
   }
+
+  it('refuses an order on a disabled symbol before anything is sent to MT5', async () => {
+    const model = memoryModel();
+    const orderSend = jest.fn();
+    const symbolAccess = {
+      assertTradeAllowed: jest.fn().mockRejectedValue(new ConflictException('XAGUSD is disabled by the platform owner. No order was sent.')),
+    };
+    const service = new BrokerAccountService(
+      model as never,
+      autoTradeSessions as never,
+      strategyAssignments as never,
+      tradeJournals as never,
+      encryption,
+      { ...connections, orderSend } as never,
+      streams as never,
+      billing as never,
+      newsRisk as never,
+      symbolAccess as never,
+    );
+    const account = await service.create(ownerId, createInput('2001', 'MT5'));
+    const stored = model.docs[0]! as unknown as Record<string, unknown>;
+    stored.connectionStatus = 'CONNECTED';
+    stored.terminalId = 'terminal-1';
+
+    await expect(
+      service.placeOrder(ownerId, account.id, { symbol: 'XAGUSDm', side: 'BUY', volume: 0.01, stopLoss: 1 } as never),
+    ).rejects.toThrow(/disabled by the platform owner/);
+    expect(symbolAccess.assertTradeAllowed).toHaveBeenCalledWith(ownerId, 'XAGUSDm');
+    expect(orderSend).not.toHaveBeenCalled();
+  });
 
   it('keeps another account unchanged when one account is disabled', async () => {
     const model = memoryModel();

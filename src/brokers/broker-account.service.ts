@@ -52,6 +52,7 @@ import { istDayEndExclusiveUtc, istDayStartUtc } from '../auto-trade/trade-journ
 import { StrategyAssignment } from '../strategies/strategy-assignment.schema';
 import { BillingService } from '../billing/billing.service';
 import { NewsBlockedException, NewsRiskFilterService } from '../news';
+import { SymbolAccessService } from '../symbols/symbol-access.service';
 import { getPositionMonitor } from './position-monitor.port';
 import { getTerminalLifecycle } from './terminal-lifecycle.port';
 import { BrokerSymbolConfig, normalizeBrokerSymbolConfig, resolveBrokerSymbol } from './broker-symbol.util';
@@ -74,6 +75,7 @@ export class BrokerAccountService {
     private readonly streams: TerminalStreamRegistry,
     private readonly billing: BillingService,
     private readonly newsRisk: NewsRiskFilterService,
+    private readonly symbolAccess?: SymbolAccessService,
   ) {}
 
   async create(ownerId: string, input: CreateBrokerAccountDto) {
@@ -982,6 +984,8 @@ export class BrokerAccountService {
     // Daily profit lock hit: every source (manual, multi, Telegram, Fusion, auto-trade) is refused before sending.
     const locked = retried ? null : profitLockBlocksNewOrder(account);
     if (locked) throw new ConflictException(locked);
+    // Symbol switched off by the owner or this customer: every source is refused before sending.
+    if (!retried) await this.symbolAccess?.assertTradeAllowed(ownerId, input.symbol);
     if (account.connectionStatus !== 'CONNECTED' || !account.terminalId) {
       try {
         account = await this.reconcileSession(ownerId, accountId);

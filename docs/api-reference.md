@@ -186,6 +186,21 @@ All routes act on the caller (no user id in the path) and need the bearer token.
 
 `GET /auth/me` now also returns `fullName` and `avatarUpdatedAt`.
 
+## Symbols (enable / disable)
+
+The owner keeps one master list. A customer can switch off symbols the owner enabled. First run creates the list with only XAUUSD enabled (XAGUSD, EURUSD, GBPUSD, USDJPY, BTCUSD, AUDUSD, USDCAD, USDCHF, NZDUSD, US30, NAS100, ETHUSD disabled).
+
+| Method | Path | Who | Body | Notes |
+|---|---|---|---|---|
+| GET | `/api/v1/symbols` | signed-in user | — | `{ symbols: [{ symbol, ownerEnabled, enabled }], enabled: string[] }` |
+| PATCH | `/api/v1/symbols/me` | signed-in user | `{ symbol, enabled }` | Only symbols in the list; 409 when turning on an owner-disabled symbol |
+| GET | `/api/v1/admin/owner/symbols` | super admin | — | `{ symbols: [{ symbol, enabled }] }` |
+| PUT | `/api/v1/admin/owner/symbols` | super admin | `{ symbols: [{ symbol, enabled }] }` | Replaces the list; at most 200; names 1–32 of `A-Z 0-9 . _ # -`; no duplicates |
+
+Matching: a typed symbol follows the list entry it belongs to: same letters and digits (`xauusd.r`, `#XAUUSD`), or starts with it (`XAUUSDm`, `US30.cash`), or an alias (`GOLD` → XAUUSD, `SILVER` → XAGUSD). A symbol that matches no entry is allowed.
+
+Enforcement: `placeOrder` (every source: manual, multi-account, auto-trade, Telegram, candlestick, profit-protect re-entry) answers 409 before anything is sent when the symbol is disabled for that user. Saving an auto-trade session with a disabled symbol is refused, unless the save turns both MT5 and Telegram alerts off. Closing, modifying and listing positions are never blocked or hidden.
+
 ## Signup plan (free plan for new customers)
 
 A plan with `defaultForNewCustomers: true` (owner → Plans, one plan at most) is given to every new customer as `status: trialing`, with its own limits and market days, and a ₹0 complimentary invoice (`sourceKey: signup:<userId>`). It is not listed or sold on Billing. With no such plan, new customers get the Starter trial as before. Market-open-day counting now applies to any plan with `periodType: market_days`.
