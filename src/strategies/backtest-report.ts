@@ -63,6 +63,7 @@ import {
 } from './strategy-ist-calendar.util';
 import {
   CHALLENGE_MAX_DAYS,
+  CHALLENGE_SL_PIPS,
   challengeBlocksNewEntry,
   challengeDayIndexFromStart,
   challengeRowForIndex,
@@ -1609,7 +1610,7 @@ export function scoreBacktestTradesWithChallengePlan(
       targetReached: endPlanBalanceUsd >= targetBal,
       tradesTaken: trades.length,
       maxTradesPerDay: 999,
-      stopLossPips: 10,
+      stopLossPips: CHALLENGE_SL_PIPS,
       dailyBreakdown,
       note:
         'Plan table = daily profit cap (stop new entries when met) and lots — not guaranteed profit. No daily 2-trade cap.',

@@ -11,6 +11,17 @@ const DEFAULT_PIP_SIZES: PipBrokerConfig = {
 };
 
 /**
+ * Canonical key for pip and price-digit rules, so broker names behave like the base symbol:
+ * XAUUSDm, XAUUSD.r and GOLD → XAUUSD; BTCUSD.x → BTCUSD. Other names are returned upper-cased.
+ */
+export function pipRuleKey(symbol: string): string {
+  const key = symbol.trim().toUpperCase();
+  if (key.includes('XAU') || key.includes('GOLD')) return 'XAUUSD';
+  if (key.includes('BTC')) return 'BTCUSD';
+  return key;
+}
+
+/**
  * Pip grid: XAUUSD = 1st decimal (0.1); JPY pairs = 2nd decimal (0.01); all else = 4th decimal (0.0001).
  */
 export function getPipSize(
@@ -20,8 +31,12 @@ export function getPipSize(
   _spec?: MetaRpcSymbolSpec,
 ): number {
   if (override !== undefined && override > 0) return override;
-  const key = symbol.trim().toUpperCase();
+  const raw = symbol.trim().toUpperCase();
+  const key = pipRuleKey(symbol);
   const brokerKey = broker?.trim().toUpperCase();
+  if (brokerKey && DEFAULT_PIP_SIZES[`${brokerKey}:${raw}`]) {
+    return DEFAULT_PIP_SIZES[`${brokerKey}:${raw}`];
+  }
   if (brokerKey && DEFAULT_PIP_SIZES[`${brokerKey}:${key}`]) {
     return DEFAULT_PIP_SIZES[`${brokerKey}:${key}`];
   }
@@ -33,7 +48,7 @@ export function getPipSize(
 
 /** Broker-style quote decimals (independent of pip digit). */
 export function priceDisplayDigits(symbol: string): number {
-  const key = symbol.trim().toUpperCase();
+  const key = pipRuleKey(symbol);
   if (key === 'XAUUSD' || key === 'BTCUSD') return 2;
   if (key.includes('JPY')) return 3;
   return 5;

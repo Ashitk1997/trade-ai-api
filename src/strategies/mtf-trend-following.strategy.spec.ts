@@ -34,7 +34,7 @@ describe('MTF Trend Following', () => {
     expect(cfg.takeProfit3Points).toBe(4.5);
   });
 
-  it('maps ladder exits with breakeven after TP1 touch', () => {
+  it('maps ladder exits: after TP1 the stop trails at 50% of the best move', () => {
     const entry = 2500;
     const setup = {
       side: 'BUY' as const,
@@ -53,7 +53,8 @@ describe('MTF Trend Following', () => {
     const outcome = simulateMtfTrendLadder(setup, bars, 'XAUUSD');
     expect(outcome.tp1Hit).toBe(true);
     expect(outcome.exit).toBe('STOP_LOSS');
-    expect(outcome.exitPrice).toBe(entry);
+    // Best move +2 (first bar high) → stop locked at entry + 1, hit on the second bar.
+    expect(outcome.exitPrice).toBe(entry + 1);
   });
 
   it('scan returns only setups with closed-bar entry timing', () => {

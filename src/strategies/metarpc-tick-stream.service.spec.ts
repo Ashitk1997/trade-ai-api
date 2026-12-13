@@ -53,7 +53,8 @@ describe('MetaRPC tick SSE', () => {
       await Promise.resolve();
       expect(events.filter((event) => event.source === 'poll' && event.bid)).toHaveLength(0);
       expect(events.find((event) => event.source === 'stream' && event.bid === 100)).toBeDefined();
-      await jest.advanceTimersByTimeAsync(5_000);
+      // Stream goes stale after 5 s; the next 3 s poll (at 6 s) falls back to polling.
+      await jest.advanceTimersByTimeAsync(6_000);
       expect(events.find((event) => event.source === 'poll' && event.bid === 80)).toBeDefined();
       registry.closeTerminal('terminal-a');
       expect(subscription.closed).toBe(true);

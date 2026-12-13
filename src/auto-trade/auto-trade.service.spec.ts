@@ -108,7 +108,12 @@ describe('auto-trade paper bridge', () => {
         placeOrder,
         closePosition: jest.fn(),
       } as never,
-      { recordOpen: jest.fn(), recordClose: jest.fn() } as never,
+      {
+        recordOpen: jest.fn(),
+        recordClose: jest.fn(),
+        sumClosedPoints: jest.fn().mockResolvedValue(0),
+        sumClosedUsd: jest.fn().mockResolvedValue(0),
+      } as never,
       { submit } as never,
       { findOne: () => ({ exec: async () => ({ _id: new Types.ObjectId() }) }) } as never,
       telegram as never,

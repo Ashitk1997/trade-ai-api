@@ -12,10 +12,13 @@ describe('resolveTelegramAutoTradeTargets', () => {
         { accountId: b, volume: 0.05 },
       ],
     } as unknown as TelegramUserLink;
-    expect(resolveTelegramAutoTradeTargets(link)).toEqual([
+    const targets = resolveTelegramAutoTradeTargets(link);
+    expect(targets).toMatchObject([
       { accountId: String(a), volume: 0.02 },
       { accountId: String(b), volume: 0.05 },
     ]);
+    // Each target also carries its (normalised) profit-protect settings.
+    for (const t of targets) expect(t.profitProtect).toEqual(expect.any(Object));
   });
 
   it('falls back to legacy single account', () => {
@@ -25,7 +28,9 @@ describe('resolveTelegramAutoTradeTargets', () => {
       autoTradeAccountId: a,
       autoTradeVolume: 0.03,
     } as unknown as TelegramUserLink;
-    expect(resolveTelegramAutoTradeTargets(link)).toEqual([{ accountId: String(a), volume: 0.03 }]);
+    const targets = resolveTelegramAutoTradeTargets(link);
+    expect(targets).toMatchObject([{ accountId: String(a), volume: 0.03 }]);
+    expect(targets[0].profitProtect).toEqual(expect.any(Object));
   });
 });
 

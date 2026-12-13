@@ -89,7 +89,8 @@ describe('MetaRPC shared live ticks', () => {
     const adapter: MetaRpcAdapter = Object.create(null);
     adapter.symbolInfoTick = fallback;
     const cache: PriceHistoryCacheService = Object.create(PriceHistoryCacheService.prototype);
-    const readCache: TerminalReadCacheService = Object.create(TerminalReadCacheService.prototype);
+    // Real instance: its Map fields are created in the constructor (Object.create would skip them).
+    const readCache = new TerminalReadCacheService();
     const connection = new MetaRpcConnectionService(adapter, adapter, cache, service, readCache);
     expect(await connection.symbolInfoTick('MT5', 'terminal-a', 'XAUUSD')).toEqual({ bid: 80, ask: 81 });
     tick(sockets.instances[0], 100, 101);

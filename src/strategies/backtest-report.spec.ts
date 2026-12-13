@@ -121,7 +121,7 @@ describe('strategy backtest report', () => {
     expect(toSec - query.fromTime).toBeGreaterThanOrEqual(EMA_200_BACKTEST_HISTORY_BARS * period - period);
   });
 
-  it('applies $100 challenge plan filters (1-point SL, plan lots, no 2/day cap)', () => {
+  it('applies $100 challenge plan filters (100-pip SL, plan lots, no 2/day cap)', () => {
     const entry = 2650;
     const t = Math.floor(new Date('2026-10-01T10:00:00+05:30').getTime() / 1000);
     const bars: PriceBar[] = [];
@@ -152,10 +152,11 @@ describe('strategy backtest report', () => {
     );
     expect(scored.trades.length).toBe(3);
     expect(scored.challengePlan.tradesTaken).toBe(3);
-    expect(scored.challengePlan.stopLossPips).toBe(10);
+    // Compulsory challenge SL: 100 pips = 10.00 price on XAUUSD (1 pip = 0.1).
+    expect(scored.challengePlan.stopLossPips).toBe(100);
     expect(scored.challengePlan.dailyBreakdown.length).toBeGreaterThan(0);
     expect(scored.challengePlan.netPlanPnlUsd).toBeDefined();
-    expect(Math.abs(scored.trades[0]!.entry - scored.trades[0]!.stopLoss)).toBeCloseTo(1, 2);
+    expect(Math.abs(scored.trades[0]!.entry - scored.trades[0]!.stopLoss)).toBeCloseTo(10, 2);
     expect(scored.trades[0]!.challengeLots).toBe(0.01);
   });
 
