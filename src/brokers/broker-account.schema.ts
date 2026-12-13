@@ -123,6 +123,13 @@ export class BrokerAccount {
   @Prop({ default: 30, min: 0, max: 90 })
   dailyProfitLockGivebackPct?: number;
 
+  /**
+   * Profit lock, opt-in: after the lock closes everything, re-arm from the booked profit and allow new trades
+   * (instead of stopping for the rest of the IST day). Default off.
+   */
+  @Prop({ default: false })
+  dailyProfitLockKeepTrading?: boolean;
+
   /** Legacy floor-guard band; no longer used by the profit lock. */
   @Prop({ default: 0, min: 0 })
   dailyMinProfitApproachUsd?: number;
@@ -135,6 +142,8 @@ export class BrokerAccount {
     lockUsd?: number;
     lockHit?: boolean;
     lockHitAt?: string;
+    lockCount?: number;
+    bankedUsd?: number;
     floorGuardActive?: boolean;
     stopReason?: string;
   };

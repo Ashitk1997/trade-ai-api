@@ -131,7 +131,8 @@ export class BrokerAccountService {
     const hasDailyMinProfit =
       input.dailyMinProfitUsd !== undefined
       || input.dailyMinProfitApproachUsd !== undefined
-      || input.dailyProfitLockGivebackPct !== undefined;
+      || input.dailyProfitLockGivebackPct !== undefined
+      || input.dailyProfitLockKeepTrading !== undefined;
     const hasSymbols = input.symbolMap !== undefined || input.symbolSuffix !== undefined;
     if (!hasCredentials && !hasControls && !hasDisplayName && !hasDailyMinProfit && !hasSymbols) {
       throw new BadRequestException('Provide account details or trading controls to update.');
@@ -191,6 +192,9 @@ export class BrokerAccountService {
     }
     if (input.dailyProfitLockGivebackPct !== undefined) {
       account.dailyProfitLockGivebackPct = normalizeProfitLockGivebackPct(input.dailyProfitLockGivebackPct);
+    }
+    if (input.dailyProfitLockKeepTrading !== undefined) {
+      account.dailyProfitLockKeepTrading = input.dailyProfitLockKeepTrading === true;
     }
     if (input.dailyMinProfitApproachUsd !== undefined) {
       const min = normalizeAccountDailyMinProfitUsd(
@@ -1810,6 +1814,7 @@ export class BrokerAccountService {
       dailyMinProfitUsd: Number(account.dailyMinProfitUsd) || 0,
       dailyMinProfitApproachUsd: Number(account.dailyMinProfitApproachUsd) || 0,
       dailyProfitLockGivebackPct: normalizeProfitLockGivebackPct(account.dailyProfitLockGivebackPct),
+      dailyProfitLockKeepTrading: account.dailyProfitLockKeepTrading === true,
       dailyMinProfitGate: account.dailyMinProfitGate ?? null,
       symbolMap: account.symbolMap ?? {},
       symbolSuffix: account.symbolSuffix ?? null,

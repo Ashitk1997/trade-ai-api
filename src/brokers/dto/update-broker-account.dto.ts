@@ -82,6 +82,11 @@ export class UpdateBrokerAccountDto {
   @Max(90)
   dailyProfitLockGivebackPct?: number;
 
+  /** Profit lock, opt-in: keep trading after the lock closes everything (re-arms from the booked profit). */
+  @IsOptional()
+  @IsBoolean()
+  dailyProfitLockKeepTrading?: boolean;
+
   /** Canonical → broker symbol, e.g. { "XAUUSD": "GOLD" }. Send {} to clear. Validated in the service. */
   @IsOptional()
   @IsObject()
