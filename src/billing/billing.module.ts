@@ -6,6 +6,8 @@ import { BrokerAccount, BrokerAccountSchema } from '../brokers/broker-account.sc
 import { StrategyAssignment, StrategyAssignmentSchema } from '../strategies/strategy-assignment.schema';
 import { BillingController } from './billing.controller';
 import { BillingWebhookController } from './billing-webhook.controller';
+import { RazorpayCheckoutController } from './razorpay-checkout.controller';
+import { PublicBillingController } from './public-billing.controller';
 import { BillingService } from './billing.service';
 import { StripeCheckoutService } from './stripe-checkout.service';
 import { StripePortalService } from './stripe-portal.service';
@@ -16,6 +18,7 @@ import { RazorpayGatewayService } from './gateways/razorpay-gateway.service';
 import { CashfreeGatewayService } from './gateways/cashfree-gateway.service';
 import { PayuGatewayService } from './gateways/payu-gateway.service';
 import { PaymentRequest, PaymentRequestSchema } from './payment-request.schema';
+import { RazorpayOrder, RazorpayOrderSchema } from './razorpay-order.schema';
 import { BillingPlanRecord, BillingPlanSchema } from './billing-plan.schema';
 import { BillingPlanService } from './billing-plan.service';
 import { Subscription, SubscriptionSchema } from './subscription.schema';
@@ -39,6 +42,7 @@ import { User, UserSchema } from '../users/user.schema';
       { name: StrategyAssignment.name, schema: StrategyAssignmentSchema },
       { name: AutoTradeSession.name, schema: AutoTradeSessionSchema },
       { name: PaymentRequest.name, schema: PaymentRequestSchema },
+      { name: RazorpayOrder.name, schema: RazorpayOrderSchema },
       { name: BillingPlanRecord.name, schema: BillingPlanSchema },
       { name: User.name, schema: UserSchema },
       { name: Invoice.name, schema: InvoiceSchema },
@@ -46,7 +50,7 @@ import { User, UserSchema } from '../users/user.schema';
       { name: InvoiceSettings.name, schema: InvoiceSettingsSchema },
     ]),
   ],
-  controllers: [BillingController, BillingWebhookController],
+  controllers: [BillingController, BillingWebhookController, RazorpayCheckoutController, PublicBillingController],
   providers: [
     BillingPlanService,
     BillingService,

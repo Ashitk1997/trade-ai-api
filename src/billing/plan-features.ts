@@ -31,7 +31,47 @@ export type AddonGrant = {
   planId: string;
   currentPeriodEnd?: Date | string | null;
   source?: string;
+  pausedRemainingMs?: number | null;
+  pausedAt?: Date | string | null;
 };
+
+/** Only bought add-ons need a paid plan. Owner grants ('admin') and the free-trial one ('trial') always run. */
+export function addonNeedsPlan(addon: AddonGrant): boolean {
+  return addon.source === 'payment';
+}
+
+export function isAddonPaused(addon: AddonGrant): boolean {
+  return (addon.pausedRemainingMs ?? 0) > 0;
+}
+
+/**
+ * What to do with a bought add-on given whether a paid plan is active:
+ * - no plan, add-on still has time → pause it from `pauseAt` (when the plan ended, never before it was granted);
+ * - plan active, add-on paused → resume with the time that was left, from now.
+ */
+export function addonPauseChange(
+  addon: AddonGrant & { grantedAt?: Date | string | null },
+  planActive: boolean,
+  now: Date,
+  planEndedAt?: Date | null,
+): { pause: { at: Date; remainingMs: number } } | { resume: { end: Date } } | null {
+  if (!addonNeedsPlan(addon)) return null;
+  if (planActive) {
+    return isAddonPaused(addon) ? { resume: { end: new Date(now.getTime() + addon.pausedRemainingMs!) } } : null;
+  }
+  if (isAddonPaused(addon) || !addon.currentPeriodEnd) return null;
+  let at = planEndedAt && planEndedAt.getTime() < now.getTime() ? planEndedAt : now;
+  if (addon.grantedAt && new Date(addon.grantedAt).getTime() > at.getTime()) at = new Date(addon.grantedAt);
+  const remainingMs = new Date(addon.currentPeriodEnd).getTime() - at.getTime();
+  return remainingMs > 0 ? { pause: { at, remainingMs } } : null;
+}
+
+/** Current end of an add-on for extending it: a paused one counts its remaining time from now. */
+export function addonCurrentEnd(addon: AddonGrant | undefined, now = new Date()): Date | undefined {
+  if (!addon) return undefined;
+  if (isAddonPaused(addon)) return new Date(now.getTime() + addon.pausedRemainingMs!);
+  return addon.currentPeriodEnd ? new Date(addon.currentPeriodEnd) : undefined;
+}
 
 /** An add-on counts while its period has not ended. */
 export function isAddonActive(addon: AddonGrant, now = new Date()): boolean {

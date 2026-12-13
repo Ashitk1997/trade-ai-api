@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Types } from 'mongoose';
 import { PlanId } from './subscription.schema';
+import { InvoiceTax, InvoiceTaxSchema } from './invoice.schema';
 
 export type PaymentRequestStatus = 'pending' | 'approved' | 'rejected';
 
@@ -21,11 +22,13 @@ export class PaymentRequest {
   @Prop({ type: String, enum: ['plan', 'addon'], default: 'plan' })
   kind!: 'plan' | 'addon';
 
-  @Prop({ required: true })
-  amountUsd!: number;
 
   @Prop({ required: true })
   amountInr!: number;
+
+  /** GST charged (amountInr is then the total incl. GST). Missing = no GST. */
+  @Prop({ type: InvoiceTaxSchema })
+  tax?: InvoiceTax;
 
   @Prop({ required: true, trim: true })
   payerName!: string;

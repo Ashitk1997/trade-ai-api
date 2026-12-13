@@ -1,6 +1,9 @@
 /** Pure helpers for the user profile (kept separate so they are easy to test). */
 
-export const PROFILE_FIELDS = ['fullName', 'phone', 'country', 'city', 'timezone', 'dateOfBirth', 'telegramUsername'] as const;
+export const PROFILE_FIELDS = ['fullName', 'phone', 'country', 'city', 'timezone', 'dateOfBirth', 'telegramUsername', 'language'] as const;
+
+/** App language for help text (info tips). Missing = English. */
+export const APP_LANGUAGES = ['en', 'mr', 'hi'] as const;
 export type ProfileField = (typeof PROFILE_FIELDS)[number];
 
 export function isValidTimeZone(zone: string): boolean {

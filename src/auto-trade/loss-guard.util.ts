@@ -11,6 +11,18 @@
  *
  * It only acts while the broker stop is still beyond X; once profit protection or a trail has moved the
  * stop to X or better, the broker stop protects the trade and the guard stays out of the way.
+ *
+ * Re-entry trades and profit protection (only when the account/session has profit protection on):
+ *   - a re-entry books as soon as the price gives back `retracePct` of its move above the re-entry price, with
+ *     no minimum move beyond a small nudge (10 pips; XAUUSD 1.0). Re-entry 3997.5, peak 4002.5, 50% → books at 4000.
+ *   - 0.01 lot closes in full; a bigger position books `bookPct` of its lots and the rest keeps running.
+ *   - after a full close the cycle continues: the next re-entry waits for the price to pass that peak again
+ *     (or, if it falls back below X first, for the usual "back past X").
+ *
+ * AI re-entry (`aiReentry`, off by default): while flat with the price between the original SL and X, re-enter
+ * early when the owner's Fusion score for the symbol points the trade's way (≥ `aiReentryMinScore`, fresh) and the
+ * price has bounced a nudge off its worst level since the exit. That trade gets its own SL `aiReentrySlPoints`
+ * away, no early exit at X, and the cycle ends when that SL is hit.
  */
 
 export type LossGuardBufferMode = 'pips' | 'usd';
@@ -29,6 +41,12 @@ export type LossGuardSettings = {
   bufferUsdPer001: number;
   /** The price must stay back past the exit level this long (and this long after the exit) before re-entry. */
   reEntryDelaySec: number;
+  /** Re-enter early (between the SL and X) when the Fusion direction agrees. */
+  aiReentry: boolean;
+  /** Stop distance (price points) for an AI re-entry. */
+  aiReentrySlPoints: number;
+  /** Fusion score (0–10) the trade's way needed for an AI re-entry. */
+  aiReentryMinScore: number;
 };
 
 export const LOSS_GUARD_DEFAULTS: LossGuardSettings = {
@@ -37,6 +55,9 @@ export const LOSS_GUARD_DEFAULTS: LossGuardSettings = {
   bufferPips: 30,
   bufferUsdPer001: 1,
   reEntryDelaySec: 10,
+  aiReentry: false,
+  aiReentrySlPoints: 5,
+  aiReentryMinScore: 5,
 };
 
 export const LOSS_GUARD_LIMITS = {
@@ -46,6 +67,10 @@ export const LOSS_GUARD_LIMITS = {
   maxUsd: 100_000,
   minDelaySec: 3,
   maxDelaySec: 600,
+  minAiSlPoints: 0.1,
+  maxAiSlPoints: 5000,
+  minAiScore: 1,
+  maxAiScore: 10,
 } as const;
 
 export function normalizeLossGuard(raw?: Partial<LossGuardSettings> | null): LossGuardSettings {
@@ -53,6 +78,8 @@ export function normalizeLossGuard(raw?: Partial<LossGuardSettings> | null): Los
   const pips = Number(raw.bufferPips);
   const usd = Number(raw.bufferUsdPer001);
   const delay = Number(raw.reEntryDelaySec);
+  const aiSl = Number(raw.aiReentrySlPoints);
+  const aiScore = Number(raw.aiReentryMinScore);
   return {
     enabled: true,
     bufferMode: raw.bufferMode === 'usd' ? 'usd' : 'pips',
@@ -65,6 +92,13 @@ export function normalizeLossGuard(raw?: Partial<LossGuardSettings> | null): Los
     reEntryDelaySec: Number.isFinite(delay)
       ? Math.min(LOSS_GUARD_LIMITS.maxDelaySec, Math.max(LOSS_GUARD_LIMITS.minDelaySec, Math.round(delay)))
       : LOSS_GUARD_DEFAULTS.reEntryDelaySec,
+    aiReentry: raw.aiReentry === true,
+    aiReentrySlPoints: Number.isFinite(aiSl) && aiSl > 0
+      ? Math.min(LOSS_GUARD_LIMITS.maxAiSlPoints, Math.max(LOSS_GUARD_LIMITS.minAiSlPoints, aiSl))
+      : LOSS_GUARD_DEFAULTS.aiReentrySlPoints,
+    aiReentryMinScore: Number.isFinite(aiScore) && aiScore > 0
+      ? Math.min(LOSS_GUARD_LIMITS.maxAiScore, Math.max(LOSS_GUARD_LIMITS.minAiScore, aiScore))
+      : LOSS_GUARD_DEFAULTS.aiReentryMinScore,
   };
 }
 
@@ -173,40 +207,135 @@ export function lossGuardTargetTouched(side: 'BUY' | 'SELL', mark: number, takeP
 
 export type LossGuardWaitState = {
   side: 'BUY' | 'SELL';
+  /** Needed for the AI re-entry (nudge size, price rounding). */
+  symbol?: string;
   exitPrice: number;
   stopLoss: number;
   takeProfit?: number | null;
   exitedAt: Date | string | number;
   /** First time the price was seen back past the exit level since the last dip; null when it is not. */
   backSince?: Date | string | number | null;
+  /** After a profit book closed a re-entry in full: re-enter only past this peak (cleared on a fall back below X). */
+  reentryLevel?: number | null;
+  /** Worst price since the exit (BUY: lowest bid, SELL: highest ask), for the AI re-entry bounce. */
+  worstSinceExit?: number | null;
 };
 
 export type LossGuardWaitDecision =
   | { action: 'complete'; reason: 'stop_touched' | 'target_touched' }
-  | { action: 'wait'; backSince: Date | null }
-  | { action: 'reenter' };
+  | { action: 'wait'; backSince: Date | null; reentryLevel: number | null; worstSinceExit: number | null }
+  | { action: 'reenter'; ai: false }
+  | { action: 'reenter'; ai: true; stopLoss: number; score: number };
 
-/** What to do while flat after a loss-guard exit. Pure: the caller persists `backSince`. */
+/** Small move used as the re-entry profit gate and the AI bounce: 10 pips (XAUUSD 1.0), or 1.0 when unknown. */
+export function lossGuardNudge(symbol?: string): number {
+  const pip = symbol ? lossGuardPipSize(symbol) : null;
+  return pip ? pip * 10 : 1;
+}
+
+/** Price is on the loss side of X (between the original SL and X while the SL is untouched). */
+export function lossGuardBelowExit(side: 'BUY' | 'SELL', mark: number, exitPrice: number): boolean {
+  return side === 'BUY' ? mark < exitPrice : mark > exitPrice;
+}
+
+/** Whether an AI re-entry could fire now, so the caller only looks up the Fusion score when it matters. */
+export function lossGuardWantsAiScore(
+  state: Pick<LossGuardWaitState, 'side' | 'exitPrice' | 'stopLoss'>,
+  mark: number,
+  settings: Pick<LossGuardSettings, 'aiReentry'>,
+): boolean {
+  if (!settings.aiReentry || !(mark > 0)) return false;
+  if (lossGuardStopTouched(state.side, mark, state.stopLoss)) return false;
+  return lossGuardBelowExit(state.side, mark, state.exitPrice);
+}
+
+/**
+ * What to do while flat after a loss-guard exit (or a full profit book of a re-entry). Pure: the caller
+ * persists `backSince`, `reentryLevel` and `worstSinceExit`. `aiScore` is the owner's fresh Fusion score for the
+ * symbol (+ = BUY, − = SELL), or null when there is none.
+ */
 export function lossGuardWaitDecision(
   state: LossGuardWaitState,
   mark: number,
-  settings: Pick<LossGuardSettings, 'reEntryDelaySec'>,
+  settings: Pick<LossGuardSettings, 'reEntryDelaySec'> & Partial<Pick<LossGuardSettings, 'aiReentry' | 'aiReentrySlPoints' | 'aiReentryMinScore'>>,
   now: Date = new Date(),
+  aiScore: number | null = null,
 ): LossGuardWaitDecision {
+  const keep = {
+    backSince: toDate(state.backSince),
+    reentryLevel: state.reentryLevel ?? null,
+    worstSinceExit: state.worstSinceExit ?? null,
+  };
   if (lossGuardStopTouched(state.side, mark, state.stopLoss)) return { action: 'complete', reason: 'stop_touched' };
   if (lossGuardTargetTouched(state.side, mark, state.takeProfit)) return { action: 'complete', reason: 'target_touched' };
-  if (!(mark > 0)) return { action: 'wait', backSince: toDate(state.backSince) };
+  if (!(mark > 0)) return { action: 'wait', ...keep };
 
-  const back = state.side === 'BUY' ? mark > state.exitPrice : mark < state.exitPrice;
-  if (!back) return { action: 'wait', backSince: null };
-
+  const worst = keep.worstSinceExit === null
+    ? mark
+    : state.side === 'BUY' ? Math.min(keep.worstSinceExit, mark) : Math.max(keep.worstSinceExit, mark);
+  const belowExit = lossGuardBelowExit(state.side, mark, state.exitPrice);
+  // A fall back below X after a profit book returns the cycle to the usual "back past X" rule.
+  const reentryLevel = belowExit || !(keep.reentryLevel && keep.reentryLevel > 0) ? null : keep.reentryLevel;
+  const level = reentryLevel ?? state.exitPrice;
   const delayMs = settings.reEntryDelaySec * 1000;
-  const since = toDate(state.backSince) ?? now;
   const exitedAt = toDate(state.exitedAt) ?? now;
-  if (now.getTime() - since.getTime() >= delayMs && now.getTime() - exitedAt.getTime() >= delayMs) {
-    return { action: 'reenter' };
+  const exitDelayDone = now.getTime() - exitedAt.getTime() >= delayMs;
+
+  const back = state.side === 'BUY' ? mark > level : mark < level;
+  if (back) {
+    const since = keep.backSince ?? now;
+    if (now.getTime() - since.getTime() >= delayMs && exitDelayDone) return { action: 'reenter', ai: false };
+    return { action: 'wait', backSince: since, reentryLevel, worstSinceExit: worst };
   }
-  return { action: 'wait', backSince: since };
+
+  if (settings.aiReentry && belowExit && exitDelayDone && aiScore !== null && Number.isFinite(aiScore)) {
+    const minScore = settings.aiReentryMinScore ?? LOSS_GUARD_DEFAULTS.aiReentryMinScore;
+    const agrees = state.side === 'BUY' ? aiScore >= minScore : aiScore <= -minScore;
+    const bounced = state.side === 'BUY'
+      ? mark - worst >= lossGuardNudge(state.symbol) - 1e-9
+      : worst - mark >= lossGuardNudge(state.symbol) - 1e-9;
+    if (agrees && bounced) {
+      const slPts = settings.aiReentrySlPoints ?? LOSS_GUARD_DEFAULTS.aiReentrySlPoints;
+      const raw = state.side === 'BUY' ? mark - slPts : mark + slPts;
+      const grid = state.symbol ? lossGuardPipSize(state.symbol) : null;
+      return { action: 'reenter', ai: true, stopLoss: grid ? roundTo(raw, grid) : raw, score: aiScore };
+    }
+  }
+  return { action: 'wait', backSince: null, reentryLevel, worstSinceExit: worst };
+}
+
+/**
+ * A re-entry trade (profit protection on): book once the price gives back `retracePct` of its move from the
+ * re-entry price, while still in profit. No minimum move beyond the nudge. `bookedPeak` stops a second book
+ * at the same peak.
+ */
+export function lossGuardReentryShouldBook(input: {
+  side: 'BUY' | 'SELL';
+  symbol?: string;
+  entryPrice: number;
+  peak: number;
+  mark: number;
+  retracePct: number;
+  bookedPeak?: number | null;
+}): boolean {
+  const { side, entryPrice, peak, mark } = input;
+  if (!(entryPrice > 0) || !(peak > 0) || !(mark > 0)) return false;
+  const gained = side === 'BUY' ? peak - entryPrice : entryPrice - peak;
+  if (gained + 1e-9 < lossGuardNudge(input.symbol)) return false;
+  const booked = input.bookedPeak;
+  if (booked && booked > 0 && (side === 'BUY' ? booked >= peak - 1e-9 : booked <= peak + 1e-9)) return false;
+  const retrace = Math.min(99, Math.max(1, Math.round(input.retracePct))) / 100;
+  const level = side === 'BUY' ? entryPrice + gained * (1 - retrace) : entryPrice - gained * (1 - retrace);
+  return side === 'BUY' ? mark <= level && mark > entryPrice : mark >= level && mark < entryPrice;
+}
+
+/** Lots to close on a re-entry book: 0 means close in full (0.01 lot cannot be split). */
+export function lossGuardReentryBookVolume(openLots: number, bookPct: number): number {
+  if (!(openLots > 0.0100001)) return 0;
+  const pct = Math.min(99, Math.max(1, Math.round(bookPct))) / 100;
+  const slice = Math.round(openLots * pct * 100) / 100;
+  if (slice < 0.01 || slice >= openLots - 0.000_5) return 0;
+  return slice;
 }
 
 function toDate(value: Date | string | number | null | undefined): Date | null {

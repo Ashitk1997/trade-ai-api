@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BillingService } from './billing.service';
 import { ManualPaymentService } from './manual-payment.service';
+import { InvoiceService } from './invoice.service';
 import { StripeCheckoutService } from './stripe-checkout.service';
 import { CashfreeGatewayService } from './gateways/cashfree-gateway.service';
 import { PayuGatewayService } from './gateways/payu-gateway.service';
@@ -13,7 +14,8 @@ import {
   PaymentGatewayId,
   isPaymentGatewayId,
 } from './payment-gateway.types';
-import { SubscriptionPlanId } from './subscription.schema';
+import { PlanId, SubscriptionPlanId, isLegacyPlanId } from './subscription.schema';
+import type { GstBuyer } from './invoice.service';
 
 const GATEWAY_META: Record<
   PaymentGatewayId,
@@ -34,8 +36,8 @@ const GATEWAY_META: Record<
   razorpay: {
     label: 'Razorpay',
     region: 'IN',
-    description: 'UPI, cards, netbanking — optional; keys + webhook hooks ready.',
-    integrationStatus: 'keys_ready',
+    description: 'UPI, cards, netbanking — Standard Checkout modal, signature-verified.',
+    integrationStatus: 'live',
   },
   cashfree: {
     label: 'Cashfree',
@@ -67,6 +69,7 @@ export class PaymentGatewayService {
     private readonly razorpay: RazorpayGatewayService,
     private readonly cashfree: CashfreeGatewayService,
     private readonly payu: PayuGatewayService,
+    private readonly invoices: InvoiceService,
   ) {}
 
   resolveActiveGateway(): PaymentGatewayId {
@@ -93,11 +96,12 @@ export class PaymentGatewayService {
     }));
   }
 
-  getPublicConfig() {
+  async getPublicConfig() {
     const activeGateway = this.resolveActiveGateway();
     const manual = this.manualPayment.getManualConfigPayload();
     return {
       activeGateway,
+      gst: await this.invoices.getPublicGst(),
       mode: activeGateway,
       gateways: this.listGateways(),
       manual,
@@ -112,8 +116,15 @@ export class PaymentGatewayService {
     return this.resolveActiveGateway() === 'manual';
   }
 
-  async checkout(userId: string, email: string, planId: SubscriptionPlanId): Promise<GatewayCheckoutResult> {
+  /** Razorpay sells every priced plan and add-on in the catalog; the other gateways only the original three. */
+  async checkout(userId: string, email: string, planId: PlanId, buyer: GstBuyer = {}): Promise<GatewayCheckoutResult> {
     const gateway = this.resolveActiveGateway();
+    if (gateway === 'razorpay') {
+      return this.razorpay.createCheckout(userId, email, planId, buyer);
+    }
+    if (!isLegacyPlanId(planId)) {
+      throw new BadRequestException('Invalid planId.');
+    }
     if (gateway === 'manual' && (planId === 'starter' || planId === 'pro' || planId === 'nexus')) {
       return {
         gateway: 'manual',
@@ -135,9 +146,6 @@ export class PaymentGatewayService {
         status: 'catalog',
         message: stripe.message ?? 'Plan updated (catalog fallback).',
       };
-    }
-    if (gateway === 'razorpay') {
-      return this.razorpay.createCheckout(userId, email, planId);
     }
     if (gateway === 'cashfree') {
       return this.cashfree.createCheckout(userId, email, planId);

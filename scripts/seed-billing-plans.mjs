@@ -29,7 +29,7 @@ const CATALOG_PLANS = [
   {
     planId: 'starter',
     name: 'Starter',
-    priceMonthlyUsd: 50,
+    priceMonthlyInr: 4200,
     mt5Accounts: 1,
     strategies: 2,
     periodType: 'market_days',
@@ -45,7 +45,7 @@ const CATALOG_PLANS = [
   {
     planId: 'pro',
     name: 'Pro',
-    priceMonthlyUsd: 100,
+    priceMonthlyInr: 8400,
     mt5Accounts: 2,
     strategies: 5,
     periodType: 'calendar_month',
@@ -57,7 +57,7 @@ const CATALOG_PLANS = [
   {
     planId: 'nexus',
     name: 'Nexus AI',
-    priceMonthlyUsd: 250,
+    priceMonthlyInr: 21000,
     mt5Accounts: 5,
     strategies: 10,
     periodType: 'calendar_month',
@@ -79,14 +79,15 @@ async function main() {
       { planId: seed.planId },
       {
         $set: { ...seed, active: true, updatedAt: now },
+        $unset: { priceMonthlyUsd: '' },
         $setOnInsert: { createdAt: now },
       },
       { upsert: true },
     );
     const action = result.upsertedCount ? 'inserted' : result.modifiedCount ? 'updated' : 'unchanged';
-    console.log(`${seed.planId}: ${action} — $${seed.priceMonthlyUsd}, ${seed.mt5Accounts} MT5, ${seed.strategies} strategies`);
+    console.log(`${seed.planId}: ${action} — ₹${seed.priceMonthlyInr}, ${seed.mt5Accounts} MT5, ${seed.strategies} strategies`);
   }
-  const rows = await coll.find({}).project({ planId: 1, priceMonthlyUsd: 1, mt5Accounts: 1, strategies: 1, periodType: 1, marketDaysInPeriod: 1 }).sort({ sortOrder: 1 }).toArray();
+  const rows = await coll.find({}).project({ planId: 1, priceMonthlyInr: 1, mt5Accounts: 1, strategies: 1, periodType: 1, marketDaysInPeriod: 1 }).sort({ sortOrder: 1 }).toArray();
   console.log('\nCurrent billing_plans:', JSON.stringify(rows, null, 2));
   await mongoose.disconnect();
 }

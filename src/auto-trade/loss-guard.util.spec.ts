@@ -13,8 +13,8 @@ describe('loss guard', () => {
   it('is off unless enabled, and clamps input', () => {
     expect(normalizeLossGuard(undefined).enabled).toBe(false);
     expect(normalizeLossGuard({ enabled: false, bufferPips: 5 }).enabled).toBe(false);
-    expect(normalizeLossGuard({ enabled: true, bufferPips: 0, reEntryDelaySec: 0 })).toEqual({ enabled: true, bufferMode: 'pips', bufferPips: 1, bufferUsdPer001: 1, reEntryDelaySec: 3 });
-    expect(normalizeLossGuard({ enabled: true })).toEqual({ enabled: true, bufferMode: 'pips', bufferPips: 30, bufferUsdPer001: 1, reEntryDelaySec: 10 });
+    expect(normalizeLossGuard({ enabled: true, bufferPips: 0, reEntryDelaySec: 0 })).toEqual({ enabled: true, bufferMode: 'pips', bufferPips: 1, bufferUsdPer001: 1, reEntryDelaySec: 3, aiReentry: false, aiReentrySlPoints: 5, aiReentryMinScore: 5 });
+    expect(normalizeLossGuard({ enabled: true })).toEqual({ enabled: true, bufferMode: 'pips', bufferPips: 30, bufferUsdPer001: 1, reEntryDelaySec: 10, aiReentry: false, aiReentrySlPoints: 5, aiReentryMinScore: 5 });
   });
 
   it('dollar mode: saved rows without a mode stay on pips; new settings default to $1 per 0.01 lot', () => {
@@ -98,23 +98,23 @@ describe('loss guard', () => {
     const settings = { reEntryDelaySec: 10 };
 
     it('waits while the price stays at or below the exit level', () => {
-      expect(lossGuardWaitDecision(base, 3995, settings, at(30))).toEqual({ action: 'wait', backSince: null });
-      expect(lossGuardWaitDecision(base, 3997, settings, at(30))).toEqual({ action: 'wait', backSince: null });
+      expect(lossGuardWaitDecision(base, 3995, settings, at(30))).toMatchObject({ action: 'wait', backSince: null });
+      expect(lossGuardWaitDecision(base, 3997, settings, at(30))).toMatchObject({ action: 'wait', backSince: null });
     });
 
     it('re-enters only after the price has stayed back above 3997 for the delay', () => {
       const first = lossGuardWaitDecision(base, 3997.5, settings, at(20));
-      expect(first).toEqual({ action: 'wait', backSince: at(20) });
-      expect(lossGuardWaitDecision({ ...base, backSince: at(20) }, 3997.6, settings, at(25))).toEqual({ action: 'wait', backSince: at(20) });
-      expect(lossGuardWaitDecision({ ...base, backSince: at(20) }, 3997.8, settings, at(30))).toEqual({ action: 'reenter' });
+      expect(first).toMatchObject({ action: 'wait', backSince: at(20) });
+      expect(lossGuardWaitDecision({ ...base, backSince: at(20) }, 3997.6, settings, at(25))).toMatchObject({ action: 'wait', backSince: at(20) });
+      expect(lossGuardWaitDecision({ ...base, backSince: at(20) }, 3997.8, settings, at(30))).toEqual({ action: 'reenter', ai: false });
     });
 
     it('a dip back to 3997 restarts the wait (whipsaw guard)', () => {
-      expect(lossGuardWaitDecision({ ...base, backSince: at(20) }, 3996.9, settings, at(28))).toEqual({ action: 'wait', backSince: null });
+      expect(lossGuardWaitDecision({ ...base, backSince: at(20) }, 3996.9, settings, at(28))).toMatchObject({ action: 'wait', backSince: null });
     });
 
     it('never re-enters sooner than the delay after the exit', () => {
-      expect(lossGuardWaitDecision({ ...base, backSince: at(0) }, 3998, settings, at(5))).toEqual({ action: 'wait', backSince: at(0) });
+      expect(lossGuardWaitDecision({ ...base, backSince: at(0) }, 3998, settings, at(5))).toMatchObject({ action: 'wait', backSince: at(0) });
     });
 
     it('ends for good when the original SL or the TP is touched', () => {
@@ -124,14 +124,14 @@ describe('loss guard', () => {
     });
 
     it('keeps going near the SL without touching it (no cycle cap)', () => {
-      expect(lossGuardWaitDecision(base, 3990.1, settings, at(40))).toEqual({ action: 'wait', backSince: null });
+      expect(lossGuardWaitDecision(base, 3990.1, settings, at(40))).toMatchObject({ action: 'wait', backSince: null });
     });
   });
 
   it('SELL waits for the ask to come back below the exit level', () => {
     const t0 = new Date('2026-12-12T10:00:00Z');
     const state = { side: 'SELL' as const, exitPrice: 4003, stopLoss: 4010, exitedAt: t0, backSince: t0 };
-    expect(lossGuardWaitDecision(state, 4002.5, { reEntryDelaySec: 10 }, new Date(t0.getTime() + 15_000))).toEqual({ action: 'reenter' });
+    expect(lossGuardWaitDecision(state, 4002.5, { reEntryDelaySec: 10 }, new Date(t0.getTime() + 15_000))).toEqual({ action: 'reenter', ai: false });
     expect(lossGuardWaitDecision(state, 4010, { reEntryDelaySec: 10 }, new Date(t0.getTime() + 15_000))).toEqual({ action: 'complete', reason: 'stop_touched' });
   });
 });

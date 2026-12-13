@@ -1,4 +1,4 @@
-import { IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { PLAN_ID_PATTERN } from '../plan-features';
 import { PlanId } from '../subscription.schema';
 
@@ -26,4 +26,16 @@ export class SubmitManualPaymentDto {
     message: 'Screenshot must be a PNG or JPEG data URL.',
   })
   screenshotDataUrl!: string;
+
+  /** GST place of supply (state code); required only while GST is on. */
+  @IsOptional()
+  @IsString()
+  @Matches(/^[0-9]{2}$/, { message: 'Invalid state.' })
+  buyerStateCode?: string;
+
+  /** Optional business GSTIN for a B2B tax invoice. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(15)
+  buyerGstin?: string;
 }

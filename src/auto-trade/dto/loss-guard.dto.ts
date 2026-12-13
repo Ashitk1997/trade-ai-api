@@ -30,4 +30,23 @@ export class LossGuardDto {
   @Min(LOSS_GUARD_LIMITS.minDelaySec)
   @Max(LOSS_GUARD_LIMITS.maxDelaySec)
   reEntryDelaySec?: number;
+
+  /** Re-enter early between the SL and the exit level when the Fusion direction agrees. */
+  @IsOptional()
+  @IsBoolean()
+  aiReentry?: boolean;
+
+  /** Stop distance (price points) of an AI re-entry. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(LOSS_GUARD_LIMITS.minAiSlPoints)
+  @Max(LOSS_GUARD_LIMITS.maxAiSlPoints)
+  aiReentrySlPoints?: number;
+
+  /** Fusion score (1–10) the trade's way needed for an AI re-entry. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 1 })
+  @Min(LOSS_GUARD_LIMITS.minAiScore)
+  @Max(LOSS_GUARD_LIMITS.maxAiScore)
+  aiReentryMinScore?: number;
 }

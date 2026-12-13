@@ -21,8 +21,9 @@ export class BillingPlanRecord {
   @Prop({ required: true, trim: true })
   name!: string;
 
+  /** Price in ₹ per period (before GST). */
   @Prop({ required: true, default: 0, min: 0 })
-  priceMonthlyUsd!: number;
+  priceMonthlyInr!: number;
 
   @Prop({ required: true, default: 1, min: 0 })
   mt5Accounts!: number;

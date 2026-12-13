@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, Logger, NotFoundException, OnApplicationBootstrap } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnApplicationBootstrap } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { randomUUID } from 'node:crypto';
@@ -6,10 +6,29 @@ import { Model, Types } from 'mongoose';
 import { processHasRole } from '../modules/platform/process-roles';
 import { BillingPlanService } from './billing-plan.service';
 import { Invoice, InvoiceCounter, InvoiceSeller, InvoiceSettings } from './invoice.schema';
+import {
+  computeGst,
+  GST_STATES,
+  type GstBreakdown,
+  type GstConfig,
+  isGstStateCode,
+  isValidGstin,
+  normalizeGstin,
+  SAC_PATTERN,
+} from './gst.util';
 import { escapeRegex, financialYearOf, formatInvoiceNo, istMonthKey } from './invoice.util';
 import { PaymentRequest } from './payment-request.schema';
 
-export type InvoiceSettingsInput = Partial<Omit<InvoiceSeller, never>>;
+export type InvoiceSettingsInput = Partial<Omit<InvoiceSeller, never>> & {
+  gstEnabled?: boolean;
+  gstin?: string;
+  gstStateCode?: string;
+  gstRatePercent?: number;
+  sacCode?: string;
+};
+
+/** Buyer details needed to charge GST (state = place of supply). */
+export type GstBuyer = { stateCode?: string; gstin?: string };
 
 type IssueInput = {
   userId: string;
@@ -20,8 +39,7 @@ type IssueInput = {
   periodStart?: Date;
   periodEnd?: Date;
   amountInr: number;
-  amountUsd: number;
-  method: 'upi' | 'complimentary';
+  method: 'upi' | 'razorpay' | 'complimentary';
   source: 'payment' | 'owner_grant';
   sourceKey: string;
   paymentRequestId?: Types.ObjectId;
@@ -29,6 +47,8 @@ type IssueInput = {
   payerName?: string;
   issuedAt?: Date;
   note?: string;
+  /** GST breakdown when GST was charged; amountInr is then the total incl. GST. */
+  tax?: GstBreakdown;
 };
 
 export type InvoiceListQuery = {
@@ -79,13 +99,109 @@ export class InvoiceService implements OnApplicationBootstrap {
     };
   }
 
-  async updateSettings(input: InvoiceSettingsInput): Promise<InvoiceSeller> {
-    const set: Record<string, string> = {};
+  /** Owner view: seller details plus the GST settings. */
+  async getOwnerSettings() {
+    const [seller, gst] = await Promise.all([this.getSettings(), this.getGstConfig()]);
+    return {
+      ...seller,
+      gstEnabled: gst.enabled,
+      gstin: gst.gstin,
+      gstStateCode: gst.stateCode,
+      gstRatePercent: gst.ratePercent,
+      sacCode: gst.sacCode,
+      gstStates: GST_STATES,
+    };
+  }
+
+  async updateSettings(input: InvoiceSettingsInput) {
+    const set: Record<string, string | number | boolean> = {};
     for (const key of ['name', 'address', 'email', 'phone', 'pan', 'footer'] as const) {
       if (input[key] !== undefined) set[key] = String(input[key]).trim();
     }
+
+    // GST: validate the settings as they will be after this update.
+    const current = await this.getGstConfig();
+    const next: GstConfig = {
+      enabled: input.gstEnabled ?? current.enabled,
+      gstin: input.gstin !== undefined ? normalizeGstin(input.gstin) : current.gstin,
+      stateCode: current.stateCode,
+      ratePercent: input.gstRatePercent ?? current.ratePercent,
+      sacCode: input.sacCode !== undefined ? String(input.sacCode).trim() : current.sacCode,
+    };
+    if (next.gstin && !isValidGstin(next.gstin)) {
+      throw new BadRequestException('GSTIN is not valid (15 characters, e.g. 27ABCDE1234F1Z5).');
+    }
+    // The seller's state is the GSTIN's first two digits; without a GSTIN the owner may still pick one.
+    next.stateCode = next.gstin ? next.gstin.slice(0, 2) : (input.gstStateCode ?? current.stateCode);
+    if (next.stateCode && !isGstStateCode(next.stateCode)) {
+      throw new BadRequestException('Unknown GST state code.');
+    }
+    if (next.sacCode && !SAC_PATTERN.test(next.sacCode)) {
+      throw new BadRequestException('SAC code must be 4–8 digits.');
+    }
+    if (!(next.ratePercent >= 0 && next.ratePercent <= 40)) {
+      throw new BadRequestException('GST rate must be between 0 and 40%.');
+    }
+    if (next.enabled && (!next.gstin || !next.sacCode || !(next.ratePercent > 0))) {
+      throw new BadRequestException(
+        'To turn GST on, set a valid GSTIN, the SAC code and the rate. Without GST registration you may not charge GST.',
+      );
+    }
+    Object.assign(set, {
+      gstEnabled: next.enabled,
+      gstin: next.gstin,
+      gstStateCode: next.stateCode,
+      gstRatePercent: next.ratePercent,
+      sacCode: next.sacCode,
+    });
     await this.settingsModel.updateOne({ _id: SETTINGS_ID }, { $set: set }, { upsert: true }).exec();
-    return this.getSettings();
+    return this.getOwnerSettings();
+  }
+
+  // ── GST ──────────────────────────────────────────────────────────────
+
+  async getGstConfig(): Promise<GstConfig> {
+    const row = await this.settingsModel.findById(SETTINGS_ID).lean().exec();
+    const rate = Number(row?.gstRatePercent);
+    return {
+      enabled: Boolean(row?.gstEnabled),
+      gstin: row?.gstin ?? '',
+      stateCode: row?.gstStateCode ?? '',
+      ratePercent: Number.isFinite(rate) ? rate : 18,
+      sacCode: row?.sacCode ?? '',
+    };
+  }
+
+  /** What checkout screens need: is GST on, at what rate, and the list of states to pick from. */
+  async getPublicGst() {
+    const gst = await this.getGstConfig();
+    return {
+      enabled: gst.enabled,
+      ratePercent: gst.enabled ? gst.ratePercent : 0,
+      sellerStateCode: gst.enabled ? gst.stateCode : '',
+      states: GST_STATES,
+    };
+  }
+
+  /**
+   * GST for a sale of `taxableInr`, or undefined when GST is off. When on, the buyer's state is
+   * required (place of supply); a buyer GSTIN, if given, must be valid and from that state.
+   */
+  async quoteGst(taxableInr: number, buyer: GstBuyer = {}): Promise<GstBreakdown | undefined> {
+    const gst = await this.getGstConfig();
+    if (!gst.enabled) return undefined;
+    const stateCode = String(buyer.stateCode ?? '').trim();
+    if (!isGstStateCode(stateCode)) {
+      throw new BadRequestException('Select your state to calculate GST.');
+    }
+    const gstin = normalizeGstin(buyer.gstin);
+    if (gstin) {
+      if (!isValidGstin(gstin)) throw new BadRequestException('Your GSTIN is not valid.');
+      if (gstin.slice(0, 2) !== stateCode) {
+        throw new BadRequestException('Your GSTIN belongs to a different state than the one selected.');
+      }
+    }
+    return computeGst(taxableInr, gst, { stateCode, gstin });
   }
 
   // ── Issuing ──────────────────────────────────────────────────────────
@@ -124,7 +240,6 @@ export class InvoiceService implements OnApplicationBootstrap {
         periodStart: input.periodStart,
         periodEnd: input.periodEnd,
         amountInr: Math.max(0, Math.round(input.amountInr * 100) / 100),
-        amountUsd: Math.max(0, Math.round(input.amountUsd * 100) / 100),
         method: input.method,
         source: input.source,
         sourceKey: input.sourceKey,
@@ -134,6 +249,7 @@ export class InvoiceService implements OnApplicationBootstrap {
         issuedAt,
         seller: await this.getSettings(),
         note: input.note,
+        ...(input.tax ? { tax: input.tax } : {}),
       });
       return doc.toObject();
     } catch (error) {
@@ -155,10 +271,10 @@ export class InvoiceService implements OnApplicationBootstrap {
       planId: string;
       kind?: 'plan' | 'addon';
       amountInr: number;
-      amountUsd: number;
       payerName: string;
       utr: string;
       reviewedAt?: Date;
+      tax?: GstBreakdown;
     },
     period?: { start?: Date; end?: Date },
   ) {
@@ -171,7 +287,6 @@ export class InvoiceService implements OnApplicationBootstrap {
       periodStart: period?.start,
       periodEnd: period?.end,
       amountInr: request.amountInr,
-      amountUsd: request.amountUsd,
       method: 'upi',
       source: 'payment',
       sourceKey: `payment:${String(request._id)}`,
@@ -179,6 +294,7 @@ export class InvoiceService implements OnApplicationBootstrap {
       utr: request.utr,
       payerName: request.payerName,
       issuedAt: request.reviewedAt ?? new Date(),
+      tax: request.tax,
     });
   }
 
@@ -196,7 +312,6 @@ export class InvoiceService implements OnApplicationBootstrap {
       ...input,
       customerName: input.customerEmail,
       amountInr: 0,
-      amountUsd: 0,
       method: 'complimentary',
       source: 'owner_grant',
       sourceKey: `grant:${randomUUID()}`,
@@ -217,7 +332,6 @@ export class InvoiceService implements OnApplicationBootstrap {
       periodStart: input.periodStart,
       periodEnd: input.periodEnd,
       amountInr: 0,
-      amountUsd: 0,
       method: 'complimentary',
       source: 'owner_grant',
       sourceKey: `signup:${input.userId}`,
@@ -282,19 +396,16 @@ export class InvoiceService implements OnApplicationBootstrap {
     const [rows, total, sums] = await Promise.all([
       this.invoices.find(filter).sort({ issuedAt: -1 }).skip(skip).limit(limit).lean().exec(),
       this.invoices.countDocuments(filter).exec(),
-      this.invoices.find(filter).select('issuedAt amountInr amountUsd source').lean().exec(),
+      this.invoices.find(filter).select('issuedAt amountInr source').lean().exec(),
     ]);
-    const byMonth = new Map<string, { month: string; count: number; amountInr: number; amountUsd: number }>();
+    const byMonth = new Map<string, { month: string; count: number; amountInr: number }>();
     let amountInr = 0;
-    let amountUsd = 0;
     for (const r of sums) {
       amountInr += r.amountInr;
-      amountUsd += r.amountUsd;
       const key = istMonthKey(r.issuedAt);
-      const m = byMonth.get(key) ?? { month: key, count: 0, amountInr: 0, amountUsd: 0 };
+      const m = byMonth.get(key) ?? { month: key, count: 0, amountInr: 0 };
       m.count += 1;
       m.amountInr += r.amountInr;
-      m.amountUsd += r.amountUsd;
       byMonth.set(key, m);
     }
     return {
@@ -306,7 +417,6 @@ export class InvoiceService implements OnApplicationBootstrap {
         count: sums.length,
         paidCount: sums.filter((r) => r.source === 'payment').length,
         amountInr: Math.round(amountInr * 100) / 100,
-        amountUsd: Math.round(amountUsd * 100) / 100,
         byMonth: [...byMonth.values()].sort((a, b) => b.month.localeCompare(a.month)),
       },
     };
@@ -326,7 +436,6 @@ export class InvoiceService implements OnApplicationBootstrap {
       periodStart: r.periodStart,
       periodEnd: r.periodEnd,
       amountInr: r.amountInr,
-      amountUsd: r.amountUsd,
       method: r.method,
       source: r.source,
       utr: r.utr,
@@ -334,6 +443,7 @@ export class InvoiceService implements OnApplicationBootstrap {
       issuedAt: r.issuedAt,
       seller: r.seller,
       note: r.note,
+      tax: r.tax ?? null,
       status: 'paid' as const,
     };
   }

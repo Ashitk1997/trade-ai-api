@@ -1,5 +1,5 @@
 import { processHasRole } from '../modules/platform/process-roles';
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { BrokerAccountService } from '../brokers/broker-account.service';
@@ -20,6 +20,7 @@ import { PushNotificationService } from '../notifications/push-notification.serv
 import {
   normalizeProfitProtectSettings,
   protectionActive,
+  resolveTgBookRetracePct,
   resolveTgReEntryVolume,
   shouldTgBookProfit,
   shouldTgFullCloseFromPeak,
@@ -52,11 +53,15 @@ import type { MetaRpcPositionInfo } from '../brokers/metarpc.types';
 import {
   lossGuardDistance,
   lossGuardLevels,
+  lossGuardReentryBookVolume,
+  lossGuardReentryShouldBook,
   lossGuardShouldExit,
   lossGuardStopStillWide,
   lossGuardWaitDecision,
+  lossGuardWantsAiScore,
   type LossGuardSettings,
 } from '../auto-trade/loss-guard.util';
+import { FusionDirectionService } from '../fusion-agent/direction/fusion-direction.service';
 
 @Injectable()
 export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestroy {
@@ -75,6 +80,7 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
     private readonly fusionSettings: Model<AlertSettingsDoc>,
     @InjectModel(AlertEvent.name)
     private readonly fusionAlerts: Model<AlertEvent>,
+    @Optional() private readonly directions?: FusionDirectionService,
   ) {}
 
   onModuleInit() {
@@ -369,7 +375,8 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
           dirty = true;
         }
 
-        if (settings.lossGuard?.enabled && !exec.lossGuardDone) {
+        // An AI re-entry is protected by its own SL: no early exit at X.
+        if (settings.lossGuard?.enabled && !exec.lossGuardDone && !exec.lossGuardAi) {
           const exited = await this.lossGuardMaybeExit({
             ownerId, accountId, symbol, direction, mark, exec, pos, signalSl, finalTp,
             settings: settings.lossGuard, rowId: String(row._id), fusion: Boolean(fusionTargets),
@@ -379,6 +386,16 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
         }
         // Loss guard on its own: the profit-side steps below (ladder, book, deep close) stay off.
         if (!settings.enabled) continue;
+
+        // A loss-guard re-entry with profit protection on: book on the retrace, no minimum move (loss-guard.util.ts).
+        if (settings.lossGuard?.enabled && (exec.lossGuardCycles ?? 0) >= 1) {
+          await this.lossGuardReentryBook({
+            ownerId, accountId, symbol, direction, mark, exec, openVolume: pos.volume,
+            retracePct: resolveTgBookRetracePct(settings), rowId: String(row._id), fusion: Boolean(fusionTargets),
+          });
+          dirty = true;
+          continue;
+        }
 
         updateExecPeak(exec, direction, mark);
         dirty = true;
@@ -557,6 +574,75 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
   }
 
   /**
+   * Re-entry trade: 0.01 lot closes in full, more books half and the rest runs on. After a full close the cycle
+   * goes on: the next re-entry waits for the price to pass this peak again (or the usual rule below X).
+   */
+  private async lossGuardReentryBook(input: {
+    ownerId: string;
+    accountId: string;
+    symbol: string;
+    direction: 'BUY' | 'SELL';
+    mark: number;
+    exec: TelegramSignalTradeExecution;
+    openVolume: number;
+    retracePct: number;
+    rowId: string;
+    fusion: boolean;
+  }): Promise<void> {
+    const { ownerId, accountId, symbol, direction, mark, exec } = input;
+    const entry = exec.entryPrice ?? 0;
+    const peak = peakFavorableFromMark(direction, exec.maxFavorablePrice ?? entry, mark);
+    exec.maxFavorablePrice = peak;
+    const book = lossGuardReentryShouldBook({
+      side: direction,
+      symbol,
+      entryPrice: entry,
+      peak,
+      mark,
+      retracePct: input.retracePct,
+      bookedPeak: exec.profitProtectPeakBooked,
+    });
+    if (!book) return;
+    const closeVol = lossGuardReentryBookVolume(input.openVolume, 50);
+    const ticket = exec.tradeTicket;
+    try {
+      await this.brokers.closePosition(ownerId, accountId, { ticket, volume: closeVol, slippage: 30 });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Loss-guard re-entry book failed #${ticket}: ${msg.slice(0, 120)}`);
+      return;
+    }
+    exec.profitProtectLastBookVolume = closeVol > 0 ? closeVol : input.openVolume;
+    if (closeVol > 0) {
+      exec.profitProtectPeakBooked = peak;
+      exec.maxFavorablePrice = mark;
+      this.notifyLossGuard(ownerId, input.fusion, {
+        title: `Profit protect · ${symbol} ${direction} half booked`,
+        body: `Re-entry booked ${closeVol} lots at ${mark} (peak ${peak}). The rest keeps running.`,
+        kind: 'success',
+        dedupKey: `lg:book:${input.rowId}:${accountId}:${ticket}:${peak}`,
+      });
+      return;
+    }
+    exec.profitProtectPhase = 'WATCH_LOSS_REENTRY';
+    exec.tradeTicket = 0;
+    exec.lossGuardExitedAt = new Date();
+    exec.lossGuardBackSince = undefined;
+    exec.lossGuardReentryLevel = peak;
+    exec.lossGuardWorstSinceExit = undefined;
+    exec.lossGuardAi = false;
+    exec.positionExitNotifiedAt = new Date();
+    exec.lastExitKind = 'PROFIT_BOOK_FULL';
+    this.notifyLossGuard(ownerId, input.fusion, {
+      title: `Profit protect · ${symbol} ${direction} closed in profit`,
+      body: `Re-entry closed at ${mark} (peak ${peak}). Next re-entry when the price passes ${peak} again.`,
+      kind: 'success',
+      dedupKey: `lg:bookfull:${input.rowId}:${accountId}:${ticket}`,
+    });
+    this.logger.log(`Loss-guard re-entry booked ${symbol} ${direction} ticket ${ticket} at ${mark} (peak ${peak}) acct ${accountId.slice(-6)}`);
+  }
+
+  /**
    * Loss guard, position open: fix the exit level on first sight, then close the whole position when the
    * price reaches it while the broker stop is still wider. Returns true when the position was closed.
    */
@@ -648,18 +734,21 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
       end('disabled');
       return;
     }
-    const decision = lossGuardWaitDecision(
-      {
-        side: direction,
-        exitPrice: exec.lossGuardExitPrice,
-        stopLoss: exec.lossGuardStopLoss,
-        takeProfit: exec.lossGuardTakeProfit,
-        exitedAt: exec.lossGuardExitedAt,
-        backSince: exec.lossGuardBackSince,
-      },
-      mark,
-      input.settings,
-    );
+    const state = {
+      side: direction,
+      symbol,
+      exitPrice: exec.lossGuardExitPrice,
+      stopLoss: exec.lossGuardStopLoss,
+      takeProfit: exec.lossGuardTakeProfit,
+      exitedAt: exec.lossGuardExitedAt,
+      backSince: exec.lossGuardBackSince,
+      reentryLevel: exec.lossGuardReentryLevel,
+      worstSinceExit: exec.lossGuardWorstSinceExit,
+    };
+    const aiScore = this.directions && lossGuardWantsAiScore(state, mark, input.settings)
+      ? await this.directions.latestScore(ownerId, symbol)
+      : null;
+    const decision = lossGuardWaitDecision(state, mark, input.settings, new Date(), aiScore);
     if (decision.action === 'complete') {
       end(decision.reason);
       this.notifyLossGuard(ownerId, input.fusion, {
@@ -674,10 +763,15 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
     }
     if (decision.action === 'wait') {
       exec.lossGuardBackSince = decision.backSince ?? undefined;
+      exec.lossGuardReentryLevel = decision.reentryLevel ?? undefined;
+      exec.lossGuardWorstSinceExit = decision.worstSinceExit ?? undefined;
       return;
     }
 
     const volume = exec.lossGuardVolume && exec.lossGuardVolume > 0 ? exec.lossGuardVolume : 0.01;
+    // AI re-entry: its own SL (aiReentrySlPoints away). Otherwise the original SL.
+    const reStopLoss = decision.ai ? decision.stopLoss : exec.lossGuardStopLoss;
+    const backPast = exec.lossGuardReentryLevel ?? exec.lossGuardExitPrice;
     try {
       await this.brokers.reconcileSession(ownerId, accountId);
       const placed = await this.brokers.placeOrder(ownerId, accountId, {
@@ -685,7 +779,7 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
         orderType: direction === 'BUY' ? 'MARKET_BUY' : 'MARKET_SELL',
         side: direction,
         volume,
-        stopLoss: exec.lossGuardStopLoss,
+        stopLoss: reStopLoss,
         takeProfit: input.takeProfit,
         comment: `TG-lg${input.messageId}`,
       });
@@ -694,7 +788,10 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
       exec.tradeTicket = ticket;
       exec.tradePending = false;
       exec.entryPrice = mark;
-      exec.currentStopLoss = exec.lossGuardStopLoss;
+      exec.currentStopLoss = reStopLoss;
+      exec.lossGuardAi = decision.ai;
+      exec.lossGuardReentryLevel = undefined;
+      exec.lossGuardWorstSinceExit = undefined;
       exec.maxFavorablePrice = mark;
       exec.profitProtectPeakBooked = undefined;
       exec.profitProtectPhase = 'ACTIVE';
@@ -704,8 +801,10 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
       exec.lossGuardBackSince = undefined;
       exec.lossGuardCycles = (exec.lossGuardCycles ?? 0) + 1;
       this.notifyLossGuard(ownerId, input.fusion, {
-        title: `Loss guard · ${symbol} ${direction} re-entry`,
-        body: `Back past ${exec.lossGuardExitPrice}: ${volume} lots, SL ${exec.lossGuardStopLoss}. Re-entry #${exec.lossGuardCycles}.`,
+        title: `Loss guard · ${symbol} ${direction} ${decision.ai ? 'AI ' : ''}re-entry`,
+        body: decision.ai
+          ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: ${volume} lots at ${mark}, SL ${reStopLoss}. Re-entry #${exec.lossGuardCycles}.`
+          : `Back past ${backPast}: ${volume} lots, SL ${reStopLoss}. Re-entry #${exec.lossGuardCycles}.`,
         kind: 'success',
         dedupKey: `lg:re:${input.rowId}:${accountId}:${ticket}`,
       });

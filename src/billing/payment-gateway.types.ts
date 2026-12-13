@@ -23,12 +23,26 @@ export type GatewayOption = {
 
 export type GatewayCheckoutResult = {
   gateway: PaymentGatewayId;
-  status: 'redirect' | 'catalog' | 'manual_required' | 'pending_integration' | 'error';
+  status: 'redirect' | 'catalog' | 'manual_required' | 'pending_integration' | 'razorpay_order' | 'error';
   url?: string;
   sessionId?: string;
   orderId?: string;
   message?: string;
   setupHints?: string[];
+  /** status razorpay_order: what the browser passes to the Razorpay Checkout modal (key id is public). */
+  razorpay?: {
+    order_id: string;
+    amount: number;
+    currency: string;
+    key_id: string;
+    planId: string;
+    planName: string;
+    kind: 'plan' | 'addon';
+    amountInr: number;
+    priceInr: number;
+    tax: unknown;
+    email: string;
+  };
 };
 
 export function isPaymentGatewayId(value: string): value is PaymentGatewayId {

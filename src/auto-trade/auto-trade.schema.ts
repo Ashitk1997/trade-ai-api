@@ -202,6 +202,10 @@ export class AutoTradeSession {
     lossGuard?: {
       exitPrice: number;
       stopLoss: number;
+      /** After a profit book closed a re-entry in full: re-enter only past this peak. */
+      reentryLevel?: number;
+      /** Worst price since the exit, for the AI re-entry bounce. */
+      worstSinceExit?: number;
       takeProfit?: number;
       exitedAt: Date;
       backSince?: Date;
@@ -302,6 +306,16 @@ export class AutoTradeSession {
 
   @Prop({ min: 3, max: 600, default: 10 })
   lossGuardReEntryDelaySec!: number;
+
+  /** Loss guard AI re-entry: re-enter early between the SL and X when the Fusion direction agrees. */
+  @Prop({ default: false })
+  lossGuardAiReentry?: boolean;
+
+  @Prop({ min: 0.1, max: 5000, default: 5 })
+  lossGuardAiSlPoints?: number;
+
+  @Prop({ min: 1, max: 10, default: 5 })
+  lossGuardAiMinScore?: number;
 
   @Prop({ default: false })
   closeOnOppositeSignal!: boolean;

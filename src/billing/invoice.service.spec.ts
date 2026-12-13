@@ -54,7 +54,6 @@ describe('InvoiceService', () => {
     planId: 'telegram_addon',
     kind: 'addon' as const,
     amountInr: 2100,
-    amountUsd: 25,
     payerName: 'Ashit',
     utr: '412345678901',
     reviewedAt: new Date('2026-12-12T10:00:00+05:30'),

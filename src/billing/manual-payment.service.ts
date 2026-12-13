@@ -11,7 +11,7 @@ import * as QRCode from 'qrcode';
 import { BillingService, type BillingPlan } from './billing.service';
 import { SubmitManualPaymentDto } from './dto/submit-manual-payment.dto';
 import { PaymentRequest } from './payment-request.schema';
-import { InvoiceService } from './invoice.service';
+import { InvoiceService, type GstBuyer } from './invoice.service';
 import { PlanId } from './subscription.schema';
 
 const MANUAL_STEPS = [
@@ -39,13 +39,11 @@ export class ManualPaymentService {
   getManualConfigPayload() {
     const upiId = this.config.get<string>('MANUAL_PAYMENT_UPI_ID')?.trim() ?? '';
     const payeeName = this.config.get<string>('MANUAL_PAYMENT_PAYEE_NAME')?.trim() || 'Trade Nexus AI';
-    const usdInr = this.parseUsdInr();
     return {
       steps: MANUAL_STEPS,
       upiConfigured: Boolean(upiId),
       payeeName,
       upiIdMasked: upiId ? this.maskUpi(upiId) : '',
-      usdInrRate: usdInr,
       note: 'Plan activates only after owner approves your UTR and screenshot.',
     };
   }
@@ -57,13 +55,16 @@ export class ManualPaymentService {
   }
 
   /** Quote for any plan or add-on the owner has made available (active). */
-  async quotePlan(userId: string, planId: PlanId) {
+  async quotePlan(userId: string, planId: PlanId, buyer: GstBuyer = {}) {
     const plan = await this.requirePlan(planId);
-    if (!(plan.priceMonthlyUsd > 0)) {
+    if (!(plan.priceMonthlyInr > 0)) {
       throw new BadRequestException(`${plan.name} has no price yet.`);
     }
-    const amountUsd = plan.priceMonthlyUsd;
-    const amountInr = Math.round(amountUsd * this.parseUsdInr());
+    if (plan.kind === 'addon') await this.billing.assertCanBuyAddon(userId, plan.name);
+    const priceInr = plan.priceMonthlyInr;
+    // GST (when the owner has turned it on) is added on top; the QR asks for the total.
+    const tax = await this.invoices.quoteGst(priceInr, buyer);
+    const amountInr = tax?.totalInr ?? priceInr;
     const upiId = this.config.get<string>('MANUAL_PAYMENT_UPI_ID')?.trim();
     if (!upiId) {
       throw new BadRequestException('Manual UPI is not configured on the server (MANUAL_PAYMENT_UPI_ID).');
@@ -82,8 +83,9 @@ export class ManualPaymentService {
       planId,
       kind: plan.kind,
       planName: plan.name,
-      amountUsd,
       amountInr,
+      priceInr,
+      tax: tax ?? null,
       currency: 'INR',
       steps: MANUAL_STEPS,
       upiUri,
@@ -99,7 +101,10 @@ export class ManualPaymentService {
       throw new BadRequestException('Manual payment is not enabled.');
     }
     this.assertScreenshotSize(input.screenshotDataUrl);
-    const quote = await this.quotePlan(userId, input.planId);
+    const quote = await this.quotePlan(userId, input.planId, {
+      stateCode: input.buyerStateCode,
+      gstin: input.buyerGstin,
+    });
     const existing = await this.requests
       .findOne({ userId: new Types.ObjectId(userId), status: 'pending' })
       .lean()
@@ -113,8 +118,8 @@ export class ManualPaymentService {
       userEmail: userEmail.trim().toLowerCase(),
       planId: input.planId,
       kind: quote.kind,
-      amountUsd: quote.amountUsd,
       amountInr: quote.amountInr,
+      ...(quote.tax ? { tax: quote.tax } : {}),
       payerName: input.payerName.trim(),
       utr: input.utr.trim().toUpperCase(),
       screenshotDataUrl: input.screenshotDataUrl,
@@ -142,7 +147,6 @@ export class ManualPaymentService {
       planId: row.planId,
       kind: row.kind ?? 'plan',
       amountInr: row.amountInr,
-      amountUsd: row.amountUsd,
       payerName: row.payerName,
       utr: row.utr,
       status: row.status,
@@ -168,7 +172,6 @@ export class ManualPaymentService {
       planId: row.planId,
       kind: row.kind ?? 'plan',
       amountInr: row.amountInr,
-      amountUsd: row.amountUsd,
       payerName: row.payerName,
       utr: row.utr,
       status: row.status,
@@ -262,11 +265,6 @@ export class ManualPaymentService {
     const plan = [...plans, ...addons].find((p) => p.id === planId);
     if (!plan) throw new BadRequestException('Unknown plan.');
     return plan;
-  }
-
-  private parseUsdInr(): number {
-    const raw = Number(this.config.get<string>('MANUAL_PAYMENT_USD_INR') ?? '84');
-    return Number.isFinite(raw) && raw > 0 ? raw : 84;
   }
 
   private maskUpi(upiId: string): string {

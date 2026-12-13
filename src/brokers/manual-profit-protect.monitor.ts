@@ -11,6 +11,7 @@ import {
   normalizeProfitProtectSettings,
   protectionActive,
   profitProtectRetracePct,
+  resolveTgBookRetracePct,
   resolveTgReEntryVolume,
   shouldTgBookProfit,
   shouldTgFullCloseFromPeak,
@@ -27,12 +28,17 @@ import { targetLevelHit } from '../telegram-group-signals/tg-exit-classify.util'
 import {
   lossGuardDistance,
   lossGuardLevels,
+  lossGuardReentryBookVolume,
+  lossGuardReentryShouldBook,
   lossGuardShouldExit,
   lossGuardStopStillWide,
   lossGuardWaitDecision,
+  lossGuardWantsAiScore,
   type LossGuardSettings,
 } from '../auto-trade/loss-guard.util';
+import { peakFavorableFromMark } from '../strategies/half-profit-trail.util';
 import { PushNotificationService } from '../notifications/push-notification.service';
+import { FusionDirectionService } from '../fusion-agent/direction/fusion-direction.service';
 
 const LOSS_GUARD_COMMENT = 'TradeAIPro-Manual-LG';
 
@@ -56,6 +62,15 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
       push.notifyOwner(ownerId, { ...note, source: 'broker', href: '/positions' });
     } catch {
       // Notifications are optional here.
+    }
+  }
+
+  /** Owner's fresh Fusion score for the symbol (AI re-entry), or null. Resolved lazily like notifications. */
+  private async fusionScore(ownerId: string, symbol: string): Promise<number | null> {
+    try {
+      return await this.moduleRef.get(FusionDirectionService, { strict: false }).latestScore(ownerId, symbol);
+    } catch {
+      return null;
     }
   }
 
@@ -210,7 +225,8 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
       return;
     }
 
-    if (settings.lossGuard?.enabled && !watch.lossGuardDone) {
+    // An AI re-entry is protected by its own SL: no early exit at X.
+    if (settings.lossGuard?.enabled && !watch.lossGuardDone && !watch.lossGuardAi) {
       const exited = await this.lossGuardMaybeExit(ownerId, accountId, settings.lossGuard, watch, {
         mark,
         openVolume,
@@ -222,6 +238,11 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
     // Loss guard on its own: the profit-side steps below stay off.
     if (!settings.enabled) {
       if (watch.isModified()) await watch.save();
+      return;
+    }
+    // A loss-guard re-entry with profit protection on: book on the retrace, no minimum move (loss-guard.util.ts).
+    if (settings.lossGuard?.enabled && (watch.lossGuardCycles ?? 0) >= 1) {
+      await this.lossGuardReentryBook(ownerId, accountId, settings, watch, mark, openVolume);
       return;
     }
 
@@ -323,6 +344,70 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
     }
   }
 
+  /**
+   * Re-entry trade: 0.01 lot closes in full, more books half and the rest runs on. After a full close the cycle
+   * goes on: the next re-entry waits for the price to pass this peak again (or the usual rule below X).
+   */
+  private async lossGuardReentryBook(
+    ownerId: string,
+    accountId: string,
+    settings: TelegramAccountProfitProtectSettings,
+    watch: ManualProtectWatchDocument,
+    mark: number,
+    openVolume: number,
+  ): Promise<void> {
+    const direction = watch.side;
+    const peak = peakFavorableFromMark(direction, watch.maxFavorablePrice ?? watch.entryPrice, mark);
+    if (peak !== watch.maxFavorablePrice) watch.maxFavorablePrice = peak;
+    const book = lossGuardReentryShouldBook({
+      side: direction,
+      symbol: watch.symbol,
+      entryPrice: watch.entryPrice,
+      peak,
+      mark,
+      retracePct: resolveTgBookRetracePct(settings),
+      bookedPeak: watch.profitProtectPeakBooked,
+    });
+    if (!book) {
+      if (watch.isModified()) await watch.save();
+      return;
+    }
+    const closeVol = lossGuardReentryBookVolume(openVolume, 50);
+    try {
+      await this.brokers.closePosition(ownerId, accountId, { ticket: watch.ticket, volume: closeVol, slippage: 30 });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Manual loss-guard re-entry book failed #${watch.ticket}: ${msg.slice(0, 100)}`);
+      return;
+    }
+    if (closeVol > 0) {
+      watch.profitProtectPeakBooked = peak;
+      watch.maxFavorablePrice = mark;
+      await watch.save();
+      this.notify(ownerId, {
+        title: `Profit protect · ${watch.symbol} ${direction} half booked`,
+        body: `Re-entry booked ${closeVol} lots at ${mark} (peak ${peak}). The rest keeps running.`,
+        kind: 'success',
+        dedupKey: `lg:manual:book:${accountId}:${watch.ticket}:${peak}`,
+      });
+      return;
+    }
+    watch.profitProtectPhase = 'WATCH_LOSS_REENTRY';
+    watch.lossGuardExitedAt = new Date();
+    watch.lossGuardBackSince = undefined;
+    watch.lossGuardReentryLevel = peak;
+    watch.lossGuardWorstSinceExit = undefined;
+    watch.lossGuardAi = false;
+    await watch.save();
+    this.notify(ownerId, {
+      title: `Profit protect · ${watch.symbol} ${direction} closed in profit`,
+      body: `Re-entry closed at ${mark} (peak ${peak}). Next re-entry when the price passes ${peak} again.`,
+      kind: 'success',
+      dedupKey: `lg:manual:bookfull:${accountId}:${watch.ticket}`,
+    });
+    this.logger.log(`Manual loss-guard re-entry booked ${watch.symbol} ${direction} #${watch.ticket} at ${mark} (peak ${peak})`);
+  }
+
   /** Position open: fix the exit level once, then close the whole position at it while the broker SL is wider. */
   private async lossGuardMaybeExit(
     ownerId: string,
@@ -399,18 +484,19 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
     } catch {
       return;
     }
-    const decision = lossGuardWaitDecision(
-      {
-        side: direction,
-        exitPrice: watch.lossGuardExitPrice,
-        stopLoss: watch.lossGuardStopLoss,
-        takeProfit: watch.lossGuardTakeProfit,
-        exitedAt: watch.lossGuardExitedAt,
-        backSince: watch.lossGuardBackSince,
-      },
-      mark,
-      settings,
-    );
+    const state = {
+      side: direction,
+      symbol: watch.symbol,
+      exitPrice: watch.lossGuardExitPrice,
+      stopLoss: watch.lossGuardStopLoss,
+      takeProfit: watch.lossGuardTakeProfit,
+      exitedAt: watch.lossGuardExitedAt,
+      backSince: watch.lossGuardBackSince,
+      reentryLevel: watch.lossGuardReentryLevel,
+      worstSinceExit: watch.lossGuardWorstSinceExit,
+    };
+    const aiScore = lossGuardWantsAiScore(state, mark, settings) ? await this.fusionScore(ownerId, watch.symbol) : null;
+    const decision = lossGuardWaitDecision(state, mark, settings, new Date(), aiScore);
     if (decision.action === 'complete') {
       await end(decision.reason);
       this.notify(ownerId, {
@@ -425,8 +511,16 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
     }
     if (decision.action === 'wait') {
       const next = decision.backSince ?? undefined;
-      if ((watch.lossGuardBackSince?.getTime() ?? 0) !== (next?.getTime() ?? 0)) {
+      const level = decision.reentryLevel ?? undefined;
+      const worst = decision.worstSinceExit ?? undefined;
+      if (
+        (watch.lossGuardBackSince?.getTime() ?? 0) !== (next?.getTime() ?? 0)
+        || watch.lossGuardReentryLevel !== level
+        || watch.lossGuardWorstSinceExit !== worst
+      ) {
         watch.lossGuardBackSince = next;
+        watch.lossGuardReentryLevel = level;
+        watch.lossGuardWorstSinceExit = worst;
         await watch.save();
       }
       return;
@@ -434,13 +528,16 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
 
     const volume = watch.lossGuardVolume && watch.lossGuardVolume > 0 ? watch.lossGuardVolume : 0.01;
     const cycles = (watch.lossGuardCycles ?? 0) + 1;
+    // AI re-entry: its own SL (aiReentrySlPoints away). Otherwise the original SL.
+    const ai = decision.ai;
+    const reStopLoss = decision.ai ? decision.stopLoss : watch.lossGuardStopLoss;
     try {
       const placed = await this.brokers.placeOrder(ownerId, accountId, {
         symbol: watch.symbol,
         orderType: direction === 'BUY' ? 'MARKET_BUY' : 'MARKET_SELL',
         side: direction,
         volume,
-        stopLoss: watch.lossGuardStopLoss,
+        stopLoss: reStopLoss,
         takeProfit: watch.lossGuardTakeProfit,
         comment: LOSS_GUARD_COMMENT,
       });
@@ -454,10 +551,11 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
         symbol: watch.symbol,
         side: direction,
         entryPrice: mark,
-        stopLoss: watch.lossGuardStopLoss,
+        stopLoss: reStopLoss,
         takeProfit: watch.lossGuardTakeProfit,
         profitProtectPhase: 'ACTIVE',
         profitProtectCycles: 0,
+        lossGuardAi: ai,
         initialOpenVolume: volume,
         maxFavorablePrice: mark,
         lossGuardExitPrice: watch.lossGuardExitPrice,
@@ -468,8 +566,10 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
         lossGuardReenteredAt: new Date(),
       });
       this.notify(ownerId, {
-        title: `Loss guard · ${watch.symbol} ${direction} re-entry`,
-        body: `Back past ${watch.lossGuardExitPrice}: ${volume} lots, SL ${watch.lossGuardStopLoss}. Re-entry #${cycles}.`,
+        title: `Loss guard · ${watch.symbol} ${direction} ${ai ? 'AI ' : ''}re-entry`,
+        body: decision.ai
+          ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: ${volume} lots at ${mark}, SL ${reStopLoss}. Re-entry #${cycles}.`
+          : `Back past ${watch.lossGuardReentryLevel ?? watch.lossGuardExitPrice}: ${volume} lots, SL ${reStopLoss}. Re-entry #${cycles}.`,
         kind: 'success',
         dedupKey: `lg:manual:re:${accountId}:${ticket}`,
       });
