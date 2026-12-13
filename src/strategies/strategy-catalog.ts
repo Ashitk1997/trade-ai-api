@@ -1,0 +1,735 @@
+import { CANDLESTICK_STRATEGY_CATALOG } from '../candlestick-strategies/candlestick-strategy.catalog';
+import { isCandlestickStrategyId } from '../candlestick-strategies/candlestick-strategy.types';
+import { StrategyDefinition, StrategyId } from './strategy.types';
+
+/** Shown in Chart, Backtest, Auto-trade, and assignment pickers. */
+export const VISIBLE_STRATEGY_IDS = [
+  'GOLD_SCALP',
+  'GOLD_SCALP_H1',
+  'GOLD_SCALP_M5',
+  'GOLD_SCALP_2H4',
+  'GOLD_SCALP_SWEEP',
+  'EMA_CROSS',
+  'EMA_200_CROSS',
+  'SMC_GOLD_CHALLENGE',
+  'RANGE_TRADING',
+  'BREAKOUT_RETEST_FIB',
+  'MTF_TREND_FOLLOWING',
+  'SMART_SR_BREAKOUT',
+  'XAUUSD_MRPC_SCALP',
+  'XAUUSD_MRPC_SWING',
+  'XAUUSD_MRPC_SWING_H4',
+  'XAUUSD_SESSION_BREAKOUT',
+  'PDH_PDL_FVG_FIB',
+] as const satisfies readonly StrategyId[];
+
+const visibleSet = new Set<string>(VISIBLE_STRATEGY_IDS);
+
+export function isVisibleStrategyId(id: string): boolean {
+  return visibleSet.has(id);
+}
+
+export function visibleStrategyCatalog(): StrategyDefinition[] {
+  return VISIBLE_STRATEGY_IDS.map((id) => getStrategyDefinition(id)).filter(
+    (row): row is StrategyDefinition => row !== undefined,
+  );
+}
+
+/** Chart / Telegram watch default timeframe (minutes). */
+export function defaultAutoTradeTimeframe(strategyId: StrategyId): number {
+  switch (strategyId) {
+    case 'GOLD_SCALP':
+    case 'GOLD_SCALP_2H4':
+    case 'GOLD_SCALP_SWEEP':
+      return 240;
+    case 'GOLD_SCALP_H1':
+      return 60;
+    case 'GOLD_SCALP_M5':
+      return 5;
+    case 'SMC_GOLD_CHALLENGE':
+    case 'SMC_GOLD_PRO':
+      return 15;
+    case 'EMA_200_CROSS':
+    case 'AI_MOMENTUM':
+    case 'EMA_CROSS':
+    case 'RANGE_TRADING':
+      return 5;
+    case 'BREAKOUT_RETEST_FIB':
+      return 15;
+    case 'MTF_TREND_FOLLOWING':
+      return 5;
+    case 'SMART_SR_BREAKOUT':
+      return 15;
+    case 'XAUUSD_MRPC_SCALP':
+      return 5;
+    case 'XAUUSD_MRPC_SWING':
+      return 16385;
+    case 'XAUUSD_MRPC_SWING_H4':
+      return 16388;
+    case 'XAUUSD_SESSION_BREAKOUT':
+    case 'PDH_PDL_FVG_FIB':
+      return 15;
+    default:
+      return 15;
+  }
+}
+
+const RISK_DEFAULT = {
+  stopLossPoints: 5,
+  takeProfitPoints: 10,
+  takeProfit2Points: 20,
+  takeProfit3Points: 30,
+  trailBufferPoints: 2,
+  trailSlAfterTarget: 2,
+} as const;
+
+export const STRATEGY_CATALOG: StrategyDefinition[] = [
+  {
+    id: 'AI_MOMENTUM',
+    name: 'AI Momentum',
+    description: 'Enters when price breaks a reference band by a configured percentage.',
+    defaults: { movePercent: 0.05, ...RISK_DEFAULT },
+  },
+  {
+    id: 'EMA_CROSS',
+    name: 'EMA Cross',
+    description: 'Buys when the fast EMA crosses above the slow EMA; sells on the opposite cross.',
+    defaults: { fastPeriod: 9, slowPeriod: 21, ...RISK_DEFAULT },
+  },
+  {
+    id: 'RSI_REVERSION',
+    name: 'RSI Reversion',
+    description: 'Buys when RSI is oversold and sells when RSI is overbought.',
+    defaults: {
+      rsiPeriod: 14,
+      oversold: 30,
+      overbought: 70,
+      ...RISK_DEFAULT,
+    },
+  },
+  {
+    id: 'EMA_200_CROSS',
+    name: 'EMA 20/50 → 200',
+    description: 'M5 and M15. EMA 20 crossing above EMA 50 is a buy; crossing below is a sell. TP1–TP3 split the distance from entry to EMA 200 (⅓ each; TP3 = EMA 200).',
+    defaults: {
+      fastPeriod: 20,
+      slowPeriod: 50,
+      emaTargetPeriod: 200,
+      stopLossPoints: 10,
+      takeProfitPoints: 15,
+      takeProfit2Points: 25,
+      takeProfit3Points: 40,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'LIQUIDITY_SWEEP',
+    name: 'Liquidity Sweep',
+    description:
+      'Selective liquidity sweeps on the chart timeframe. Structural SL beyond the sweep wick; point targets below override chart TP unless you leave defaults.',
+    defaults: {
+      swingLeft: 5,
+      swingRight: 5,
+      tickSize: 0.01,
+      slBufferTicks: 5,
+      minSweepPenetrationPoints: 2,
+      minReclaimPoints: 1.5,
+      minWickBodyRatio: 1.35,
+      stopLossPoints: 10,
+      takeProfitPoints: 10,
+      takeProfit2Points: 15,
+      takeProfit3Points: 25,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'MSM_SCALP',
+    name: 'MSM Scalp',
+    description:
+      'Session M1 scalper with confirmed setups only: sweep-reclaim fades and breakouts need a second candle + EMA trend. London + NY (IST). Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts.',
+    defaults: {
+      rangeCandles: 4,
+      breakoutMinPoints: 0.45,
+      sweepMinPoints: 1.4,
+      reclaimMinPoints: 0.85,
+      minBodyRatio: 0.45,
+      confirmMinBodyRatio: 0.4,
+      requireConfirmCandle: 1,
+      confirmPullbackMaxPoints: 0.35,
+      minRangePoints: 0.6,
+      maxRangePoints: 6,
+      cooldownBars: 3,
+      maxTradesPerDay: 5,
+      useEmaFilter: 1,
+      fastPeriod: 9,
+      slowPeriod: 21,
+      sessionLondonStart: 12.5,
+      sessionLondonEnd: 16.5,
+      sessionNyStart: 18.5,
+      sessionNyEnd: 22.5,
+      enableNySession: 1,
+      stopLossPoints: 4,
+      takeProfitPoints: 6,
+      takeProfit2Points: 10,
+      takeProfit3Points: 14,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'SRR_SCALP',
+    name: 'SRR Scalp',
+    description:
+      'Session range rejection (London + NY, IST). Opening-range sweep + reclaim; stop and targets use your Risk & exits (points from entry). Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts.',
+    defaults: {
+      rangeCandles: 6,
+      sweepMinPoints: 2,
+      reclaimMinPoints: 1,
+      minBodyRatio: 0.5,
+      slBufferPoints: 0.5,
+      maxTradesPerDay: 4,
+      sessionLondonStart: 12.5,
+      sessionLondonEnd: 16.5,
+      sessionNyStart: 19,
+      sessionNyEnd: 23,
+      enableNySession: 1,
+      stopLossPoints: 4,
+      takeProfitPoints: 8,
+      takeProfit2Points: 12,
+      takeProfit3Points: 16,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'SIDEWAYS_BREAKOUT',
+    name: 'Sideways + Breakout Pro',
+    description:
+      'M5. Trades a 20-candle range while ADX is below 20, then confirmed breakout retests. Fixed stop 10 points, target 20 points (1:2). Max 5 trades per day.',
+    defaults: {
+      rangeLookback: 20,
+      adxPeriod: 14,
+      adxRangeMax: 20,
+      adxBreakoutMin: 20,
+      atrPeriod: 14,
+      rangeMinAtr: 0.8,
+      rangeMaxAtr: 4,
+      rsiPeriod: 14,
+      rsiBuyMax: 45,
+      rsiSellMin: 55,
+      fastPeriod: 9,
+      midPeriod: 15,
+      emaSlowPeriod: 200,
+      zoneAtr: 0.25,
+      minWickBodyRatio: 0.8,
+      retestWindow: 6,
+      maxTradesPerDay: 5,
+      stopLossPoints: 10,
+      takeProfitPoints: 20,
+      takeProfit2Points: 20,
+      takeProfit3Points: 20,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'SIDEWAYS_BREAKOUT_V2',
+    name: 'Sideways + Breakout Pro V2',
+    description:
+      'M5. Same range and breakout retest rules, with a zone stop. Range stop sits beyond the range by 0.10 ATR. Breakout stop sits beyond the retest wick or the breakout level. Risk is clamped from 1 to 20 points and the target is 2R.',
+    defaults: {
+      rangeLookback: 20,
+      adxPeriod: 14,
+      adxRangeMax: 20,
+      adxBreakoutMin: 20,
+      atrPeriod: 14,
+      rangeMinAtr: 0.8,
+      rangeMaxAtr: 4,
+      rsiPeriod: 14,
+      rsiBuyMax: 45,
+      rsiSellMin: 55,
+      fastPeriod: 9,
+      midPeriod: 15,
+      emaSlowPeriod: 200,
+      zoneAtr: 0.25,
+      slBufferAtr: 0.1,
+      minStopPoints: 1,
+      maxStopPoints: 20,
+      minWickBodyRatio: 0.8,
+      retestWindow: 6,
+      maxTradesPerDay: 20,
+      stopLossPoints: 10,
+      takeProfitPoints: 20,
+      takeProfit2Points: 20,
+      takeProfit3Points: 20,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'SIDEWAYS_BREAKOUT_V3',
+    name: 'Sideways + Breakout Pro V3',
+    description:
+      'M5. Same range and breakout retest rules. Stop is the signal-candle ATR times 2, clamped from 1 to 30 points. Target is twice that risk.',
+    defaults: {
+      rangeLookback: 20,
+      adxPeriod: 14,
+      adxRangeMax: 20,
+      adxBreakoutMin: 20,
+      atrPeriod: 14,
+      atrMultiplier: 2,
+      rangeMinAtr: 0.8,
+      rangeMaxAtr: 4,
+      rsiPeriod: 14,
+      rsiBuyMax: 45,
+      rsiSellMin: 55,
+      fastPeriod: 9,
+      midPeriod: 15,
+      emaSlowPeriod: 200,
+      zoneAtr: 0.25,
+      minStopPoints: 1,
+      maxStopPoints: 30,
+      rewardMultiple: 2,
+      minWickBodyRatio: 0.8,
+      retestWindow: 6,
+      maxTradesPerDay: 20,
+      stopLossPoints: 10,
+      takeProfitPoints: 20,
+      takeProfit2Points: 20,
+      takeProfit3Points: 20,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'SILVER_BULLET',
+    name: 'ICT Silver Bullet',
+    description:
+      'XAUUSD. Entries only from 6:30pm to 7:30pm IST. Sweeps the Asia/London high or low, waits for a shift and a fair value gap, then enters the retest. Stop is beyond the sweep. Target is 2R.',
+    defaults: {
+      silverStart: 18.5,
+      silverEnd: 19.5,
+      priorSessionStart: 5.5,
+      mssBars: 6,
+      fvgMinPoints: 0.2,
+      slBufferPoints: 0.3,
+      rewardMultiple: 2,
+      maxTradesPerDay: 2,
+      stopLossPoints: 10,
+      takeProfitPoints: 15,
+      takeProfit2Points: 20,
+      takeProfit3Points: 30,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'VOLATILITY_BREAKOUT',
+    name: 'Volatility Breakout + ATR',
+    description:
+      'M5 or M15. Buys a close above the 20-candle Donchian high and sells a close below the low, only when ATR is above its previous 5-candle average. Initial stop is 1.5 ATR. The backtest trails at 2 ATR so a trend can run past 2R.',
+    defaults: {
+      donchianPeriod: 20,
+      atrPeriod: 14,
+      atrAvgBars: 5,
+      slAtrMultiplier: 1.5,
+      trailAtrMultiplier: 2,
+      rewardMultiple: 2,
+      stopLossPoints: 10,
+      takeProfitPoints: 20,
+      takeProfit2Points: 30,
+      takeProfit3Points: 40,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'GOLD_SCALP',
+    name: 'Gold Scalping',
+    description:
+      'H4 entry chart. Red H4 close → sell at next H4 open; green H4 close → buy. Target = 50% of that signal candle (mid of high/low). SL = last H1 inside signal H4 ± slBufferPoints; if that risk exceeds stopLossPoints (default 10), SL is capped at 10 points from entry. TP1–TP3 are structural (50% mid + multiples) — same as backtest, not fixed point targets. Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts (adjustable in exits).',
+    defaults: {
+      requireConsecutiveH4: 0,
+      slBufferPoints: 1,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 3,
+    },
+  },
+  {
+    id: 'GOLD_SCALP_H1',
+    name: 'Gold Scalping (H1)',
+    description:
+      'H1 chart. Live: while the current H1 is still open, red intrabar (price below open) → sell at market; green intrabar → buy. After close: red H1 → sell at next H1 open; green → buy (backtest path). TP = 50% mid of signal H1; SL = last M15 inside that H1 ± slBufferPoints (10 pt cap). TP1–TP3 mid-ladder same as H4 Gold Scalping. Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts. requireConsecutiveH4 = 1 → two consecutive closed H1 same color (backtest scan only).',
+    defaults: {
+      requireConsecutiveH4: 0,
+      slBufferPoints: 1,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 3,
+    },
+  },
+  {
+    id: 'GOLD_SCALP_M5',
+    name: 'Gold Scalping (M5)',
+    description:
+      'M5 chart. Live: while the current M5 is still open, red intrabar (price below open) → sell at market; green intrabar → buy. After close: red M5 → sell at next M5 open; green → buy (backtest path). TP = 50% mid of signal M5; SL = last M1 inside that M5 ± slBufferPoints (10 pt cap). TP1–TP3 use the same midpoint ladder as Gold Scalping. Live auto-trade uses the existing Gold scalp trailing rules.',
+    defaults: {
+      requireConsecutiveH4: 0,
+      slBufferPoints: 1,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 3,
+    },
+  },
+  {
+    id: 'GOLD_SCALP_2H4',
+    name: 'Gold Scalping (2× H4 Confirm)',
+    description:
+      'Same as Gold Scalping (red H4 → sell, green H4 → buy at next H4 open) but requires two consecutive closed H4 candles of the same color before entry. SL/TP ladder unchanged. Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts.',
+    defaults: {
+      requireConsecutiveH4: 1,
+      slBufferPoints: 1,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 3,
+    },
+  },
+  {
+    id: 'GOLD_SCALP_SWEEP',
+    name: 'Gold Scalp Sweep',
+    description:
+      'H4 entry chart (no red/green rule). Buy when signal H4 sweeps the prior lookback low and closes back above it; sell on high sweep + close below. Entry = next H4 open. SL = last H1 inside signal H4 ± slBufferPoints (10 pt cap). TP1–TP3 = signal H4 mid + multiples — same ladder as Gold Scalping. Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts.',
+    defaults: {
+      sweepLookback: 1,
+      minSweepPoints: 0.5,
+      slBufferPoints: 1,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 3,
+    },
+  },
+  {
+    id: 'SMC_GOLD_CHALLENGE',
+    name: 'SMC Gold Challenge',
+    description:
+      'XAUUSD Smart Money (CHOCH, BOS, Order Block, FVG). H4 bias → H1 sweep + OB → M15/M5 FVG entry. Capital plan $100→$1000, $500→$5000, or $1000→$10000: 100-pip SL, daily target & lots from IST table (20 days).',
+    defaults: {
+      swingLeft: 3,
+      swingRight: 3,
+      displacementMultiplier: 1.5,
+      minFvgTicks: 2,
+      tickSize: 0.01,
+      slBufferTicks: 5,
+      obToleranceTicks: 30,
+      maxSpreadTicks: 80,
+      h1SetupExpiryCandles: 8,
+      m5EntryExpiryCandles: 12,
+      stopLossPoints: 10,
+      takeProfitPoints: 15,
+      takeProfit2Points: 20,
+      takeProfit3Points: 30,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'RANGE_TRADING',
+    name: 'Range Trading (XAUUSD M5)',
+    description:
+      'M5 range trading with 40-candle S/R detection, ATR bounds, touch+rejection entries, opposite-boundary targets, and breakout invalidation. Default paper lot 0.01.',
+    defaults: {
+      rangeLookback: 40,
+      atrPeriod: 14,
+      rangeMinAtr: 2,
+      rangeMaxAtr: 8,
+      boundaryToleranceAtr: 0.25,
+      minTouchSeparation: 3,
+      minSupportTouches: 2,
+      minResistanceTouches: 2,
+      minWickRatio: 0.4,
+      minBodyRatio: 0.15,
+      minRewardMultiple: 1.5,
+      slBufferAtr: 0.25,
+      breakoutBufferAtr: 0.25,
+      maxTradesPerZone: 3,
+      maxSpreadPoints: 0.5,
+      rangeExpiryBars: 80,
+      initialLot: 0.01,
+      stopLossPoints: 10,
+      takeProfitPoints: 15,
+      takeProfit2Points: 15,
+      takeProfit3Points: 15,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'BREAKOUT_RETEST_FIB',
+    name: 'M15 Breakout Retest (Fib)',
+    description:
+      'M15. Range breakout + retest → BUY/SELL. Targets from 2–3 swing resistances (buy) or supports (sell); Fib drawn from range extreme to the last level — TP1–TP3 = those levels or 38.2% / 61.8% / 100%. SL 10 pts.',
+    defaults: {
+      rangeLookback: 20,
+      atrPeriod: 14,
+      zoneAtr: 0.25,
+      retestWindow: 8,
+      fibPivotBars: 2,
+      fibTp1Level: 0.382,
+      fibTp2Level: 0.618,
+      fibTp3Level: 1,
+      maxTradesPerDay: 10,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'PDH_PDL_FVG_FIB',
+    name: 'PDH/PDL FVG + Fib (VP)',
+    description:
+      'XAUUSD M15. PDH/PDL (MetaRPC D1). Max 1 BUY + 1 SELL per IST day (no FVG re-entries). SELL @ FVG low: SL +10, Fib TP 78.6/61.8/50% of PD range. BUY @ FVG high mirrored. Backtest default exit TP3 (largest Fib target).',
+    defaults: {
+      zoneBufferPoints: 8,
+      minFvgPoints: 0.3,
+      fibTp1Level: 0.786,
+      fibTp2Level: 0.618,
+      fibTp3Level: 0.5,
+      vpValueAreaPct: 0.7,
+      vpBinCount: 40,
+      vpFilterEnabled: 1,
+      pdDayMode: 1,
+      maxReentriesPerFvg: 0,
+      maxBuysPerDay: 1,
+      maxSellsPerDay: 1,
+      maxTradesPerDay: 2,
+      retestWindow: 24,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'XAUUSD_SESSION_BREAKOUT',
+    name: 'XAUUSD Session Breakout PRO',
+    description:
+      'M15 only. IST seasonal session boxes: Nov–Mar at 03:30 & 12:30; Apr–Oct at 02:30 & 11:30. BUY on high break, SELL on low break. Max SL = 10 price points from entry (tighter session extreme wins). TP1–TP3 = 100 / 150 / 200 pips.',
+    defaults: {
+      stopLossPoints: 10,
+      takeProfitPoints: 100,
+      takeProfit2Points: 150,
+      takeProfit3Points: 200,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'SMART_SR_BREAKOUT',
+    name: 'XAUUSD Smart S/R Breakout Pro',
+    description:
+      'TradingView parity: 4H+1H+15M swing pivots, breakout of prior nearest S/R, optional 4H+1H EMA 50/200 trend filter. TP1 = next MTF level, TP2/TP3 = 1:2 and 1:3 RR. Backtest ladder exit; auto-trade uses TP1–TP3 + SL.',
+    defaults: {
+      swingLeft: 5,
+      swingRight: 5,
+      zoneAtr: 0.15,
+      slBufferAtr: 0.15,
+      useEmaFilter: 0,
+      fastPeriod: 50,
+      slowPeriod: 200,
+      breakoutMinPoints: 0,
+      rewardMultiple: 2,
+      minRewardMultiple: 3,
+      stopLossPoints: 5,
+      takeProfitPoints: 10,
+      takeProfit2Points: 20,
+      takeProfit3Points: 30,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'MTF_TREND_FOLLOWING',
+    name: 'MTF Trend Following Strategy',
+    description:
+      'XAUUSD EC Markets · MT5. Entry M5, setup M15, trend H4+H1 (EMA 9/15 + HH/HL or LH/LL). M15 pullback to EMAs, M5 candle confirm, enter next M5 open. SL 1.00 · TP 1.50 / 3.00 / 4.50; breakeven after TP1 in backtest ladder.',
+    defaults: {
+      fastPeriod: 9,
+      slowPeriod: 15,
+      swingLeft: 2,
+      swingRight: 2,
+      confirmPullbackMaxPoints: 0.5,
+      stopLossPoints: 1,
+      takeProfitPoints: 1.5,
+      takeProfit2Points: 3,
+      takeProfit3Points: 4.5,
+      trailBufferPoints: 0,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'XAUUSD_MRPC_SCALP',
+    name: 'XAUUSD MRPC Scalp',
+    description:
+      'Live MetaRPC multi-timeframe SMC scalping (D1→M1): HTF trend, structure, liquidity sweep, FVG, M5 confirm. Strategy SL/TP ladder on MT5 auto-trade. Live exits: peak/profit % SL trail (trailPeakLockPct, default 70) — not fixed point-step. Optional analysis API: POST /mrpc-scalp-analysis/analyze.',
+    defaults: {
+      swingLeft: 3,
+      swingRight: 3,
+      displacementMultiplier: 1.5,
+      minFvgTicks: 2,
+      tickSize: 0.01,
+      slBufferTicks: 5,
+      obToleranceTicks: 30,
+      maxSpreadTicks: 80,
+      rewardMultiple: 2,
+      minRewardMultiple: 2,
+      stopLossPoints: 5,
+      takeProfitPoints: 10,
+      takeProfit2Points: 15,
+      takeProfit3Points: 20,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 1,
+    },
+  },
+  {
+    id: 'XAUUSD_MRPC_SWING',
+    name: 'XAUUSD MRPC Swing (H1)',
+    description:
+      'Swing sibling of MRPC Scalp: D1/H4/H1 SMC. H1 entry. Structural SL capped at 10 pts (catalog stopLossPoints); TPs from 2.5R ladder. Chart & backtest on H1.',
+    defaults: {
+      swingLeft: 5,
+      swingRight: 5,
+      displacementMultiplier: 1.5,
+      minFvgTicks: 2,
+      tickSize: 0.01,
+      slBufferTicks: 8,
+      obToleranceTicks: 30,
+      maxSpreadTicks: 80,
+      rewardMultiple: 2.5,
+      minRewardMultiple: 2,
+      stopLossPoints: 10,
+      takeProfitPoints: 25,
+      takeProfit2Points: 40,
+      takeProfit3Points: 60,
+      trailBufferPoints: 3,
+      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'XAUUSD_MRPC_SWING_H4',
+    name: 'XAUUSD MRPC Swing (H4)',
+    description:
+      'Same MRPC swing logic with H4 entry: D1/H4/H1 structure, H4 momentum. SL cap 10 pts; 2.5R TP ladder. Chart & backtest on H4.',
+    defaults: {
+      swingLeft: 5,
+      swingRight: 5,
+      displacementMultiplier: 1.5,
+      minFvgTicks: 2,
+      tickSize: 0.01,
+      slBufferTicks: 8,
+      obToleranceTicks: 30,
+      maxSpreadTicks: 80,
+      rewardMultiple: 2.5,
+      minRewardMultiple: 2,
+      stopLossPoints: 10,
+      takeProfitPoints: 25,
+      takeProfit2Points: 40,
+      takeProfit3Points: 60,
+      trailBufferPoints: 3,
+      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'SMC_GOLD_PRO',
+    name: 'SMC Gold Pro',
+    description: 'XAUUSD on M15. H4 bias, H1 sweep and order block, M15 FVG close.',
+    defaults: {
+      swingLeft: 3,
+      swingRight: 3,
+      displacementMultiplier: 1.5,
+      minFvgTicks: 2,
+      tickSize: 0.01,
+      slBufferTicks: 5,
+      obToleranceTicks: 30,
+      maxSpreadTicks: 80,
+      h1SetupExpiryCandles: 8,
+      m5EntryExpiryCandles: 12,
+      stopLossPoints: 10,
+      takeProfitPoints: 15,
+      takeProfit2Points: 20,
+      takeProfit3Points: 30,
+      trailBufferPoints: 2,
+      trailSlAfterTarget: 2,
+    },
+  },
+];
+export function getStrategyDefinition(id: string): StrategyDefinition | undefined {
+  return STRATEGY_CATALOG.find((item) => item.id === id);
+}
+
+export function mergeStrategyParams(
+  strategyId: string,
+  input: Record<string, unknown> | undefined,
+): Record<string, number> {
+  const definition = getStrategyDefinition(strategyId);
+  const defaults = definition?.defaults ?? {};
+  const merged: Record<string, number> = {};
+  for (const [key, value] of Object.entries(defaults)) {
+    if (typeof value === 'number') merged[key] = value;
+  }
+  for (const [key, value] of Object.entries(input ?? {})) {
+    const numeric = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
+    if (!Number.isFinite(numeric)) continue;
+    if (
+      strategyId === 'MTF_TREND_FOLLOWING'
+      && (key === 'stopLossPoints' || key.startsWith('takeProfit'))
+      && numeric <= 0
+    ) {
+      continue;
+    }
+    merged[key] = numeric;
+  }
+  if (merged.trailPeakLockPct === undefined) merged.trailPeakLockPct = 50;
+  return merged;
+}
+
+export function candlestickStrategyCatalog(): StrategyDefinition[] {
+  return CANDLESTICK_STRATEGY_CATALOG.map((meta) => ({
+    id: meta.id,
+    name: `${meta.name} · Candlestick`,
+    description: `${meta.direction} pattern engine — independent alerts, timeframe SL buffer, RR 1:2 or swing TP.`,
+    defaults: { ...RISK_DEFAULT },
+    engine: 'candlestick' as const,
+  }));
+}
+
+export function isCandlestickCatalogStrategy(id: string): boolean {
+  return isCandlestickStrategyId(id);
+}
+
+/** Classic strategies plus six candlestick engines (Chart, Backtest, Auto-trade pickers). */
+export function mergedStrategyCatalog(): StrategyDefinition[] {
+  return [...visibleStrategyCatalog(), ...candlestickStrategyCatalog()];
+}

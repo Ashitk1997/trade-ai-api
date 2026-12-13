@@ -1,0 +1,77 @@
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { HydratedDocument } from 'mongoose';
+import { TelegramSignalTradeExecution } from '../../../telegram-group-signals/schemas/telegram-ingested-signal.schema';
+
+@Schema({ collection: 'fusion_agent_alerts', timestamps: true })
+export class AlertEvent {
+  @Prop({ required: true, index: true }) ownerId: string;
+  @Prop({ index: true }) symbol: string;
+  @Prop({ index: true }) timeframe: string;
+  @Prop({ required: true }) decision: string;
+  @Prop({ required: true, index: true }) dedupeKey: string;
+  @Prop({ required: true }) finalScore: number;
+  @Prop() technicalScore: number;
+  @Prop() newsScore: number;
+  @Prop() socialScore: number;
+  @Prop() entry?: number;
+  @Prop() sl?: number;
+  @Prop() tp1?: number;
+  @Prop() tp2?: number;
+  @Prop() tp3?: number;
+  @Prop() pulseSummary: string;
+  @Prop() marketPulse?: string;
+  @Prop() geminiExplain?: string;
+  @Prop() learnedStrategy?: string;
+  @Prop() learnedStrategyCount?: number;
+  @Prop() learnedStrategyNote?: string;
+  @Prop() signalStrategy?: string;
+  @Prop() signalStrategySource?: string;
+  /** Frozen scalp levels — outcome uses these, not live ATR updates on same dedupeKey */
+  @Prop() signalAt?: Date;
+  @Prop() signalEntry?: number;
+  @Prop() signalSl?: number;
+  @Prop() signalTp1?: number;
+  @Prop() signalTp2?: number;
+  @Prop() signalTp3?: number;
+  @Prop({ type: [Object], default: [] }) newsItems: { title: string; url?: string; sentiment: number }[];
+  @Prop() socialDetail?: string;
+  @Prop() telegramSentAt?: Date;
+  @Prop() telegramMessageId?: number;
+  @Prop() exitPrice?: number;
+  @Prop() telegramTp1At?: Date;
+  @Prop() telegramTp2At?: Date;
+  @Prop() telegramTp3At?: Date;
+  @Prop() telegramSlAt?: Date;
+  @Prop({ type: [TelegramSignalTradeExecution], default: [] })
+  mt5TradeExecutions?: TelegramSignalTradeExecution[];
+
+  @Prop()
+  mt5AutoTradeError?: string;
+
+  @Prop()
+  mt5AutoTradeAt?: Date;
+
+  @Prop({ type: Object })
+  tradeOutcome?: {
+    tp1Hit?: boolean;
+    tp2Hit?: boolean;
+    tp3Hit?: boolean;
+    slHit?: boolean;
+    firstEvent?: string;
+    bestHitPts?: number;
+    maxHighPts?: number;
+    returnFromHighPts?: number;
+    slLossPts?: number;
+    slWickOnly?: boolean;
+    summaryMr?: string;
+    summaryEn?: string;
+    computedAt?: Date;
+  };
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+export type AlertEventDocument = HydratedDocument<AlertEvent>;
+export const AlertEventSchema = SchemaFactory.createForClass(AlertEvent);
+AlertEventSchema.index({ ownerId: 1, dedupeKey: 1 }, { unique: true });
+AlertEventSchema.index({ ownerId: 1, createdAt: -1 });

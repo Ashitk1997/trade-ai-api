@@ -1,0 +1,13 @@
+node_modules/
+dist/
+release/
+release-api/
+coverage/
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+# Firebase / Google service account keys (keep out of git; on Render use a Secret File)
+*firebase-service-account*.json
+*-service-account.json

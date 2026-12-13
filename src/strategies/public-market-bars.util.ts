@@ -1,0 +1,49 @@
+import type { PriceBar } from './strategy.types';
+
+export function yahooSymbolForMt5(symbol: string): string {
+  const compact = symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (compact === 'XAUUSD' || compact === 'GOLD') return 'GC=F';
+  if (compact === 'XAGUSD' || compact === 'SILVER') return 'SI=F';
+  if (compact === 'BTCUSD') return 'BTC-USD';
+  if (compact === 'ETHUSD') return 'ETH-USD';
+  if (compact.length === 6) return `${compact}=X`;
+  return compact;
+}
+
+export function yahooIntervalAndRange(timeframe: number, maxBars: number): { interval: string; range: string } {
+  if (timeframe === 1 || timeframe === 16385) {
+    if (timeframe === 16385) return { interval: '60m', range: maxBars > 400 ? '3mo' : '1mo' };
+    return { interval: '1m', range: '1d' };
+  }
+  if (timeframe === 5) return { interval: '5m', range: maxBars > 600 ? '1mo' : '5d' };
+  if (timeframe === 15) return { interval: '15m', range: maxBars > 500 ? '1mo' : '5d' };
+  if (timeframe === 30) return { interval: '30m', range: '1mo' };
+  if (timeframe === 60) return { interval: '60m', range: '3mo' };
+  if (timeframe === 16388) return { interval: '60m', range: '6mo' };
+  if (timeframe === 240) return { interval: '60m', range: '1y' };
+  if (timeframe === 16390 || timeframe === 1440) return { interval: '1d', range: '2y' };
+  if (timeframe >= 1 && timeframe <= 1440) {
+    if (timeframe <= 5) return { interval: '5m', range: '5d' };
+    if (timeframe <= 15) return { interval: '15m', range: '1mo' };
+    if (timeframe <= 60) return { interval: '60m', range: '3mo' };
+    return { interval: '1d', range: '1y' };
+  }
+  return { interval: '5m', range: '5d' };
+}
+
+export function aggregateBars(bars: PriceBar[], factor: number): PriceBar[] {
+  if (factor <= 1) return bars;
+  const out: PriceBar[] = [];
+  for (let i = 0; i < bars.length; i += factor) {
+    const chunk = bars.slice(i, i + factor);
+    if (!chunk.length) continue;
+    out.push({
+      time: chunk[0].time,
+      open: chunk[0].open,
+      high: Math.max(...chunk.map((b) => b.high)),
+      low: Math.min(...chunk.map((b) => b.low)),
+      close: chunk[chunk.length - 1].close,
+    });
+  }
+  return out;
+}

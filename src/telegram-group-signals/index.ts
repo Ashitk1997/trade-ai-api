@@ -1,0 +1,1 @@
+export { TelegramGroupSignalsModule } from './telegram-group-signals.module';

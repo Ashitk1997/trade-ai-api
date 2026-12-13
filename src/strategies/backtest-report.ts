@@ -1,0 +1,1813 @@
+import { buildTradeLevels, priceDigits } from './chart-trade-levels.util';
+import { emaCrossBarSignal } from './ema-cross.strategy';
+import { emaLadderReportGrossPoints, scanEma200Crosses, simulateEma200Ladder } from './ema-200-cross.strategy';
+import { resolveTrailPeakLockPct, simulateHalfProfitTrail } from './half-profit-trail.util';
+import { evaluateMomentumSignal } from './momentum.strategy';
+import { rsiBarSignal } from './rsi-reversion.strategy';
+import { resolveLiquiditySweepMode, scanLiquiditySweepSetups, sweepBarsForMode } from './liquidity-sweep.strategy';
+import { scanSmcGold } from './smc/smc-gold.strategy';
+import { isSmcGoldStrategy } from './smc/smc-strategy.util';
+import { scanMsmSetups } from './msm-scalp.strategy';
+import { scanSrrSetups } from './srr-scalp.strategy';
+import { scanSidewaysBreakoutSetups, sidewaysLevelMode } from './sideways-breakout.strategy';
+import { scanBreakoutRetestFibSetups } from './breakout-retest-fib.strategy';
+import { scanPdFvgFibVpSetups } from './pd-fvg-fib-vp.strategy';
+import { scanRangeTradingSetups } from './range-trading.strategy';
+import { scanGoldScalpSweepSetups } from './gold-scalp-sweep.strategy';
+import { scanGoldScalpingH1Setups, type GoldScalpH1BarSet } from './gold-scalping-h1.strategy';
+import { scanGoldScalpingM5Setups, type GoldScalpM5BarSet } from './gold-scalping-m5.strategy';
+import { scanGoldScalpingSetups, type GoldScalpBarSet } from './gold-scalping.strategy';
+import {
+  scanMtfTrendFollowingSetups,
+  simulateMtfTrendLadder,
+  type MtfTrendBarSet,
+} from './mtf-trend-following.strategy';
+import {
+  chartBarsForSmartSr,
+  scanSmartSrBreakoutSetups,
+  simulateSmartSrLadder,
+} from './smart-sr-breakout.strategy';
+import {
+  scanXauusdMrpcScalpSetups,
+  simulateXauusdMrpcScalpLadder,
+  xauusdMrpcScalpSetupsToRaw,
+} from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.strategy';
+import {
+  scanXauusdMrpcSwingSetups,
+  simulateXauusdMrpcSwingLadder,
+  xauusdMrpcSwingSetupsToRaw,
+} from './xauusd-mrpc-swing/xauusd-mrpc-swing.strategy';
+import { XauusdMrpcScalpBarSet } from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.types';
+import {
+  isXauusdMrpcSwingStrategyId,
+  mrpcSwingChartTimeframe,
+  mrpcSwingDisplayBars,
+  mrpcSwingEntryTf,
+} from './xauusd-mrpc-family.util';
+import { scanSilverBulletSetups } from './silver-bullet.strategy';
+import { scanVolatilityBreakoutSetups } from './volatility-breakout.strategy';
+import {
+  scanXauusdSessionBreakoutSetups,
+  sessionBreakoutLadderGrossPoints,
+  simulateXauusdSessionBreakoutExit,
+  type SessionBreakoutSimOutcome,
+} from './xauusd-session-breakout.strategy';
+import { SmcBarSet } from './smc/smc.types';
+import { STRATEGY_CATALOG } from './strategy-catalog';
+import { getPipSize } from '../candlestick-strategies/core/pip-calculation.util';
+import { applyGlobalMaxStopLoss, capStopLossPointsDistance } from './stop-loss-cap.util';
+import {
+  istCalendarDate,
+  istWeekdayShort,
+  tradeOnSelectedDays,
+} from './strategy-ist-calendar.util';
+import {
+  CHALLENGE_MAX_DAYS,
+  challengeBlocksNewEntry,
+  challengeDayIndexFromStart,
+  challengeRowForIndex,
+  challengeStartBalance,
+  challengeStopLossFromEntry,
+  challengeTargetBalance,
+  challengeTierLabel,
+  evaluateChallengeRuntime,
+  istCalendarDayKey,
+  resolveChallengeTier,
+  type ChallengeCapitalTier,
+} from '../auto-trade/gold-1000-challenge.util';
+import { PriceBar, StrategyId, StrategyParams } from './strategy.types';
+import { BacktestProfitProtection, simulateProfitProtection } from './profit-protection-backtest';
+
+export { istCalendarDate, istWeekdayShort, tradeOnSelectedDays } from './strategy-ist-calendar.util';
+export { isIstMarketWeekend } from './strategy-ist-calendar.util';
+
+export type BacktestExitMode = 'TP1' | 'TP2' | 'TP3';
+export type BacktestExitChoice = BacktestExitMode | 'ALL' | 'LADDER';
+export type BacktestExit = 'TARGET_1' | 'TARGET_2' | 'TARGET_3' | 'STOP_LOSS' | 'PROFIT_PROTECT' | 'OPEN';
+
+export interface BacktestPreset {
+  id: string;
+  strategyId: StrategyId;
+  name: string;
+  description: string;
+  timeframe: number;
+  bothTimeframes: boolean;
+  defaultExit: BacktestExitMode;
+}
+
+export const BACKTEST_PRESETS: BacktestPreset[] = [
+  {
+    id: 'EMA_200_M5',
+    strategyId: 'EMA_200_CROSS',
+    name: 'Gold EMA 20/50 cross — target EMA200 (5m)',
+    description: 'Closed 5-minute candle: EMA 20 crossing above EMA 50 is a buy, crossing below is a sell. Stop is 10 points. TP1–TP3 split the distance from entry to EMA 200 into thirds (TP3 = EMA 200).',
+    timeframe: 5,
+    bothTimeframes: false,
+    defaultExit: 'TP1',
+  },
+  {
+    id: 'EMA_200_M15',
+    strategyId: 'EMA_200_CROSS',
+    name: 'Gold EMA 20/50 cross — target EMA200 (15m)',
+    description: 'Same EMA 20/50 cross on the 15-minute chart. Stop is 10 points. TP1–TP3 split entry → EMA 200 into thirds.',
+    timeframe: 15,
+    bothTimeframes: false,
+    defaultExit: 'TP1',
+  },
+  {
+    id: 'EMA_200_BOTH',
+    strategyId: 'EMA_200_CROSS',
+    name: 'Gold EMA 20/50 cross — target EMA200 (5m + 15m)',
+    description: 'Runs the EMA 20/50 cross on 5-minute and 15-minute candles. Stop is 10 points. TP1–TP3 split entry → EMA 200 into thirds.',
+    timeframe: 5,
+    bothTimeframes: true,
+    defaultExit: 'TP1',
+  },
+  {
+    id: 'SMC_GOLD_M15',
+    strategyId: 'SMC_GOLD_PRO',
+    name: 'SMC Gold Pro (15m)',
+    description: 'M15 SMC Gold setups. Stop is 10 points, TP1 is 15 points, TP2 is 20 points, and TP3 is 3R.',
+    timeframe: 15,
+    bothTimeframes: false,
+    defaultExit: 'TP2',
+  },
+  {
+    id: 'SMC_CHALLENGE_M15',
+    strategyId: 'SMC_GOLD_CHALLENGE',
+    name: 'SMC Gold Challenge (15m)',
+    description:
+      'SMC challenge backtest: capital tier $100→$1000 / $500→$5000 / $1000→$10000. From date = IST day 1. 10.00 price (100-pip) SL, daily cap & plan lots.',
+    timeframe: 15,
+    bothTimeframes: false,
+    defaultExit: 'TP2',
+  },
+  {
+    id: 'RANGE_TRADING_M5',
+    strategyId: 'RANGE_TRADING',
+    name: 'Range Trading XAUUSD (M5)',
+    description: '40-bar S/R range, touch+rejection entries, opposite boundary targets, breakout invalidation.',
+    timeframe: 5,
+    bothTimeframes: false,
+    defaultExit: 'TP1',
+  },
+  {
+    id: 'EMA_CROSS_M5',
+    strategyId: 'EMA_CROSS',
+    name: 'EMA Cross (5m)',
+    description: 'Fast EMA crossing the slow EMA on the 5-minute chart, using the strategy stop and targets.',
+    timeframe: 5,
+    bothTimeframes: false,
+    defaultExit: 'TP1',
+  },
+  {
+    id: 'RSI_M5',
+    strategyId: 'RSI_REVERSION',
+    name: 'RSI Reversion (5m)',
+    description: 'RSI oversold buys and overbought sells on the 5-minute chart, using the strategy stop and targets.',
+    timeframe: 5,
+    bothTimeframes: false,
+    defaultExit: 'TP1',
+  },
+  {
+    id: 'LIQUIDITY_SWEEP_M15',
+    strategyId: 'LIQUIDITY_SWEEP',
+    name: 'Liquidity sweep (M15)',
+    description:
+      'M15 swing liquidity sweep only. SL beyond the wick. Strategy TP1 10 pts, TP2 15 pts (TP3 is 3R in the report).',
+    timeframe: 15,
+    bothTimeframes: false,
+    defaultExit: 'TP2',
+  },
+  {
+    id: 'LIQUIDITY_SWEEP_H1',
+    strategyId: 'LIQUIDITY_SWEEP',
+    name: 'Liquidity sweep (H1)',
+    description:
+      'H1 swing liquidity sweep only. SL beyond the wick. Strategy TP1 22 pts, TP2 40 pts (TP3 is 3R in the report).',
+    timeframe: 16385,
+    bothTimeframes: false,
+    defaultExit: 'TP2',
+  },
+  {
+    id: 'AI_MOMENTUM_M5',
+    strategyId: 'AI_MOMENTUM',
+    name: 'AI Momentum (5m)',
+    description:
+      'Price breaks above or below the opening reference band by the configured percentage. Uses catalog defaults: stop 5 points, TP1 10, TP2 20 (targets scale with risk).',
+    timeframe: 5,
+    bothTimeframes: false,
+    defaultExit: 'TP1',
+  },
+];
+
+export function getBacktestPreset(id: string): BacktestPreset | undefined {
+  return BACKTEST_PRESETS.find((item) => item.id === id);
+}
+
+const BACKTEST_DEFAULT_EXIT: Partial<Record<StrategyId, BacktestExitMode>> = {
+  LIQUIDITY_SWEEP: 'TP2',
+  SMC_GOLD_PRO: 'TP2',
+  SMC_GOLD_CHALLENGE: 'TP2',
+  PDH_PDL_FVG_FIB: 'TP3',
+};
+
+/** Build a virtual preset from catalog (strategy + timeframe chosen in the UI). */
+export function resolveBacktestRunPreset(strategyId: StrategyId): BacktestPreset {
+  const entry = STRATEGY_CATALOG.find((item) => item.id === strategyId);
+  if (!entry) {
+    throw new Error(`Unknown strategy: ${strategyId}`);
+  }
+  return {
+    id: strategyId,
+    strategyId,
+    name: entry.name,
+    description: strategyId === 'SMC_GOLD_CHALLENGE'
+      ? entry.description.replace('100-pip SL', '10.00 price (100-pip) SL')
+      : entry.description,
+    timeframe: isSmcGoldStrategy(strategyId)
+      ? 15
+      : strategyId === 'BREAKOUT_RETEST_FIB' || strategyId === 'PDH_PDL_FVG_FIB' || strategyId === 'SMART_SR_BREAKOUT'
+        ? 15
+        : strategyId === 'MSM_SCALP'
+          ? 1
+          : strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP'
+            ? 16388
+            : strategyId === 'GOLD_SCALP_H1'
+              ? 16385
+              : strategyId === 'XAUUSD_MRPC_SCALP'
+                ? 5
+                : strategyId === 'XAUUSD_SESSION_BREAKOUT'
+                  ? 15
+                  : isXauusdMrpcSwingStrategyId(strategyId)
+                    ? mrpcSwingChartTimeframe(strategyId)
+                    : 5,
+    bothTimeframes: false,
+    defaultExit: BACKTEST_DEFAULT_EXIT[strategyId] ?? 'TP1',
+  };
+}
+
+export function applyBacktestRunOptions(
+  preset: BacktestPreset,
+  options: { timeframe?: number; bothTimeframes?: boolean },
+): BacktestPreset {
+  if (options.bothTimeframes && preset.strategyId === 'EMA_200_CROSS') {
+    return { ...preset, bothTimeframes: true, timeframe: 5 };
+  }
+  if (isXauusdMrpcSwingStrategyId(preset.strategyId)) {
+    return { ...preset, timeframe: mrpcSwingChartTimeframe(preset.strategyId), bothTimeframes: false };
+  }
+  if (preset.strategyId === 'XAUUSD_MRPC_SCALP') {
+    return { ...preset, timeframe: 5, bothTimeframes: false };
+  }
+  if (preset.strategyId === 'PDH_PDL_FVG_FIB') {
+    return { ...preset, timeframe: 15, bothTimeframes: false };
+  }
+  if (options.timeframe != null) {
+    return { ...preset, timeframe: options.timeframe, bothTimeframes: false };
+  }
+  return preset;
+}
+
+export function backtestTimeframeLabel(timeframe: number): string {
+  if (timeframe === 1) return 'M1';
+  if (timeframe === 5) return 'M5';
+  if (timeframe === 15) return 'M15';
+  if (timeframe === 16385) return 'H1';
+  if (timeframe === 16388) return 'H4';
+  if (timeframe === 16390) return 'D1';
+  return `TF${timeframe}`;
+}
+
+function emaScanSlot(timeframe: number): 'M5' | 'M15' {
+  return timeframe === 5 ? 'M5' : 'M15';
+}
+
+export interface StrategyTradeSetup {
+  time: number;
+  side: 'BUY' | 'SELL';
+  entry: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  timeframe: string;
+  bars: PriceBar[];
+  entryAtBarOpen?: boolean;
+  trailExit?: { exit: BacktestExit; exitPrice: number };
+}
+
+type RawSetup = StrategyTradeSetup;
+
+function finalizeSetups(symbol: string, setups: RawSetup[], params: StrategyParams = {}): RawSetup[] {
+  const maxSlPts = capStopLossPointsDistance(params.stopLossPoints ?? 10);
+  return setups.map((setup) => ({
+    ...setup,
+    stopLoss: applyGlobalMaxStopLoss(symbol, setup.side, setup.entry, setup.stopLoss, maxSlPts),
+  }));
+}
+
+export function strategyUsesLadderExits(strategyId: StrategyId): boolean {
+  return strategyId === 'EMA_200_CROSS'
+    || strategyId === 'MTF_TREND_FOLLOWING'
+    || strategyId === 'SMART_SR_BREAKOUT'
+    || strategyId === 'XAUUSD_MRPC_SCALP'
+    || isXauusdMrpcSwingStrategyId(strategyId);
+}
+
+function runLadderSimulation(
+  strategyId: StrategyId,
+  setup: RawSetup,
+  symbol = 'XAUUSD',
+  params: StrategyParams = { trailBufferPoints: 2, trailSlAfterTarget: 2 },
+) {
+  const peakLockPct = resolveTrailPeakLockPct(params);
+  if (strategyId === 'MTF_TREND_FOLLOWING') {
+    return simulateMtfTrendLadder(
+      {
+        side: setup.side,
+        entryTime: setup.time,
+        entryPrice: setup.entry,
+        stopLoss: setup.stopLoss,
+        takeProfit1: setup.tp1,
+        takeProfit2: setup.tp2,
+        takeProfit3: setup.tp3,
+      },
+      setup.bars,
+      symbol,
+      { peakLockPct },
+    );
+  }
+  if (strategyId === 'XAUUSD_MRPC_SCALP' || isXauusdMrpcSwingStrategyId(strategyId)) {
+    const ladderInput = {
+      side: setup.side,
+      signalTime: setup.time,
+      entryTime: setup.time,
+      entryPrice: setup.entry,
+      stopLoss: setup.stopLoss,
+      takeProfit1: setup.tp1,
+      takeProfit2: setup.tp2,
+      takeProfit3: setup.tp3,
+      confidence: 0,
+      riskReward: 2,
+      marketTrend: '',
+      marketStructure: '',
+      liquidity: '',
+      fvg: '',
+      reasons: [],
+      warnings: [],
+      setupKey: `bt:${setup.time}`,
+    };
+    const ladder = isXauusdMrpcSwingStrategyId(strategyId)
+      ? simulateXauusdMrpcSwingLadder(ladderInput, setup.bars, symbol)
+      : simulateXauusdMrpcScalpLadder(ladderInput, setup.bars, symbol);
+    const exit: BacktestExit = ladder.slHit
+      ? 'STOP_LOSS'
+      : ladder.tp3Hit
+        ? 'TARGET_3'
+        : ladder.tp2Hit
+          ? 'TARGET_2'
+          : ladder.tp1Hit
+            ? 'TARGET_1'
+            : 'OPEN';
+    return {
+      exit,
+      exitPrice: ladder.exitPrice,
+      exitTime: ladder.exitTime,
+      tp1Hit: ladder.tp1Hit,
+      tp2Hit: ladder.tp2Hit,
+      tp3Hit: ladder.tp3Hit,
+    };
+  }
+  if (strategyId === 'XAUUSD_SESSION_BREAKOUT') {
+    const row = simulateXauusdSessionBreakoutExit(
+      {
+        side: setup.side,
+        entry: setup.entry,
+        stopLoss: setup.stopLoss,
+        tp1: setup.tp1,
+        tp2: setup.tp2,
+        tp3: setup.tp3,
+        time: setup.time,
+      },
+      setup.bars,
+      'LADDER',
+    );
+    return {
+      exit: row.exit as BacktestExit,
+      exitPrice: row.exitPrice,
+      exitTime: row.exitTime,
+      tp1Hit: row.tp1Hit,
+      tp2Hit: row.tp2Hit,
+      tp3Hit: row.tp3Hit,
+    };
+  }
+  if (strategyId === 'SMART_SR_BREAKOUT') {
+    return simulateSmartSrLadder(
+      {
+        side: setup.side,
+        entryTime: setup.time,
+        entryPrice: setup.entry,
+        stopLoss: setup.stopLoss,
+        takeProfit1: setup.tp1,
+        takeProfit2: setup.tp2,
+        takeProfit3: setup.tp3,
+      },
+      setup.bars,
+      { peakLockPct },
+    );
+  }
+  return simulateLadderTargets(setup, symbol, params);
+}
+
+export function simulateTradeExit(
+  strategyId: StrategyId,
+  setup: RawSetup,
+  exitMode: BacktestExitMode | 'LADDER',
+  params: StrategyParams = {},
+): {
+  exit: BacktestExit;
+  exitPrice: number;
+  exitTime: number;
+  tp1Hit: boolean;
+  tp2Hit: boolean;
+  tp3Hit: boolean;
+} {
+  if (strategyUsesLadderExits(strategyId) || exitMode === 'LADDER') {
+    return runLadderSimulation(strategyId, setup, 'XAUUSD', params);
+  }
+  return simulate(setup, exitMode, resolveTrailPeakLockPct(params));
+}
+
+export function simulateTradesFromSetups(
+  strategyId: StrategyId,
+  setups: RawSetup[],
+  exitMode: BacktestExitMode | 'LADDER',
+  params: StrategyParams = {},
+  protection?: { settings: BacktestProfitProtection; lots: number },
+): import('./strategy.types').BacktestTrade[] {
+  return setups.flatMap((setup) => {
+    const simulatedProtection = protection
+      ? simulateProfitProtection(setup, protection.lots, protection.settings)
+      : undefined;
+    const outcome = simulatedProtection ?? simulateTradeExit(strategyId, setup, exitMode, params);
+    if (simulatedProtection?.exit === 'OPEN') return [];
+    const points = simulatedProtection ? simulatedProtection.grossPoints : strategyUsesLadderExits(strategyId)
+      ? emaLadderReportGrossPoints(
+          {
+            side: setup.side,
+            entryPrice: setup.entry,
+            takeProfit1: setup.tp1,
+            takeProfit2: setup.tp2,
+            takeProfit3: setup.tp3,
+          },
+          outcome,
+        )
+      : setup.side === 'BUY'
+        ? outcome.exitPrice - setup.entry
+        : setup.entry - outcome.exitPrice;
+    return [{
+      side: setup.side,
+      entryTime: setup.time,
+      entryPrice: setup.entry,
+      exitTime: outcome.exitTime,
+      exitPrice: outcome.exitPrice,
+      points,
+    }];
+  });
+}
+
+export interface BacktestTargetResult {
+  label: string;
+  price: number;
+  result: 'HIT' | 'STOP_LOSS' | 'OPEN';
+  points: number;
+}
+
+export interface BacktestTradeRow {
+  time: number;
+  timeIst: string;
+  timeGold: string;
+  timeframe: string;
+  side: 'BUY' | 'SELL';
+  entry: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  targets: BacktestTargetResult[];
+  exit: BacktestExit;
+  exitPrice: number;
+  stopGap?: boolean;
+  grossPoints: number;
+  netPoints: number;
+  pnlUsd: number;
+  pnlInr: number;
+  tp1Hit: boolean;
+  tp2Hit: boolean;
+  tp3Hit: boolean;
+  challengeDay?: number;
+  challengeLots?: number;
+}
+
+export interface BacktestChallengeDayRow {
+  dayIndex: number;
+  dateIst: string;
+  dailyProfitTargetUsd: number;
+  planBalanceTargetUsd: number;
+  lotSize: number;
+  trades: number;
+  realizedUsd: number;
+  metDailyTarget: boolean;
+}
+
+export interface BacktestChallengePlanSummary {
+  tier: ChallengeCapitalTier;
+  tierLabel: string;
+  startDateIst: string;
+  startBalanceUsd: number;
+  targetBalanceUsd: number;
+  endPlanBalanceUsd: number;
+  netPlanPnlUsd: number;
+  targetReached: boolean;
+  tradesTaken: number;
+  maxTradesPerDay: number;
+  stopLossPips: number;
+  dailyBreakdown: BacktestChallengeDayRow[];
+  note: string;
+}
+
+export interface BacktestReport {
+  presetId: string;
+  strategyName: string;
+  description: string;
+  symbol: string;
+  fromDate: string;
+  toDate: string;
+  lots: number;
+  usdInr: number;
+  rateSource: 'live' | 'manual';
+  spread: number;
+  slippage: number;
+  exitMode: BacktestExitChoice;
+  profitProtection?: BacktestProfitProtection;
+  tradingDays: 'ALL' | 'MON_WED';
+  /** TP1 / TP2 / TP3 hypothetical exits plus ALL (ladder) when exit mode is ALL. */
+  exitResults?: Array<{
+    exitMode: BacktestExitMode | 'ALL';
+    summary: BacktestReport['summary'];
+    trades: BacktestTradeRow[];
+  }>;
+  challengePlan?: BacktestChallengePlanSummary;
+  historyNote: string;
+  dataHealth: {
+    status: 'ok' | 'empty';
+    provider: string;
+    lastSuccess: string;
+    lastClosedCandle: string;
+    stale: boolean;
+    bars: number;
+  };
+  summary: {
+    signals: number;
+    wins: number;
+    losses: number;
+    breakeven: number;
+    winRate: number;
+    profitFactor: number | null;
+    grossPoints: number;
+    netPoints: number;
+    winPoints: number;
+    lossPoints: number;
+    pnlUsd: number;
+    pnlInr: number;
+    maxDrawdownUsd: number;
+    maxDrawdownInr: number;
+    tp1Hits: number;
+    tp2Hits: number;
+    tp3Hits: number;
+    /** Trades where at least one of TP1/TP2/TP3 was touched (ladder). */
+    tpHitsAny: number;
+    slHits: number;
+    targetLabels: string[];
+    targetHits: number[];
+  };
+  trades: BacktestTradeRow[];
+}
+
+function roundPx(symbol: string, value: number): number {
+  const factor = 10 ** priceDigits(symbol);
+  return Math.round(value * factor) / factor;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function clockParts(unixSec: number, timeZone: string) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).formatToParts(new Date(unixSec * 1000));
+  const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? '';
+  return {
+    day: pick('day'),
+    month: pick('month'),
+    year: pick('year'),
+    hour: pick('hour'),
+    minute: pick('minute'),
+    period: pick('dayPeriod').toUpperCase(),
+  };
+}
+
+/** India (IST) — broker signal time for local journal. */
+export function formatIst(unixSec: number): string {
+  const { day, month, year, hour, minute, period } = clockParts(unixSec, 'Asia/Kolkata');
+  return `${year}-${month}-${day} ${hour}:${minute} ${period}`;
+}
+
+const BACKTEST_WARMUP_BARS = 600;
+const BACKTEST_MAX_BARS = 20_000;
+/** Match chart history depth so EMA 20/50/200 values align with the Chart screen. */
+export const EMA_200_BACKTEST_HISTORY_BARS = 1500;
+
+/** Seconds per candle for MT minute codes and MT5 H1/H4/D1 enums. */
+export function barPeriodSeconds(timeframe: number): number {
+  if (timeframe === 16390) return 86_400;
+  if (timeframe === 16388) return 14_400;
+  if (timeframe === 16385) return 3_600;
+  if (timeframe >= 1 && timeframe <= 4_320) return timeframe * 60;
+  return 300;
+}
+
+/** MetaRPC window for a backtest range (warmup bars before from, end at to). */
+export function backtestPriceHistoryQuery(
+  fromSec: number,
+  toSec: number,
+  timeframe: number,
+  warmupBars = BACKTEST_WARMUP_BARS,
+  minHistoryBars?: number,
+): { maxBars: number; fromTime: number; toTime: number } {
+  const period = barPeriodSeconds(timeframe);
+  const warmupFrom = Math.max(0, fromSec - warmupBars * period);
+  const depthFrom = minHistoryBars ? Math.max(0, toSec - minHistoryBars * period) : warmupFrom;
+  const fromTime = Math.min(warmupFrom, depthFrom);
+  const spanSec = Math.max(period, toSec - fromTime);
+  let maxBars = Math.min(BACKTEST_MAX_BARS, Math.ceil(spanSec / period) + 16);
+  if (minHistoryBars) maxBars = Math.max(maxBars, minHistoryBars);
+  return { maxBars, fromTime, toTime: toSec };
+}
+
+export function setupInBacktestRange(
+  setupTime: number,
+  fromSec: number,
+  toSec: number,
+  fromDate: string,
+  toDate: string,
+): boolean {
+  if (setupTime < fromSec || setupTime > toSec) return false;
+  const day = istCalendarDate(setupTime);
+  return day >= fromDate && day <= toDate;
+}
+
+/** Gold spot reference clock (London OTC session). */
+export function formatGoldTime(unixSec: number): string {
+  const { hour, minute, period } = clockParts(unixSec, 'Europe/London');
+  return `${hour}:${minute} ${period}`;
+}
+
+export function formatGoldDateTime(unixSec: number): string {
+  const { day, month, year, hour, minute, period } = clockParts(unixSec, 'Europe/London');
+  return `${year}-${month}-${day} ${hour}:${minute} ${period}`;
+}
+
+function stretchTargets(symbol: string, side: 'BUY' | 'SELL', entry: number, stopLoss: number, tp1: number, tp2?: number) {
+  const risk = Math.abs(entry - stopLoss);
+  const dir = side === 'BUY' ? 1 : -1;
+  return {
+    tp1: roundPx(symbol, tp1),
+    tp2: roundPx(symbol, tp2 && tp2 !== tp1 ? tp2 : entry + dir * risk * 2),
+    tp3: roundPx(symbol, entry + dir * risk * 3),
+  };
+}
+
+function simulateLadderTargets(
+  setup: RawSetup,
+  symbol = 'XAUUSD',
+  params: StrategyParams = { trailBufferPoints: 2, trailSlAfterTarget: 2 },
+) {
+  if (setup.trailExit) {
+    return {
+      exit: setup.trailExit.exit,
+      exitPrice: setup.trailExit.exitPrice,
+      exitTime: setup.time,
+      tp1Hit: false,
+      tp2Hit: false,
+      tp3Hit: false,
+    };
+  }
+  const outcome = simulateEma200Ladder(
+    {
+      time: setup.time,
+      side: setup.side,
+      entryPrice: setup.entry,
+      stopLoss: setup.stopLoss,
+      takeProfit1: setup.tp1,
+      takeProfit2: setup.tp2,
+      takeProfit3: setup.tp3,
+    },
+    setup.bars,
+    {
+      symbol,
+      trailBufferPoints: params.trailBufferPoints ?? 2,
+      trailSlAfterTarget: params.trailSlAfterTarget ?? 2,
+      peakLockPct: resolveTrailPeakLockPct(params),
+    },
+  );
+  return {
+    exit: outcome.exit as BacktestExit,
+    exitPrice: outcome.exitPrice,
+    exitTime: outcome.exitTime,
+    tp1Hit: outcome.tp1Hit,
+    tp2Hit: outcome.tp2Hit,
+    tp3Hit: outcome.tp3Hit,
+  };
+}
+
+function targetFor(setup: RawSetup, mode: BacktestExitMode): { price: number; exit: 'TARGET_1' | 'TARGET_2' | 'TARGET_3' } {
+  if (mode === 'TP3') return { price: setup.tp3, exit: 'TARGET_3' };
+  if (mode === 'TP2') return { price: setup.tp2, exit: 'TARGET_2' };
+  return { price: setup.tp1, exit: 'TARGET_1' };
+}
+
+function simulate(setup: RawSetup, mode: BacktestExitMode, peakLockPct = 50) {
+  if (setup.trailExit && mode === 'TP1') {
+    return {
+      exit: setup.trailExit.exit,
+      exitPrice: setup.trailExit.exitPrice,
+      exitTime: setup.time,
+      tp1Hit: false,
+      tp2Hit: false,
+      tp3Hit: false,
+    };
+  }
+  const chosen = targetFor(setup, mode);
+  const outcome = simulateHalfProfitTrail(
+    {
+      side: setup.side,
+      entryPrice: setup.entry,
+      stopLoss: setup.stopLoss,
+      takeProfit1: setup.tp1,
+      takeProfit2: setup.tp2,
+      takeProfit3: setup.tp3,
+      time: setup.time,
+    },
+    setup.bars,
+    {
+      takeProfitExit: { price: chosen.price, exit: chosen.exit },
+      peakLockPct,
+      fromEntryBarInclusive: setup.entryAtBarOpen === false,
+    },
+  );
+  return {
+    exit: outcome.exit as BacktestExit,
+    exitPrice: outcome.exitPrice,
+    exitTime: outcome.exitTime,
+    tp1Hit: outcome.tp1Hit,
+    tp2Hit: outcome.tp2Hit,
+    tp3Hit: outcome.tp3Hit,
+  };
+}
+
+function targetSpecs(setup: RawSetup): Array<{ label: string; price: number; mode: BacktestExitMode }> {
+  return [
+    { label: 'TP1', price: setup.tp1, mode: 'TP1' },
+    { label: 'TP2', price: setup.tp2, mode: 'TP2' },
+    { label: 'TP3', price: setup.tp3, mode: 'TP3' },
+  ];
+}
+
+function targetResult(
+  setup: RawSetup,
+  spec: { label: string; price: number; mode: BacktestExitMode },
+  peakLockPct = 50,
+): BacktestTargetResult {
+  const outcome = simulate(setup, spec.mode, peakLockPct);
+  const points = round2(setup.side === 'BUY' ? outcome.exitPrice - setup.entry : setup.entry - outcome.exitPrice);
+  const result = outcome.exit === 'STOP_LOSS' ? 'STOP_LOSS' : outcome.exit === 'OPEN' ? 'OPEN' : 'HIT';
+  return { label: spec.label, price: spec.price, result, points };
+}
+
+function emaSetups(
+  bars: PriceBar[],
+  params: StrategyParams,
+  symbol: string,
+  chartTimeframe: number,
+  rangeFromSec?: number,
+): RawSetup[] {
+  const label = backtestTimeframeLabel(chartTimeframe);
+  return scanEma200Crosses(bars, params, symbol, emaScanSlot(chartTimeframe), rangeFromSec).map((setup) => ({
+    time: setup.time,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe: label,
+    bars,
+  }));
+}
+
+function sweepSetups(
+  sweepBars: import('./liquidity-sweep.strategy').SweepBarSet,
+  params: StrategyParams,
+  symbol: string,
+  chartTimeframe: number,
+): RawSetup[] {
+  const mode = resolveLiquiditySweepMode(chartTimeframe);
+  const bars = sweepBarsForMode(sweepBars, mode);
+  const label = mode;
+  return scanLiquiditySweepSetups(sweepBars, params, symbol, mode).map((signal) => {
+    const targets = stretchTargets(symbol, signal.side, signal.entryPrice, signal.stopLoss, signal.takeProfit1, signal.takeProfit2);
+    return {
+      time: signal.time,
+      side: signal.side,
+      entry: signal.entryPrice,
+      stopLoss: signal.stopLoss,
+      ...targets,
+      timeframe: label,
+      bars,
+    };
+  });
+}
+
+function msmSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
+  return scanMsmSetups(bars, params, symbol).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars,
+    entryAtBarOpen: true,
+  }));
+}
+
+function silverBulletSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
+  return scanSilverBulletSetups(bars, params, symbol).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars,
+  }));
+}
+
+function xauusdSessionBreakoutSetups(
+  bars: PriceBar[],
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+): RawSetup[] {
+  return scanXauusdSessionBreakoutSetups(bars, params, symbol).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars,
+  }));
+}
+
+function volatilitySetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
+  return scanVolatilityBreakoutSetups(bars, params, symbol).map((setup) => {
+    const points = setup.side === 'BUY' ? setup.trailExitPrice - setup.entryPrice : setup.entryPrice - setup.trailExitPrice;
+    return {
+      time: setup.entryTime,
+      side: setup.side,
+      entry: setup.entryPrice,
+      stopLoss: setup.stopLoss,
+      tp1: setup.takeProfit1,
+      tp2: setup.takeProfit2,
+      tp3: setup.takeProfit3,
+      timeframe,
+      bars,
+      trailExit: {
+        exit: points >= 0 ? 'TARGET_1' : 'STOP_LOSS',
+        exitPrice: setup.trailExitPrice,
+      },
+    };
+  });
+}
+
+function rangeTradingSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
+  return scanRangeTradingSetups(bars, params, symbol, 0.35).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars,
+    entryAtBarOpen: true,
+  }));
+}
+
+function breakoutRetestFibSetups(
+  bars: PriceBar[],
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+): RawSetup[] {
+  return scanBreakoutRetestFibSetups(bars, params, symbol).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars,
+    entryAtBarOpen: true,
+  }));
+}
+
+function pdFvgFibVpSetups(
+  bars: PriceBar[],
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+  d1Bars?: PriceBar[],
+): RawSetup[] {
+  return scanPdFvgFibVpSetups(bars, params, symbol, d1Bars).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars,
+    entryAtBarOpen: false,
+  }));
+}
+
+function sidewaysSetups(
+  bars: PriceBar[],
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+  mode: 'fixed' | 'zone' | 'atr' = 'fixed',
+): RawSetup[] {
+  return scanSidewaysBreakoutSetups(bars, params, symbol, mode).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars,
+    entryAtBarOpen: setup.fill === 'next-open',
+  }));
+}
+
+function mtfTrendSetups(
+  bars: MtfTrendBarSet,
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+  rangeFromSec?: number,
+): RawSetup[] {
+  return scanMtfTrendFollowingSetups(bars, params, symbol, rangeFromSec).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars: bars.m5,
+    entryAtBarOpen: true,
+  }));
+}
+
+function smartSrSetups(
+  bars: MtfTrendBarSet,
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+  chartTf: number,
+  rangeFromSec?: number,
+): RawSetup[] {
+  const chartBars = chartBarsForSmartSr(bars, chartTf);
+  return scanSmartSrBreakoutSetups(bars, params, symbol, chartTf, rangeFromSec).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars: chartBars,
+  }));
+}
+
+function goldScalpSetups(
+  bars: GoldScalpBarSet,
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+  strategyId: StrategyId = 'GOLD_SCALP',
+): RawSetup[] {
+  const scan =
+    strategyId === 'GOLD_SCALP_SWEEP'
+      ? scanGoldScalpSweepSetups
+      : scanGoldScalpingSetups;
+  return scan(bars.h4, bars.h1, params, symbol).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars: bars.h4,
+    entryAtBarOpen: true,
+  }));
+}
+
+function goldScalpH1Setups(
+  bars: GoldScalpH1BarSet,
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+): RawSetup[] {
+  return scanGoldScalpingH1Setups(bars.h1, bars.m15, params, symbol).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars: bars.h1,
+    entryAtBarOpen: true,
+  }));
+}
+
+function goldScalpM5Setups(
+  bars: GoldScalpM5BarSet,
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+): RawSetup[] {
+  return scanGoldScalpingM5Setups(bars.m5, bars.m1, params, symbol).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars: bars.m5,
+    entryAtBarOpen: true,
+  }));
+}
+
+function srrSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
+  return scanSrrSetups(bars, params, symbol).map((setup) => ({
+    time: setup.entryTime,
+    side: setup.side,
+    entry: setup.entryPrice,
+    stopLoss: setup.stopLoss,
+    tp1: setup.takeProfit1,
+    tp2: setup.takeProfit2,
+    tp3: setup.takeProfit3,
+    timeframe,
+    bars,
+    entryAtBarOpen: true,
+  }));
+}
+
+function smcSetups(
+  smcBars: SmcBarSet,
+  params: StrategyParams,
+  symbol: string,
+  chartTimeframe: number,
+  simulationBars: PriceBar[],
+): RawSetup[] {
+  const scan = scanSmcGold(smcBars, params);
+  const label = backtestTimeframeLabel(chartTimeframe);
+  return scan.signals.map((signal) => {
+    const targets = stretchTargets(symbol, signal.side, signal.entryPrice, signal.stopLoss, signal.takeProfit1, signal.takeProfit);
+    return {
+      time: signal.entryTime,
+      side: signal.side,
+      entry: roundPx(symbol, signal.entryPrice),
+      stopLoss: roundPx(symbol, signal.stopLoss),
+      ...targets,
+      timeframe: label,
+      bars: simulationBars,
+    };
+  });
+}
+
+function indicatorSetups(
+  strategyId: StrategyId,
+  bars: PriceBar[],
+  params: StrategyParams,
+  symbol: string,
+  timeframe: string,
+): RawSetup[] {
+  const reference = bars[0]?.close ?? 0;
+  const setups: RawSetup[] = [];
+  let busyUntil = -1;
+  for (let i = 1; i < bars.length; i += 1) {
+    if (bars[i].time <= busyUntil) continue;
+    const signal = strategyId === 'EMA_CROSS'
+      ? emaCrossBarSignal(bars, i, params)
+      : strategyId === 'RSI_REVERSION'
+        ? rsiBarSignal(bars, i, params)
+        : evaluateMomentumSignal({ referenceAsk: reference, ask: bars[i].close, movePercent: params.movePercent ?? 0.05 });
+    if (signal !== 'BUY' && signal !== 'SELL') continue;
+    const levels = buildTradeLevels(symbol, signal, bars[i].close, params);
+    const targets = stretchTargets(symbol, signal, levels.entry, levels.stopLoss, levels.takeProfit1, levels.takeProfit2);
+    const setup: RawSetup = {
+      time: bars[i].time,
+      side: signal,
+      entry: levels.entry,
+      stopLoss: levels.stopLoss,
+      ...targets,
+      timeframe,
+      bars,
+    };
+    const outcome = simulate(setup, 'TP1', resolveTrailPeakLockPct(params));
+    busyUntil = outcome.exit === 'OPEN' ? bars[bars.length - 1].time : bars.find((bar) => bar.time > setup.time && (
+      (signal === 'BUY' && (bar.low <= setup.stopLoss || bar.high >= setup.tp1))
+      || (signal === 'SELL' && (bar.high >= setup.stopLoss || bar.low <= setup.tp1))
+    ))?.time ?? setup.time;
+    setups.push(setup);
+  }
+  return setups;
+}
+
+export function collectSetups(input: {
+  preset: BacktestPreset;
+  symbol: string;
+  params: StrategyParams;
+  bars: PriceBar[];
+  barsM15?: PriceBar[];
+  smcBars?: SmcBarSet;
+  sweepBars?: import('./liquidity-sweep.strategy').SweepBarSet;
+  goldScalpBars?: GoldScalpBarSet;
+  goldScalpH1Bars?: GoldScalpH1BarSet;
+  goldScalpM5Bars?: GoldScalpM5BarSet;
+  mtfTrendBars?: MtfTrendBarSet;
+  xauusdMrpcScalpBars?: XauusdMrpcScalpBarSet;
+  d1Bars?: PriceBar[];
+  fromSec: number;
+  toSec?: number;
+}): RawSetup[] {
+  const {
+    preset,
+    symbol,
+    params,
+    bars,
+    barsM15,
+    smcBars,
+    sweepBars,
+    goldScalpBars,
+    goldScalpH1Bars,
+    goldScalpM5Bars,
+    mtfTrendBars,
+    xauusdMrpcScalpBars,
+    d1Bars,
+  } = input;
+  if (preset.strategyId === 'LIQUIDITY_SWEEP' && sweepBars) {
+    return finalizeSetups(symbol, sweepSetups(sweepBars, params, symbol, preset.timeframe), params);
+  }
+  if (isSmcGoldStrategy(preset.strategyId) && smcBars) {
+    return finalizeSetups(symbol, smcSetups(smcBars, params, symbol, preset.timeframe, bars), params);
+  }
+  if (preset.strategyId === 'MSM_SCALP') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, msmSetups(bars, params, symbol, label), params);
+  }
+  if (
+    (preset.strategyId === 'GOLD_SCALP' || preset.strategyId === 'GOLD_SCALP_2H4' || preset.strategyId === 'GOLD_SCALP_SWEEP')
+    && goldScalpBars
+  ) {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, goldScalpSetups(goldScalpBars, params, symbol, label, preset.strategyId), params);
+  }
+  if (preset.strategyId === 'GOLD_SCALP_H1' && goldScalpH1Bars) {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, goldScalpH1Setups(goldScalpH1Bars, params, symbol, label), params);
+  }
+  if (preset.strategyId === 'GOLD_SCALP_M5' && goldScalpM5Bars) {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, goldScalpM5Setups(goldScalpM5Bars, params, symbol, label), params);
+  }
+  if (preset.strategyId === 'MTF_TREND_FOLLOWING' && mtfTrendBars) {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(
+      symbol,
+      mtfTrendSetups(mtfTrendBars, params, symbol, label, input.fromSec),
+      params,
+    );
+  }
+  if (preset.strategyId === 'SMART_SR_BREAKOUT' && mtfTrendBars) {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(
+      symbol,
+      smartSrSetups(mtfTrendBars, params, symbol, label, preset.timeframe, input.fromSec),
+      params,
+    );
+  }
+  if (preset.strategyId === 'XAUUSD_MRPC_SCALP' && xauusdMrpcScalpBars) {
+    const spread = params.maxSpreadPoints ?? 0.35;
+    const setups = scanXauusdMrpcScalpSetups(xauusdMrpcScalpBars, params, symbol, spread);
+    return finalizeSetups(symbol, xauusdMrpcScalpSetupsToRaw(symbol, setups, xauusdMrpcScalpBars.m5), params);
+  }
+  if (isXauusdMrpcSwingStrategyId(preset.strategyId) && xauusdMrpcScalpBars) {
+    const spread = params.maxSpreadPoints ?? 0.35;
+    const entryTf = mrpcSwingEntryTf(preset.strategyId) ?? 'H1';
+    const displayBars = mrpcSwingDisplayBars(xauusdMrpcScalpBars, preset.strategyId);
+    const setups = scanXauusdMrpcSwingSetups(xauusdMrpcScalpBars, params, symbol, spread, {
+      fromSec: input.fromSec,
+      toSec: input.toSec,
+    }, entryTf);
+    return finalizeSetups(symbol, xauusdMrpcSwingSetupsToRaw(symbol, setups, displayBars), params);
+  }
+  if (preset.strategyId === 'SRR_SCALP') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, srrSetups(bars, params, symbol, label), params);
+  }
+  if (preset.strategyId === 'SILVER_BULLET') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, silverBulletSetups(bars, params, symbol, label), params);
+  }
+  if (preset.strategyId === 'VOLATILITY_BREAKOUT') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, volatilitySetups(bars, params, symbol, label), params);
+  }
+  if (preset.strategyId === 'XAUUSD_SESSION_BREAKOUT') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    const raw = xauusdSessionBreakoutSetups(bars, params, symbol, label);
+    const slCapPrice = capStopLossPointsDistance(params.stopLossPoints ?? 10);
+    return raw.map((setup) => ({
+      ...setup,
+      stopLoss: applyGlobalMaxStopLoss(symbol, setup.side, setup.entry, setup.stopLoss, slCapPrice),
+    }));
+  }
+  if (preset.strategyId === 'BREAKOUT_RETEST_FIB') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, breakoutRetestFibSetups(bars, params, symbol, label), params);
+  }
+  if (preset.strategyId === 'PDH_PDL_FVG_FIB') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, pdFvgFibVpSetups(bars, params, symbol, label, d1Bars), params);
+  }
+  if (preset.strategyId === 'SIDEWAYS_BREAKOUT' || preset.strategyId === 'SIDEWAYS_BREAKOUT_V2' || preset.strategyId === 'SIDEWAYS_BREAKOUT_V3') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, sidewaysSetups(bars, params, symbol, label, sidewaysLevelMode(preset.strategyId)), params);
+  }
+  if (preset.strategyId === 'RANGE_TRADING') {
+    const label = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, rangeTradingSetups(bars, params, symbol, label), params);
+  }
+  if (preset.strategyId === 'EMA_200_CROSS') {
+    const primary = emaSetups(bars, params, symbol, preset.timeframe, input.fromSec);
+    if (!preset.bothTimeframes || !barsM15) return finalizeSetups(symbol, primary, params);
+    return finalizeSetups(
+      symbol,
+      [...primary, ...emaSetups(barsM15, params, symbol, 15, input.fromSec)].sort((a, b) => a.time - b.time),
+      params,
+    );
+  }
+  const label = backtestTimeframeLabel(preset.timeframe);
+  return finalizeSetups(symbol, indicatorSetups(preset.strategyId, bars, params, symbol, label), params);
+}
+
+function ladderTargetPoints(setup: RawSetup, targetPrice: number): number {
+  return round2(setup.side === 'BUY' ? targetPrice - setup.entry : setup.entry - targetPrice);
+}
+
+function ladderTargetResults(
+  setup: RawSetup,
+  outcome: { exit: BacktestExit; tp1Hit: boolean; tp2Hit: boolean; tp3Hit: boolean },
+): BacktestTargetResult[] {
+  const resultFor = (touched: boolean): BacktestTargetResult['result'] => {
+    if (touched) return 'HIT';
+    if (outcome.exit === 'STOP_LOSS') return 'STOP_LOSS';
+    return outcome.exit === 'OPEN' ? 'OPEN' : 'STOP_LOSS';
+  };
+  const tp3Touched = outcome.tp3Hit || outcome.exit === 'TARGET_3';
+  return [
+    {
+      label: 'TP1',
+      price: setup.tp1,
+      result: resultFor(outcome.tp1Hit),
+      points: outcome.tp1Hit ? ladderTargetPoints(setup, setup.tp1) : 0,
+    },
+    {
+      label: 'TP2',
+      price: setup.tp2,
+      result: resultFor(outcome.tp2Hit),
+      points: outcome.tp2Hit ? ladderTargetPoints(setup, setup.tp2) : 0,
+    },
+    {
+      label: 'TP3',
+      price: setup.tp3,
+      result: resultFor(tp3Touched),
+      points: tp3Touched ? ladderTargetPoints(setup, setup.tp3) : 0,
+    },
+  ];
+}
+
+function buildOneBacktestTradeRow(
+  setup: RawSetup,
+  exitMode: BacktestExitMode,
+  input: { symbol: string; lots: number; usdInr: number; spread: number; slippage: number; params: StrategyParams; profitProtection?: BacktestProfitProtection; toSec?: number },
+  targetLabels: string[],
+  ladderExits: boolean,
+  strategyId: StrategyId,
+  extra?: Pick<BacktestTradeRow, 'challengeDay' | 'challengeLots'>,
+): BacktestTradeRow {
+  const cost = input.spread + input.slippage;
+  const protection = input.profitProtection
+    ? simulateProfitProtection(setup, input.lots, input.profitProtection, input.toSec)
+    : undefined;
+  const sessionExit = strategyId === 'XAUUSD_SESSION_BREAKOUT'
+    ? simulateXauusdSessionBreakoutExit(
+      {
+        side: setup.side,
+        entry: setup.entry,
+        stopLoss: setup.stopLoss,
+        tp1: setup.tp1,
+        tp2: setup.tp2,
+        tp3: setup.tp3,
+        time: setup.time,
+      },
+      setup.bars,
+      ladderExits ? 'LADDER' : exitMode,
+    )
+    : null;
+  const outcome = protection ?? (sessionExit
+    ? {
+      exit: sessionExit.exit as BacktestExit,
+      exitPrice: sessionExit.exitPrice,
+      exitTime: sessionExit.exitTime,
+      tp1Hit: sessionExit.tp1Hit,
+      tp2Hit: sessionExit.tp2Hit,
+      tp3Hit: sessionExit.tp3Hit,
+    }
+    : ladderExits
+      ? runLadderSimulation(strategyId, setup, input.symbol, input.params)
+      : simulate(setup, exitMode, resolveTrailPeakLockPct(input.params)));
+  const peakLockPct = resolveTrailPeakLockPct(input.params);
+  const targets = ladderExits || protection
+    ? ladderTargetResults(setup, outcome)
+    : targetSpecs(setup).map((spec) => targetResult(setup, spec, peakLockPct));
+  const grossPoints = protection
+    ? protection.exit === 'OPEN' ? 0 : round2(protection.grossPoints)
+    : ladderExits && strategyId === 'XAUUSD_SESSION_BREAKOUT'
+    ? sessionBreakoutLadderGrossPoints(
+        {
+          side: setup.side,
+          entryPrice: setup.entry,
+          stopLoss: setup.stopLoss,
+          takeProfit1: setup.tp1,
+          takeProfit2: setup.tp2,
+          takeProfit3: setup.tp3,
+        },
+        {
+          exit: outcome.exit as SessionBreakoutSimOutcome['exit'],
+          exitPrice: outcome.exitPrice,
+          exitTime: outcome.exitTime,
+          tp1Hit: outcome.tp1Hit,
+          tp2Hit: outcome.tp2Hit,
+          tp3Hit: outcome.tp3Hit,
+        },
+      )
+    : ladderExits
+    ? emaLadderReportGrossPoints(
+        {
+          side: setup.side,
+          entryPrice: setup.entry,
+          takeProfit1: setup.tp1,
+          takeProfit2: setup.tp2,
+          takeProfit3: setup.tp3,
+        },
+        outcome,
+      )
+    : round2(setup.side === 'BUY' ? outcome.exitPrice - setup.entry : setup.entry - outcome.exitPrice);
+  const netPoints = protection?.exit === 'OPEN' ? 0 : round2(grossPoints - cost * (protection?.costVolume ?? 1));
+  const pnlUsd = round2(netPoints * input.lots * 100);
+  const hit = (label: string) => targets.find((target) => target.label === label)?.result === 'HIT';
+  return {
+    time: setup.time,
+    timeIst: formatIst(setup.time),
+    timeGold: formatGoldTime(setup.time),
+    timeframe: setup.timeframe,
+    side: setup.side,
+    entry: setup.entry,
+    stopLoss: setup.stopLoss,
+    tp1: setup.tp1,
+    tp2: setup.tp2,
+    tp3: setup.tp3,
+    targets,
+    exit: outcome.exit,
+    exitPrice: roundPx(input.symbol, outcome.exitPrice),
+    ...(protection?.stopGap ? { stopGap: true } : {}),
+    grossPoints,
+    netPoints,
+    pnlUsd,
+    pnlInr: round2(pnlUsd * input.usdInr),
+    tp1Hit: ladderExits || protection ? outcome.tp1Hit : hit('TP1'),
+    tp2Hit: ladderExits || protection ? outcome.tp2Hit : hit('TP2'),
+    tp3Hit: ladderExits || protection ? outcome.tp3Hit || outcome.exit === 'TARGET_3' : hit('TP3'),
+    ...extra,
+  };
+}
+
+function summarizeBacktestTradeRows(
+  trades: BacktestTradeRow[],
+  usdInr: number,
+  targetLabels: string[],
+): BacktestReport['summary'] {
+  const closed = trades.filter((trade) => trade.exit !== 'OPEN');
+  const wins = closed.filter((trade) => trade.netPoints > 0);
+  const losses = closed.filter((trade) => trade.netPoints < 0);
+  const breakeven = closed.filter((trade) => trade.netPoints === 0);
+  const grossPoints = round2(closed.reduce((sum, trade) => sum + trade.grossPoints, 0));
+  const netPoints = round2(closed.reduce((sum, trade) => sum + trade.netPoints, 0));
+  const winPoints = round2(wins.reduce((sum, trade) => sum + trade.netPoints, 0));
+  const lossPoints = round2(losses.reduce((sum, trade) => sum + trade.netPoints, 0));
+  const pnlUsd = round2(closed.reduce((sum, trade) => sum + trade.pnlUsd, 0));
+  const pnlInr = round2(closed.reduce((sum, trade) => sum + trade.pnlInr, 0));
+  const profitGross = wins.reduce((sum, trade) => sum + trade.netPoints, 0);
+  const lossGross = Math.abs(losses.reduce((sum, trade) => sum + trade.netPoints, 0));
+  let equity = 0;
+  let peak = 0;
+  let maxDrawdownUsd = 0;
+  for (const trade of closed) {
+    equity = round2(equity + trade.pnlUsd);
+    peak = Math.max(peak, equity);
+    maxDrawdownUsd = Math.max(maxDrawdownUsd, round2(peak - equity));
+  }
+  return {
+    signals: closed.length,
+    wins: wins.length,
+    losses: losses.length,
+    breakeven: breakeven.length,
+    winRate: closed.length ? round2((wins.length / closed.length) * 100) : 0,
+    profitFactor: lossGross > 0 ? round2(profitGross / lossGross) : null,
+    grossPoints,
+    netPoints,
+    winPoints,
+    lossPoints,
+    pnlUsd,
+    pnlInr,
+    maxDrawdownUsd,
+    maxDrawdownInr: round2(maxDrawdownUsd * usdInr),
+    tp1Hits: closed.filter((trade) => trade.tp1Hit).length,
+    tp2Hits: closed.filter((trade) => trade.tp2Hit).length,
+    tp3Hits: closed.filter((trade) => trade.tp3Hit).length,
+    tpHitsAny: closed.filter((trade) => trade.tp1Hit || trade.tp2Hit || trade.tp3Hit).length,
+    slHits: closed.filter((trade) => trade.exit === 'STOP_LOSS').length,
+    targetLabels,
+    targetHits: targetLabels.map((label) =>
+      closed.filter((trade) => trade.targets.some((target) => target.label === label && target.result === 'HIT')).length,
+    ),
+  };
+}
+
+function scoreBacktestTrades(
+  setups: RawSetup[],
+  exitMode: BacktestExitMode,
+  input: { symbol: string; lots: number; usdInr: number; spread: number; slippage: number; params: StrategyParams; profitProtection?: BacktestProfitProtection; toSec?: number },
+  targetLabels: string[],
+  ladderExits: boolean,
+  strategyId: StrategyId,
+): { trades: BacktestTradeRow[]; summary: BacktestReport['summary'] } {
+  const trades = setups.map((setup) => buildOneBacktestTradeRow(setup, exitMode, input, targetLabels, ladderExits, strategyId));
+  return {
+    trades: trades.slice().reverse(),
+    summary: summarizeBacktestTradeRows(trades, input.usdInr, targetLabels),
+  };
+}
+
+export function scoreBacktestTradesWithChallengePlan(
+  setups: RawSetup[],
+  exitMode: BacktestExitMode,
+  input: { symbol: string; lots: number; usdInr: number; spread: number; slippage: number; params: StrategyParams; profitProtection?: BacktestProfitProtection; toSec?: number },
+  targetLabels: string[],
+  ladderExits: boolean,
+  challengeStartDateIst: string,
+  challengeTier: ChallengeCapitalTier = '100_1000',
+): {
+  trades: BacktestTradeRow[];
+  summary: BacktestReport['summary'];
+  challengePlan: BacktestChallengePlanSummary;
+} {
+  const tier = resolveChallengeTier(challengeTier);
+  const startBal = challengeStartBalance(tier);
+  const targetBal = challengeTargetBalance(tier);
+  const sorted = [...setups].sort((a, b) => a.time - b.time);
+  const trades: BacktestTradeRow[] = [];
+  let cumulativeUsd = 0;
+  let istDay = '';
+  let opensToday = 0;
+  let realizedToday = 0;
+
+  for (const setup of sorted) {
+    if (startBal + cumulativeUsd >= targetBal) break;
+    const now = new Date(setup.time * 1000);
+    const dayIndex = challengeDayIndexFromStart(challengeStartDateIst, now);
+    if (dayIndex > CHALLENGE_MAX_DAYS) break;
+
+    const dayKey = istCalendarDayKey(now);
+    if (dayKey !== istDay) {
+      istDay = dayKey;
+      opensToday = 0;
+      realizedToday = 0;
+    }
+
+    const snap = evaluateChallengeRuntime({
+      tier,
+      startDateIst: challengeStartDateIst,
+      opensToday,
+      realizedUsdToday: realizedToday,
+      realizedUsdSinceStart: cumulativeUsd,
+      now,
+    });
+    if (challengeBlocksNewEntry(snap)) continue;
+
+    const planLots = snap.row.lotSize;
+    const challengeSetup: RawSetup = {
+      ...setup,
+      stopLoss: challengeStopLossFromEntry(input.symbol, setup.side, setup.entry),
+    };
+    const trade = buildOneBacktestTradeRow(
+      challengeSetup,
+      exitMode,
+      { ...input, lots: planLots },
+      targetLabels,
+      ladderExits,
+      'SMC_GOLD_CHALLENGE',
+      { challengeDay: dayIndex, challengeLots: planLots },
+    );
+    trades.push(trade);
+    opensToday += 1;
+    if (trade.exit !== 'OPEN') {
+      realizedToday = round2(realizedToday + trade.pnlUsd);
+      cumulativeUsd = round2(cumulativeUsd + trade.pnlUsd);
+    }
+  }
+
+  const endPlanBalanceUsd = round2(startBal + cumulativeUsd);
+  const dailyBreakdown = buildChallengeDailyBreakdown(trades, challengeStartDateIst, tier);
+  return {
+    trades: trades.slice().reverse(),
+    summary: summarizeBacktestTradeRows(trades, input.usdInr, targetLabels),
+    challengePlan: {
+      tier,
+      tierLabel: challengeTierLabel(tier),
+      startDateIst: challengeStartDateIst,
+      startBalanceUsd: startBal,
+      targetBalanceUsd: targetBal,
+      endPlanBalanceUsd,
+      netPlanPnlUsd: round2(cumulativeUsd),
+      targetReached: endPlanBalanceUsd >= targetBal,
+      tradesTaken: trades.length,
+      maxTradesPerDay: 999,
+      stopLossPips: 10,
+      dailyBreakdown,
+      note:
+        'Plan table = daily profit cap (stop new entries when met) and lots — not guaranteed profit. No daily 2-trade cap.',
+    },
+  };
+}
+
+function buildChallengeDailyBreakdown(
+  trades: BacktestTradeRow[],
+  challengeStartDateIst: string,
+  tier: ChallengeCapitalTier = '100_1000',
+): BacktestChallengeDayRow[] {
+  const byDay = new Map<number, { dateIst: string; rows: BacktestTradeRow[] }>();
+  for (const trade of trades) {
+    const dayIndex =
+      trade.challengeDay ?? challengeDayIndexFromStart(challengeStartDateIst, new Date(trade.time * 1000));
+    const dateIst = trade.timeIst.split(/\s+/)[0] ?? '—';
+    const bucket = byDay.get(dayIndex) ?? { dateIst, rows: [] };
+    bucket.rows.push(trade);
+    bucket.dateIst = dateIst;
+    byDay.set(dayIndex, bucket);
+  }
+  const indices = [...byDay.keys()].sort((a, b) => a - b);
+  const lastIndex = indices.length > 0 ? Math.max(...indices) : 0;
+  const span = Math.min(CHALLENGE_MAX_DAYS, Math.max(lastIndex, 1));
+  const out: BacktestChallengeDayRow[] = [];
+  for (let dayIndex = 1; dayIndex <= span; dayIndex += 1) {
+    const plan = challengeRowForIndex(dayIndex, tier);
+    const bucket = byDay.get(dayIndex);
+    const closed = (bucket?.rows ?? []).filter((row) => row.exit !== 'OPEN');
+    const realizedUsd = round2(closed.reduce((sum, row) => sum + row.pnlUsd, 0));
+    const startMs = new Date(`${challengeStartDateIst}T00:00:00+05:30`).getTime();
+    const dateIst =
+      bucket?.dateIst
+      ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+        new Date(startMs + (dayIndex - 1) * 86_400_000),
+      );
+    out.push({
+      dayIndex,
+      dateIst,
+      dailyProfitTargetUsd: plan.dailyProfitTargetUsd,
+      planBalanceTargetUsd: plan.targetBalanceUsd,
+      lotSize: plan.lotSize,
+      trades: bucket?.rows.length ?? 0,
+      realizedUsd,
+      metDailyTarget: realizedUsd >= plan.dailyProfitTargetUsd,
+    });
+  }
+  return out;
+}
+
+export function buildBacktestReport(input: {
+  preset: BacktestPreset;
+  symbol: string;
+  params: StrategyParams;
+  bars: PriceBar[];
+  barsM15?: PriceBar[];
+  smcBars?: SmcBarSet;
+  sweepBars?: import('./liquidity-sweep.strategy').SweepBarSet;
+  goldScalpBars?: GoldScalpBarSet;
+  goldScalpH1Bars?: GoldScalpH1BarSet;
+  goldScalpM5Bars?: GoldScalpM5BarSet;
+  mtfTrendBars?: MtfTrendBarSet;
+  xauusdMrpcScalpBars?: XauusdMrpcScalpBarSet;
+  d1Bars?: PriceBar[];
+  fromDate: string;
+  toDate: string;
+  fromSec: number;
+  toSec: number;
+  lots: number;
+  usdInr: number;
+  rateSource: 'live' | 'manual';
+  spread: number;
+  slippage: number;
+  exitMode: BacktestExitChoice;
+  tradingDays?: 'ALL' | 'MON_WED';
+  loadedAt: string;
+  challengeTier?: ChallengeCapitalTier;
+  historyProvider?: 'MT5' | 'public';
+  profitProtection?: BacktestProfitProtection;
+}): BacktestReport {
+  const tradingDays = input.tradingDays === 'MON_WED' ? 'MON_WED' : 'ALL';
+  const ladderExits =
+    input.preset.strategyId === 'EMA_200_CROSS'
+    || input.preset.strategyId === 'MTF_TREND_FOLLOWING'
+    || input.preset.strategyId === 'SMART_SR_BREAKOUT'
+    || input.preset.strategyId === 'XAUUSD_MRPC_SCALP'
+    || isXauusdMrpcSwingStrategyId(input.preset.strategyId)
+    || input.exitMode === 'ALL'
+    || input.exitMode === 'LADDER';
+  const exitMode: BacktestExitChoice = ladderExits ? 'LADDER' : input.exitMode;
+  const targetLabels = ['TP1', 'TP2', 'TP3'];
+  const all = collectSetups(input).filter((setup) =>
+    setupInBacktestRange(setup.time, input.fromSec, input.toSec, input.fromDate, input.toDate)
+    && tradeOnSelectedDays(setup.time, tradingDays),
+  );
+  let exitResults: BacktestReport['exitResults'];
+  let summary: BacktestReport['summary'];
+  let trades: BacktestTradeRow[];
+  let challengePlan: BacktestChallengePlanSummary | undefined;
+  const useChallengePlan = input.preset.strategyId === 'SMC_GOLD_CHALLENGE';
+  if (useChallengePlan) {
+    const mode = ladderExits ? 'TP1' : (input.exitMode as BacktestExitMode);
+    const scored = scoreBacktestTradesWithChallengePlan(
+      all,
+      mode,
+      input,
+      targetLabels,
+      ladderExits,
+      input.fromDate,
+      resolveChallengeTier(input.challengeTier),
+    );
+    summary = scored.summary;
+    trades = scored.trades;
+    challengePlan = scored.challengePlan;
+  } else if (ladderExits) {
+    const scored = scoreBacktestTrades(all, 'TP1', input, targetLabels, true, input.preset.strategyId);
+    summary = scored.summary;
+    trades = scored.trades;
+    // Per-TP sheets are hypothetical (fixed exit at TP1/TP2/TP3 or SL), not profit protection.
+    const tpOnlyInput = input.profitProtection
+      ? { ...input, profitProtection: undefined }
+      : input;
+    exitResults = [
+      { exitMode: 'TP1', ...scoreBacktestTrades(all, 'TP1', tpOnlyInput, targetLabels, false, input.preset.strategyId) },
+      { exitMode: 'TP2', ...scoreBacktestTrades(all, 'TP2', tpOnlyInput, targetLabels, false, input.preset.strategyId) },
+      { exitMode: 'TP3', ...scoreBacktestTrades(all, 'TP3', tpOnlyInput, targetLabels, false, input.preset.strategyId) },
+      { exitMode: 'ALL', summary: scored.summary, trades: scored.trades },
+    ];
+  } else {
+    const scored = scoreBacktestTrades(all, input.exitMode as BacktestExitMode, input, targetLabels, false, input.preset.strategyId);
+    summary = scored.summary;
+    trades = scored.trades;
+  }
+  const first = input.bars[0];
+  const last = input.bars[input.bars.length - 1];
+  const dayNote =
+    tradingDays === 'MON_WED'
+      ? ' Only Monday, Tuesday, and Wednesday (IST) are included. Saturday and Sunday are excluded.'
+      : ' Saturday and Sunday (IST) are excluded — market closed.';
+  const challengeNote = challengePlan
+    ? ` Challenge plan from ${challengePlan.startDateIst} (IST day 1): plan balance $${challengePlan.startBalanceUsd} → $${challengePlan.endPlanBalanceUsd.toFixed(2)}${challengePlan.targetReached ? ' (target hit)' : ''}; ${challengePlan.tradesTaken} trades (daily profit cap & plan lots).`
+    : '';
+  const providerNote =
+    input.historyProvider === 'public'
+      ? ' Candle source: delayed public feed (not broker MT5). Connect MT5 for exact symbol history.'
+      : '';
+  const protection = input.profitProtection;
+  const protectionNote = protection
+    ? ` ${protection.mode} protection: minimum ${protection.mode === 'AUTO' ? `${protection.minRiskPct}% of initial risk` : `${protection.minPeakPoints} points`}, first retrace ${protection.retracePct}%, close ${protection.bookPct}%${protection.mode === 'TELEGRAM' ? `, full close retrace ${protection.fullCloseRetracePct}%, re-entry ${protection.reEntryEnabled ? `on (SL ${protection.reEntrySlPoints} points, max cycles ${protection.maxCycles || 'unlimited'})` : 'off'}` : ''}. Strategy entries use adverse wick first, fixed TP3 and SL. The entry candle is used only when entry at its open is established; otherwise simulation starts on the next candle. Gaps through the SL are filled at the candle open and may exceed the stop distance. Partial closes and re-entries are combined: the table shows the original SL and final exit. XAUUSD P/L assumes 100 oz per lot; contract specifications can differ. Live polling, broker execution, auto-trade re-entry, opposite-signal exits, spread changes and commissions are not simulated. Telegram re-entry is limited to before TP3 and original SL. Open trades (including partial closes) are excluded from totals.`
+    : '';
+  const mrpcSwing = isXauusdMrpcSwingStrategyId(input.preset.strategyId);
+  const mrpcSwingBars = mrpcSwing ? input.xauusdMrpcScalpBars : undefined;
+  const mrpcSwingTf = mrpcSwing ? mrpcSwingEntryTf(input.preset.strategyId) ?? 'H1' : null;
+  const mrpcSwingBarLen = mrpcSwingBars
+    ? (mrpcSwingTf === 'H4' ? mrpcSwingBars.h4.length : mrpcSwingBars.h1.length)
+    : 0;
+  const mrpcSwingMinBars = mrpcSwingTf === 'H4' ? 40 : 80;
+  const swingNote =
+    mrpcSwing && all.length === 0
+      ? !mrpcSwingBars || mrpcSwingBarLen < mrpcSwingMinBars
+        ? ` MRPC Swing (${mrpcSwingTf}) needs ~${mrpcSwingMinBars}+ ${mrpcSwingTf} candles (loaded ${mrpcSwingBarLen}); connect MT5 and widen the date range.`
+        : ` MRPC Swing (${mrpcSwingTf}): history loaded but no trend setups matched — try a longer range or check symbol XAUUSD.`
+      : '';
+  const historyNote = !first
+    ? `No candles were returned for this symbol.${providerNote}${dayNote}${challengeNote}${swingNote}`
+    : first.time > input.fromSec
+      ? `Terminal history starts ${formatIst(first.time)}. Dates before that are not in this run.${providerNote}${dayNote}${challengeNote}${swingNote}`
+      : `Simulated on ${input.bars.length} candles from ${formatIst(first.time)} to ${formatIst(last.time)}. Not live performance.${providerNote}${dayNote}${challengeNote}${swingNote}`;
+  const period = barPeriodSeconds(input.preset.timeframe);
+  const stale = !last || last.time + period * 3 < input.toSec;
+  return {
+    presetId: input.preset.id,
+    strategyName: input.preset.name,
+    description: input.preset.description,
+    symbol: input.symbol,
+    fromDate: input.fromDate,
+    toDate: input.toDate,
+    lots: input.lots,
+    usdInr: input.usdInr,
+    rateSource: input.rateSource,
+    spread: input.spread,
+    slippage: input.slippage,
+    exitMode,
+    tradingDays,
+    exitResults,
+    challengePlan,
+    historyNote: `${historyNote}${protectionNote} Pips: XAUUSD 0.1 · JPY 0.01 · other 0.0001 per pip.`,
+    profitProtection: input.profitProtection,
+    dataHealth: {
+      status: input.bars.length ? 'ok' : 'empty',
+      provider: input.historyProvider === 'public' ? 'public' : 'MT5',
+      lastSuccess: input.loadedAt,
+      lastClosedCandle: last ? formatIst(last.time) : '—',
+      stale,
+      bars: input.bars.length + (input.barsM15?.length ?? 0),
+    },
+    summary,
+    trades,
+  };
+}
