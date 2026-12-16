@@ -1,0 +1,283 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { BrokerRegistry } from '../broker/broker.registry';
+import {
+  BrokerAdapter, BrokerAuthError, BrokerCredentials, InstrumentRef, OptionContract, priceKey, Underlying,
+} from '../broker/broker.types';
+import { decrypt, encrypt, indiaEncryptionKey } from '../common/encryption';
+import { IndiaAccessService } from '../common/india-access.service';
+import { INDIA_CONNECTION } from '../india-database.module';
+import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../market/session';
+import { findStrategy } from '../strategy/strategy.registry';
+import { Bar, Timeframe } from '../strategy/strategy.types';
+import { tokenExpiry } from './accounts.service';
+import { decideExit, decideWaiting } from './rules';
+import { BrokerAccount, BrokerAccountDocument, Deployment, DeploymentDocument, Trade, TradeDocument } from './schemas';
+
+const RENEW_BEFORE_MS = 6 * 3_600_000;
+const RENEW_RETRY_MS = 600_000;
+/** Seconds after a candle closes before asking the broker for it. */
+const CANDLE_DELAY = 2;
+const PLAN_CHECK_MS = 60_000;
+
+/**
+ * The only code that opens or closes trades. IndiaWorkerService calls it each second. For each connected account:
+ * 1. price the index and open options in one quote call, then enter or exit;
+ * 2. when a candle has just closed, let each enabled strategy look for a setup.
+ * When the plan has ended nothing new is opened; open trades are still managed to their exit.
+ */
+@Injectable()
+export class EngineService {
+  private readonly logger = new Logger(EngineService.name);
+  private readonly busy = new Set<string>();
+  /** Keyed by account id; `cipher` ties the pause to one token, so a reconnect is tried at once. */
+  private readonly paused = new Map<string, { cipher: string; until: number }>();
+  private readonly renewTriedAt = new Map<string, number>();
+  private readonly candleRetryAt = new Map<string, number>();
+
+  constructor(
+    @InjectModel(BrokerAccount.name, INDIA_CONNECTION) private readonly accounts: Model<BrokerAccount>,
+    @InjectModel(Deployment.name, INDIA_CONNECTION) private readonly deployments: Model<Deployment>,
+    @InjectModel(Trade.name, INDIA_CONNECTION) private readonly trades: Model<Trade>,
+    private readonly brokers: BrokerRegistry,
+    private readonly config: ConfigService,
+    private readonly access: IndiaAccessService,
+  ) {}
+
+  /** The unique indexes prevent duplicate trades, so wait for them before trading. */
+  async prepare(): Promise<void> {
+    await Promise.all([this.accounts.init(), this.deployments.init(), this.trades.init()]);
+  }
+
+  /** Starts one pass per account. An account whose last pass is still running is skipped. */
+  async tick(): Promise<void> {
+    for (const account of await this.accounts.find().exec()) void this.runGuarded(account);
+  }
+
+  private async runGuarded(account: BrokerAccountDocument): Promise<void> {
+    const key = String(account._id);
+    const pause = this.paused.get(key);
+    if (this.busy.has(key) || (pause?.cipher === account.tokenCipher && Date.now() < pause.until)) return;
+    this.busy.add(key);
+    try {
+      const now = Date.now() / 1000;
+      await this.runAccount(account, now);
+      // Outside the session no broker call was made, so a stored login error still stands.
+      if (account.lastError && isSessionOpen(now)) await this.setAccountError(account, '');
+    } catch (error) {
+      const wait = error instanceof BrokerAuthError ? 60_000 : 5_000;
+      this.paused.set(key, { cipher: account.tokenCipher, until: Date.now() + wait });
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Account ${key}: ${message}`);
+      await this.setAccountError(account, message).catch(() => undefined);
+    } finally {
+      this.busy.delete(key);
+    }
+  }
+
+  private setAccountError(account: BrokerAccountDocument, lastError: string) {
+    return this.accounts
+      .updateOne({ _id: account._id, tokenCipher: account.tokenCipher }, { $set: { lastError } })
+      .exec();
+  }
+
+  /** One pass for one account. `now` is epoch seconds (a parameter so tests can set the clock). */
+  async runAccount(account: BrokerAccountDocument, now: number): Promise<void> {
+    const broker = this.brokers.get(account.brokerId);
+    const credentials: BrokerCredentials = {
+      clientId: account.clientId,
+      accessToken: decrypt(account.tokenCipher, indiaEncryptionKey(this.config)),
+    };
+    await this.renewIfNeeded(account, broker, credentials);
+    if (!isSessionOpen(now)) return;
+    const planAllowed = await this.access.check(account.ownerId, PLAN_CHECK_MS);
+    await this.manageTrades(account, broker, credentials, now, planAllowed);
+    if (planAllowed && isEntryAllowed(now)) await this.scan(account, broker, credentials, now);
+  }
+
+  private async renewIfNeeded(account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials) {
+    const left = account.tokenExpiresAt.getTime() - Date.now();
+    if (!broker.renewToken || left > RENEW_BEFORE_MS || left <= 0) return;
+    const key = String(account._id);
+    if (Date.now() - (this.renewTriedAt.get(key) ?? 0) < RENEW_RETRY_MS) return;
+    this.renewTriedAt.set(key, Date.now());
+    try {
+      const token = await broker.renewToken(credentials);
+      const previous = account.tokenCipher;
+      credentials.accessToken = token;
+      account.tokenCipher = encrypt(token, indiaEncryptionKey(this.config));
+      account.tokenExpiresAt = tokenExpiry(token);
+      // Only replace the token we renewed: the user may have saved a newer one meanwhile.
+      await this.accounts.updateOne(
+        { _id: account._id, tokenCipher: previous },
+        { $set: { tokenCipher: account.tokenCipher, tokenExpiresAt: account.tokenExpiresAt } },
+      ).exec();
+    } catch (error) {
+      this.logger.warn(`Token renewal failed for account ${key}: ${String(error)}`);
+    }
+  }
+
+  private async manageTrades(
+    account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, now: number,
+    planAllowed: boolean | null,
+  ) {
+    const active = await this.trades.find({ ownerId: account.ownerId, status: { $in: ['WAITING', 'OPEN'] } }).exec();
+    if (!active.length) return;
+    const enabled = new Set(
+      (await this.deployments.find({ ownerId: account.ownerId, enabled: true }).select('_id').lean().exec())
+        .map((row) => String(row._id)),
+    );
+    const indexOf = (trade: Trade) => broker.indexRef(trade.underlying as Underlying);
+    const optionOf = (trade: Trade): InstrumentRef => ({ segment: trade.optionSegment!, id: trade.optionId! });
+    const prices = await broker.prices(credentials, [
+      ...active.map(indexOf),
+      ...active.filter((trade) => trade.status === 'OPEN').map(optionOf),
+    ]);
+
+    const entering: Array<{ trade: TradeDocument; option: OptionContract; spot: number }> = [];
+    for (const trade of active) {
+      const spot = prices.get(priceKey(indexOf(trade)));
+      if (trade.status === 'OPEN') {
+        await this.manageOpen(trade, spot, prices.get(priceKey(optionOf(trade))), now);
+        continue;
+      }
+      const decision = planAllowed === false ? 'PLAN_ENDED'
+        : enabled.has(trade.deploymentId) ? decideWaiting(trade, spot, now) : 'STOPPED';
+      // Plan unknown (billing could not be read): keep the setup, but buy nothing.
+      if (decision === 'WAIT' || (decision === 'ENTER' && !planAllowed)) continue;
+      if (decision !== 'ENTER') {
+        await this.trades.updateOne(
+          { _id: trade._id, status: 'WAITING' },
+          { $set: { status: 'CANCELLED', exitReason: decision } },
+        ).exec();
+        continue;
+      }
+      try {
+        const option = await broker.atmOption(
+          trade.underlying as Underlying, spot!, trade.side === 'BUY' ? 'CE' : 'PE', istClock(now).day,
+        );
+        entering.push({ trade, option, spot: spot! });
+      } catch (error) {
+        // One index without contracts must not stop the exits of other trades. Retried on the next pass.
+        this.logger.warn(`No option for ${trade.underlying}: ${String(error)}`);
+      }
+    }
+    if (entering.length) await this.enter(broker, credentials, entering, now);
+  }
+
+  /** Paper fill: buys at the option's last traded price. Without a price the setup keeps waiting. */
+  private async enter(
+    broker: BrokerAdapter,
+    credentials: BrokerCredentials,
+    entering: Array<{ trade: TradeDocument; option: OptionContract; spot: number }>,
+    now: number,
+  ) {
+    const prices = await broker.prices(credentials, entering.map(({ option }) => option));
+    for (const { trade, option, spot } of entering) {
+      const price = prices.get(priceKey(option));
+      if (price === undefined) continue;
+      await this.trades.updateOne({ _id: trade._id, status: 'WAITING' }, {
+        $set: {
+          status: 'OPEN',
+          optionSegment: option.segment,
+          optionId: option.id,
+          optionSymbol: option.symbol,
+          optionType: option.optionType,
+          strike: option.strike,
+          expiry: option.expiry,
+          quantity: trade.lots * option.lotSize,
+          spotAtEntry: spot,
+          entryPrice: price,
+          lastPrice: price,
+          entryAt: new Date(now * 1000),
+        },
+      }).exec();
+    }
+  }
+
+  private async manageOpen(trade: TradeDocument, spot: number | undefined, price: number | undefined, now: number) {
+    const open = { _id: trade._id, status: 'OPEN' as const };
+    const exitAt = new Date(now * 1000);
+    if (trade.expiry! < istClock(now).day) {
+      // The app was down at expiry: the result is unknown, so no profit or loss is invented.
+      await this.trades.updateOne(open, { $set: { status: 'CLOSED', exitReason: 'EXPIRED_NO_PRICE', exitAt } }).exec();
+      return;
+    }
+    if (price === undefined) return;
+    const reason = decideExit(trade, spot, now);
+    if (!reason) {
+      if (price !== trade.lastPrice) await this.trades.updateOne(open, { $set: { lastPrice: price } }).exec();
+      return;
+    }
+    const pnl = Math.round((price - trade.entryPrice!) * trade.quantity! * 100) / 100;
+    await this.trades.updateOne(open, {
+      $set: { status: 'CLOSED', exitReason: reason, exitPrice: price, lastPrice: price, spotAtExit: spot, exitAt, pnl },
+    }).exec();
+  }
+
+  private async scan(
+    account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, now: number,
+  ) {
+    const rows = await this.deployments.find({ ownerId: account.ownerId, enabled: true }).exec();
+    const fetched = new Map<string, Bar[]>();
+    for (const row of rows) {
+      const due = lastClosedBarStart(now - CANDLE_DELAY, row.timeframe);
+      if (due === null || due <= row.lastBarTime) continue;
+      const key = `${String(account._id)}:${row.underlying}:${row.timeframe}`;
+      if (!fetched.has(key)) {
+        if (now < (this.candleRetryAt.get(key) ?? 0)) continue;
+        fetched.set(
+          key,
+          await broker.candles(credentials, row.underlying as Underlying, row.timeframe as Timeframe, now),
+        );
+      }
+      await this.evaluate(account, row, fetched.get(key)!.filter((bar) => bar.time <= due), due, now, key);
+    }
+  }
+
+  private async evaluate(
+    account: BrokerAccountDocument, row: DeploymentDocument, bars: Bar[], due: number, now: number, retryKey: string,
+  ) {
+    if (bars[bars.length - 1]?.time !== due) {
+      // Old candles must never create a trade. Ask again soon, then once a minute (exchange holiday).
+      const late = now - (due + row.timeframe * 60);
+      this.candleRetryAt.set(retryKey, now + (late < 60 ? 5 : 60));
+      if (late >= 60 && !row.lastError) {
+        await this.deployments.updateOne(
+          { _id: row._id },
+          { $set: { lastError: 'No fresh candle from the broker (market holiday, or a data delay).' } },
+        ).exec();
+      }
+      return;
+    }
+    // A candle that arrived more than one candle late is marked as seen but not traded.
+    const fresh = now - due < row.timeframe * 120;
+    const setup = fresh
+      ? findStrategy(row.strategyId)?.evaluate(bars, { slBufferPoints: row.slBufferPoints }) ?? null
+      : null;
+    if (setup) {
+      // Upsert on (deployment, candle): a restart in the middle cannot create the setup twice.
+      await this.trades.updateOne({ deploymentId: String(row._id), barTime: setup.barTime }, {
+        $setOnInsert: {
+          ownerId: account.ownerId,
+          brokerId: account.brokerId,
+          mode: 'PAPER',
+          strategyId: row.strategyId,
+          underlying: row.underlying,
+          timeframe: row.timeframe,
+          side: setup.side,
+          tradingDay: istClock(now).day,
+          status: 'WAITING',
+          spotEntry: setup.entry,
+          spotStop: setup.stopLoss,
+          spotTarget: setup.target,
+          lots: row.lots,
+          exitRequested: false,
+        },
+      }, { upsert: true }).exec();
+    }
+    await this.deployments.updateOne({ _id: row._id }, { $set: { lastBarTime: due, lastError: '' } }).exec();
+  }
+}

@@ -11,13 +11,15 @@ export const FREE_TRIAL_MARKET_DAYS = 5;
 export const FREE_TRIAL_TELEGRAM_ADDON_DAYS = 1;
 export const TELEGRAM_PLAN_ID = 'telegram';
 export const TELEGRAM_ADDON_ID = 'telegram_addon';
+export const INDIA_PLAN_ID = 'india';
+export const INDIA_ADDON_ID = 'india_addon';
 
 export type BillingPlanSeed = {
   planId: PlanId;
   kind: PlanKind;
   /** Seeded only into a new catalog row or a row without a feature list; owner edits are kept. */
   featureAccess: PlanFeature[];
-  /** New rows only. The Telegram plans start hidden until the owner sets a price. */
+  /** New rows only. The Telegram and India plans start hidden until the owner sets a price. */
   active: boolean;
   name: string;
   /** ₹ per period, before GST. */
@@ -102,5 +104,37 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     marketDaysInPeriod: 0,
     sortOrder: 10,
     features: ['Telegram group signals → MT5 auto-trade on your current plan', '1 calendar month'],
+  },
+  {
+    planId: INDIA_PLAN_ID,
+    kind: 'plan',
+    featureAccess: ['india_auto_trade'],
+    active: false,
+    name: 'India Auto-Trade',
+    priceMonthlyInr: 0,
+    mt5Accounts: 0,
+    strategies: 0,
+    periodType: 'calendar_month',
+    marketDaysInPeriod: 0,
+    sortOrder: 4,
+    features: [
+      'Index setups → ATM options (NIFTY, BANKNIFTY, SENSEX)',
+      'India only, no forex. With a forex plan, buy the India add-on instead',
+      '1 calendar month',
+    ],
+  },
+  {
+    planId: INDIA_ADDON_ID,
+    kind: 'addon',
+    featureAccess: ['india_auto_trade'],
+    active: false,
+    name: 'India Auto-Trade Add-on',
+    priceMonthlyInr: 0,
+    mt5Accounts: 0,
+    strategies: 0,
+    periodType: 'calendar_month',
+    marketDaysInPeriod: 0,
+    sortOrder: 11,
+    features: ['Index setups → ATM options, on top of your current plan', '1 calendar month'],
   },
 ];

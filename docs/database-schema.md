@@ -108,7 +108,7 @@ Indexes: `{ status, createdAt }` · `{ ownerId, createdAt: -1 }`.
 
 - `billing_plans.planId`: any slug (`^[a-z0-9][a-z0-9_-]{1,31}$`), no longer only starter/pro/nexus.
 - `billing_plans.kind`: `plan` | `addon` (missing = `plan`).
-- `billing_plans.featureAccess`: feature keys the plan grants (`auto_trade`, `telegram_signals`, `telegram_auto_trade`, `candlestick`, `india_candlestick`, `fusion_agent`, `multi_trade`, `backtest`, `reports`). Missing = every feature. `features` stays the pricing-card text.
+- `billing_plans.featureAccess`: feature keys the plan grants (`auto_trade`, `telegram_signals`, `telegram_auto_trade`, `candlestick`, `india_candlestick`, `india_auto_trade`, `fusion_agent`, `multi_trade`, `backtest`, `reports`). Missing = every feature except `india_auto_trade`. `features` stays the pricing-card text.
 - `subscriptions.planId`: any plan id.
 - `subscriptions.addons[]`: `{ planId, currentPeriodEnd, source: payment | admin | trial, grantedAt }`. An add-on counts while `currentPeriodEnd` is in the future; revoking sets it to now. The row is kept.
 - `payment_requests.planId`: any plan or add-on id. `payment_requests.kind`: `plan` | `addon` (missing = `plan`).

@@ -1,0 +1,61 @@
+import { Body, Controller, Delete, Get, Param, Patch, Post, Req, UseGuards, UseInterceptors } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
+import type { AuthenticatedRequest } from '../../auth/auth.guard';
+import { TradingAuditInterceptor } from '../../modules/audit/trading-audit.interceptor';
+import { IndiaGuard } from '../common/india.guard';
+import { AccountsService } from './accounts.service';
+import { ConnectAccountDto, CreateDeploymentDto, UpdateDeploymentDto } from './dto';
+import { TradingService } from './trading.service';
+
+/** The page refreshes every 3 seconds, so only the broker login is rate limited. */
+@Controller('india')
+@SkipThrottle()
+@UseGuards(IndiaGuard)
+@UseInterceptors(TradingAuditInterceptor)
+export class TradingController {
+  constructor(
+    private readonly accounts: AccountsService,
+    private readonly trading: TradingService,
+  ) {}
+
+  @Get('overview')
+  overview(@Req() req: AuthenticatedRequest) {
+    return this.trading.overview(req.user.id);
+  }
+
+  @Post('account')
+  @SkipThrottle({ default: false })
+  connect(@Req() req: AuthenticatedRequest, @Body() body: ConnectAccountDto) {
+    return this.accounts.connect(req.user.id, body);
+  }
+
+  @Delete('account')
+  disconnect(@Req() req: AuthenticatedRequest) {
+    return this.accounts.disconnect(req.user.id);
+  }
+
+  @Post('deployments')
+  create(@Req() req: AuthenticatedRequest, @Body() body: CreateDeploymentDto) {
+    return this.trading.create(req.user.id, body);
+  }
+
+  @Patch('deployments/:id')
+  update(@Req() req: AuthenticatedRequest, @Param('id') id: string, @Body() body: UpdateDeploymentDto) {
+    return this.trading.update(req.user.id, id, body);
+  }
+
+  @Delete('deployments/:id')
+  remove(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.trading.remove(req.user.id, id);
+  }
+
+  @Post('trades/:id/close')
+  close(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.trading.requestClose(req.user.id, id);
+  }
+
+  @Post('stop-all')
+  stopAll(@Req() req: AuthenticatedRequest) {
+    return this.trading.stopAll(req.user.id);
+  }
+}

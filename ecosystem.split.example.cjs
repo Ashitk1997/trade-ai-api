@@ -51,5 +51,12 @@ module.exports = {
         PROCESS_ROLES: 'execution-worker,position-worker,signal-worker,terminal-manager,billing-worker',
       },
     },
+    {
+      ...common,
+      name: 'trade-ai-india-worker',
+      script: 'dist/india-worker.js',
+      max_memory_restart: '500M',
+      env: { NODE_ENV: 'production' },
+    },
   ],
 };

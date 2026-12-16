@@ -8,6 +8,7 @@ export const PLAN_FEATURES = [
   { key: 'telegram_auto_trade', label: 'Telegram signal → auto-trade' },
   { key: 'candlestick', label: 'Candlestick strategies' },
   { key: 'india_candlestick', label: 'India candlestick strategies' },
+  { key: 'india_auto_trade', label: 'India auto trade (index options)' },
   { key: 'fusion_agent', label: 'Fusion AI agent' },
   { key: 'multi_trade', label: 'Multi-account trade (bulk orders)' },
   { key: 'backtest', label: 'Backtest' },
@@ -17,6 +18,9 @@ export const PLAN_FEATURES = [
 export type PlanFeature = (typeof PLAN_FEATURES)[number]['key'];
 
 export const ALL_PLAN_FEATURES: PlanFeature[] = PLAN_FEATURES.map((f) => f.key);
+
+/** Sold on their own: granted only when a plan or add-on lists them, never by an old plan without a list. */
+const SEPARATELY_SOLD: PlanFeature[] = ['india_auto_trade'];
 
 export function isPlanFeature(value: string): value is PlanFeature {
   return (ALL_PLAN_FEATURES as string[]).includes(value);
@@ -82,7 +86,7 @@ export function isAddonActive(addon: AddonGrant, now = new Date()): boolean {
 /**
  * Features of a customer: those of the plan, plus those of every active add-on.
  * A plan without a feature list (stored before feature access existed) grants everything,
- * which keeps old plans working exactly as before.
+ * except what is sold separately, which keeps old plans working exactly as before.
  */
 export function effectiveFeatures(input: {
   planFeatures?: string[] | null;
@@ -90,7 +94,9 @@ export function effectiveFeatures(input: {
   now?: Date;
 }): PlanFeature[] {
   const out = new Set<PlanFeature>();
-  const base = input.planFeatures == null ? ALL_PLAN_FEATURES : input.planFeatures.filter(isPlanFeature);
+  const base = input.planFeatures == null
+    ? ALL_PLAN_FEATURES.filter((f) => !SEPARATELY_SOLD.includes(f))
+    : input.planFeatures.filter(isPlanFeature);
   for (const f of base) out.add(f);
   for (const addon of input.addons) {
     if (!isAddonActive(addon, input.now)) continue;

@@ -27,5 +27,21 @@ module.exports = {
         PORT: 4000,
       },
     },
+    {
+      // India trade engine. Opens no port. Stopping or restarting it does not touch forex.
+      name: 'trade-ai-india-worker',
+      script: 'dist/india-worker.js',
+      cwd: releaseCwd,
+      instances: 1,
+      exec_mode: 'fork',
+      autorestart: true,
+      max_memory_restart: '500M',
+      min_uptime: '10s',
+      max_restarts: 15,
+      ...(envFile ? { env_file: envFile } : {}),
+      env: {
+        NODE_ENV: 'production',
+      },
+    },
   ],
 };

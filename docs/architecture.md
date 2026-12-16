@@ -66,6 +66,10 @@ Duplicate-terminal protection is layered:
 3. `brokerAccounts.terminalId` is unique.
 4. `terminalUsageSegments` has a partial unique index: one open segment per account.
 
+### India auto trade
+
+The engine is a process of its own (`dist/india-worker.js`), not a `PROCESS_ROLES` role, so it never starts inside the forex process. See `india-auto-trade.md`.
+
 ### Process roles
 
 `PROCESS_ROLES` (default `all`) names the logical roles a PM2 process carries. Since Increment 3 every background loop checks its role (`processHasRole` in `modules/platform/process-roles.ts`, or `ProcessRolesService` where DI is available):

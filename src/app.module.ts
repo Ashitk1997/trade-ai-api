@@ -1,5 +1,3 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
@@ -24,26 +22,16 @@ import { FusionAgentModule } from './fusion-agent/fusion-agent.module';
 import { FusionDirectionModule } from './fusion-agent/direction/fusion-direction.module';
 import { CandlestickStrategiesModule } from './candlestick-strategies/candlestick-strategies.module';
 import { IndiaCandlestickStrategiesModule } from './india-candlestick-strategies/india-candlestick-strategies.module';
+import { IndiaModule } from './india/india.module';
 import { PositionModule } from './positions/position.module';
 import { PlatformModule } from './modules/platform/platform.module';
 import { TerminalsModule } from './modules/terminals/terminals.module';
 import { CompanyBillingModule } from './modules/company-billing/company-billing.module';
 import { TradingAuditModule } from './modules/audit/trading-audit.module';
 import { BacktestJobsModule } from './modules/backtests/backtest-jobs.module';
+import { resolveEnvFiles } from './config/env-files';
 import { validateEnvironment } from './config/env.validation';
 import { HealthController } from './health/health.controller';
-
-function resolveEnvFiles(): string[] {
-  const cwd = process.cwd();
-  return [
-    join(cwd, '.env'),
-    join(cwd, '.env.local'),
-    join(cwd, '..', '.env'),
-    join(cwd, '..', '.env.local'),
-    join(cwd, '..', '..', '.env'),
-    join(cwd, '..', '..', '.env.local'),
-  ].filter((file) => existsSync(file));
-}
 
 @Module({
   imports: [
@@ -86,6 +74,7 @@ function resolveEnvFiles(): string[] {
     FusionDirectionModule,
     CandlestickStrategiesModule,
     IndiaCandlestickStrategiesModule,
+    IndiaModule,
     PositionModule,
     TerminalsModule,
     CompanyBillingModule,

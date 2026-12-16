@@ -158,11 +158,9 @@ export class BillingService {
       paused: isAddonPaused(a),
       pausedDaysLeft: isAddonPaused(a) ? Math.round((a.pausedRemainingMs! / 86_400_000) * 10) / 10 : undefined,
     }));
-    const features = effectiveFeatures({
-      planFeatures: plan.featureAccess,
-      addons: addons.map((a) => ({ ...a, features: plans.get(a.planId)?.featureAccess ?? [] })),
-      now,
-    });
+    const addonGrants = addons.map((a) => ({ ...a, features: plans.get(a.planId)?.featureAccess ?? [] }));
+    const features = effectiveFeatures({ planFeatures: plan.featureAccess, addons: addonGrants, now });
+    const paidFeatures = effectiveFeatures({ planFeatures: planActive ? plan.featureAccess : [], addons: addonGrants, now });
     // Owner: every feature, no limits. The stored subscription row is left as it is.
     const owner = await this.isOwnerAccount(userId);
     return {
@@ -183,6 +181,8 @@ export class BillingService {
       addons: addonViews,
       /** What the customer may use. Every feature when featureAccessEnforced is false, or for the owner. */
       features: owner ? PLAN_FEATURES.map((f) => f.key) : features,
+      /** Only what a running paid plan or a running add-on grants: not the free trial, not an ended plan. */
+      paidFeatures: owner ? PLAN_FEATURES.map((f) => f.key) : paidFeatures,
       featureAccessEnforced: this.featureAccessEnforced(),
     };
   }
@@ -533,6 +533,15 @@ export class BillingService {
   }
 
   // ── Feature access ────────────────────────────────────────────────────
+
+  /**
+   * For products that are never free (India auto trade): a running paid plan or add-on must list the feature.
+   * Ignores PLAN_FEATURE_ACCESS, and the free trial does not count. The owner always has it.
+   */
+  async hasPaidFeature(userId: string, feature: PlanFeature): Promise<boolean> {
+    if (await this.isOwnerAccount(userId)) return true;
+    return (await this.getSubscription(userId)).paidFeatures.includes(feature);
+  }
 
   /** Does this customer's plan (or an active add-on) include the feature? Always true when not enforced. */
   async hasFeature(userId: string, feature: PlanFeature): Promise<boolean> {

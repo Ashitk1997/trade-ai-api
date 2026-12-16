@@ -55,7 +55,7 @@ writeFileSync(
     '   FIREBASE_SERVICE_ACCOUNT_PATH=./trade-ai-pro-firebase-service-account.json',
     '   (copy JSON here if prepare-release did not bundle it)',
     '2. npm ci --omit=dev   (required — do not skip)',
-    '3. pm2 delete trade-ai-api 2>/dev/null; pm2 start ecosystem.config.cjs',
+    '3. pm2 delete trade-ai-api trade-ai-india-worker 2>/dev/null; pm2 start ecosystem.config.cjs',
     '4. pm2 save && pm2 startup',
     '',
     'Logs: pm2 logs trade-ai-api',
