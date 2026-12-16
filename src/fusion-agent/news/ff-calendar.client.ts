@@ -51,6 +51,21 @@ export async function fetchFfCalendarMerged(urls = DEFAULT_WEEK_URLS): Promise<F
   return [...byKey.values()];
 }
 
+/** The event's symbols a user may see; null when the event concerns none of the user's symbols. */
+export function visibleEventSymbols(
+  event: { country: string; symbols?: string[] },
+  visible: (symbol: string) => boolean,
+  enabled: readonly string[],
+): string[] | null {
+  const country = event.country.toUpperCase();
+  const tagged = (event.symbols ?? []).filter(visible);
+  // Tags cover gold and bitcoin only: a EUR event also concerns an enabled EURUSD.
+  const byCurrency = enabled.filter((s) => country.length === 3 && country !== 'ALL' && s.toUpperCase().includes(country));
+  const symbols = [...new Set([...tagged, ...byCurrency])];
+  if (symbols.length) return symbols;
+  return country === 'ALL' && enabled.length ? [...enabled] : null;
+}
+
 export function symbolsForCurrency(country: string): string[] {
   const c = country.toUpperCase();
   if (c === 'USD') return ['XAUUSD', 'BTCUSD'];

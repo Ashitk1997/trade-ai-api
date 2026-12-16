@@ -58,7 +58,7 @@ export class ExecutionJob {
   @Prop({ min: 0 })
   takeProfit?: number;
 
-  /** Minutes (1, 5, 15, …) or MT5 bar enums (H1=16385, H4=16388, D1=16390). */
+  /** Minutes (1, 5, 15, …) or MT5 bar enums (H1=16385, H4=16388, D1=16408). */
   @Prop({ min: 1, max: 200_000 })
   timeframe?: number;
 

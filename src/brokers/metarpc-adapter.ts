@@ -349,13 +349,17 @@ abstract class BaseMetaRpcAdapter implements MetaRpcAdapter {
     );
     const bars = result.bars ?? [];
     return bars
-      .map((bar) => ({
-        time: normalizeUnixSeconds(Number(bar.time ?? 0)),
-        open: Number(bar.open ?? 0),
-        high: Number(bar.high ?? 0),
-        low: Number(bar.low ?? 0),
-        close: Number(bar.close ?? 0),
-      }))
+      .map((bar) => {
+        const timeUtc = Number(bar.timeUtc ?? 0);
+        return {
+          time: normalizeUnixSeconds(Number(bar.time ?? 0)),
+          open: Number(bar.open ?? 0),
+          high: Number(bar.high ?? 0),
+          low: Number(bar.low ?? 0),
+          close: Number(bar.close ?? 0),
+          ...(timeUtc > 0 ? { timeUtc: normalizeUnixSeconds(timeUtc) } : {}),
+        };
+      })
       .filter((bar) => bar.time > 0 && bar.close > 0)
       .sort((a, b) => a.time - b.time);
   }

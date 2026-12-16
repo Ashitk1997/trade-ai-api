@@ -1,4 +1,5 @@
 import { priceDigits } from './chart-trade-levels.util';
+import { applyGlobalMaxStopLoss } from './stop-loss-cap.util';
 import { BacktestTrade, PriceBar, StrategyParams, TradeSignal } from './strategy.types';
 
 export interface VolatilityParams {
@@ -79,6 +80,8 @@ export function scanVolatilityBreakoutSetups(
   bars: PriceBar[],
   paramsInput: StrategyParams,
   symbol = 'XAUUSD',
+  /** Backtest only: the initial stop is never farther than this from the entry. */
+  maxStopLossPoints?: number,
 ): VolatilitySetup[] {
   const params = resolveVolatilityParams(paramsInput);
   const atr = volatilityAtrSeries(bars, params.atrPeriod);
@@ -104,7 +107,8 @@ export function scanVolatilityBreakoutSetups(
 
     const entry = roundPx(symbol, bar.close);
     const risk = atrNow * params.slAtrMultiplier;
-    const stop = roundPx(symbol, side === 'BUY' ? entry - risk : entry + risk);
+    const ownStop = roundPx(symbol, side === 'BUY' ? entry - risk : entry + risk);
+    const stop = maxStopLossPoints ? applyGlobalMaxStopLoss(symbol, side, entry, ownStop, maxStopLossPoints) : ownStop;
     const target = roundPx(symbol, side === 'BUY' ? entry + risk * params.rewardMultiple : entry - risk * params.rewardMultiple);
     const trail = walkTrail(bars, i, side, entry, stop, atr, params.trailAtrMultiplier);
     const setup: VolatilitySetup = {

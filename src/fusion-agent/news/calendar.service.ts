@@ -8,6 +8,7 @@ import {
   ffEventKey,
   parseEventTime,
   symbolsForCurrency,
+  visibleEventSymbols,
 } from './ff-calendar.client';
 import { istDayRange } from '../alerts/alert-outcome.util';
 import { TelegramService } from '../alerts/telegram.service';
@@ -123,6 +124,18 @@ export class CalendarService implements OnModuleInit {
     };
   }
 
+  /** Calendar of one user: only events that concern symbols that are on for them. */
+  async listUpcomingForOwner(ownerId: string, limit = 40, upcomingOnly = true): Promise<FusionCalendarListRow[]> {
+    const { visible, enabled } = await this.fusionSettings.symbolView(ownerId);
+    const rows = await this.listUpcoming(100, upcomingOnly);
+    return rows
+      .flatMap((row) => {
+        const symbols = visibleEventSymbols(row, visible, enabled);
+        return symbols ? [{ ...row, symbols }] : [];
+      })
+      .slice(0, Math.max(1, limit));
+  }
+
   async listUpcoming(limit = 40, upcomingOnly = true): Promise<FusionCalendarListRow[]> {
     const until = new Date(Date.now() + 14 * 86400 * 1000);
     const { start: istStart } = istDayRange(new Date());
@@ -230,9 +243,11 @@ export class CalendarService implements OnModuleInit {
 
       const minutesUntil = Math.round((new Date(ev.eventAt).getTime() - now) / 60000);
       if (this.config.get('TELEGRAM_BOT_TOKEN')) {
-        const chats = await this.fusionSettings.listTelegramBroadcastChats('calendar');
+        const chats = await this.fusionSettings.listTelegramBroadcastChats('calendar', ({ visible, enabled }) =>
+          visibleEventSymbols({ country, symbols: ev.symbols }, visible, enabled),
+        );
         let posted = false;
-        for (const chatId of chats) {
+        for (const { chatId, symbols } of chats) {
           const ok = await this.telegram.sendCalendarPreAlert(
             {
               title: ev.title,
@@ -241,7 +256,7 @@ export class CalendarService implements OnModuleInit {
               eventAt: ev.eventAt,
               forecast: ev.forecast,
               previous: ev.previous,
-              symbols: ev.symbols,
+              symbols,
               minutesUntil,
             },
             chatId,

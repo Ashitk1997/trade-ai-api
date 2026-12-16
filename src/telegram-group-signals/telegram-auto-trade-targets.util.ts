@@ -1,3 +1,4 @@
+import { normalizeReentrySlRows } from '../auto-trade/reentry-sl-by-symbol.util';
 import { Types } from 'mongoose';
 import type { TelegramUserLink } from './schemas/telegram-user-link.schema';
 import type { TelegramAccountProfitProtectSettings } from './telegram-profit-protect.types';
@@ -64,6 +65,11 @@ export type AutoTradeAccountVolumeInput = {
 
 export function normalizeAutoTradeAccountRows(
   input: AutoTradeAccountVolumeInput[],
+  /**
+   * Rows saved now. Older apps send no profitProtect: the account then keeps its stored protection
+   * (it used to be switched off). Without reEntrySlBySymbol it keeps its stored list.
+   */
+  stored?: ReadonlyArray<{ accountId: unknown; profitProtect?: AutoTradeAccountVolumeInput['profitProtect'] }> | null,
 ): Array<{
   accountId: Types.ObjectId;
   volume: number;
@@ -81,29 +87,35 @@ export function normalizeAutoTradeAccountRows(
     const id = row.accountId?.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const storedPp = stored?.find((s) => String(s.accountId) === id)?.profitProtect;
+    const inputPp = row.profitProtect ?? storedPp;
     const pp = normalizePp(
-      row.profitProtect
+      inputPp
         ? {
-            enabled: Boolean(row.profitProtect.enabled),
-            bookPct: row.profitProtect.bookPct,
-            bookRetracePct: row.profitProtect.bookRetracePct,
-            bookVolumePct: row.profitProtect.bookVolumePct,
-            fullCloseRetracePct: row.profitProtect.fullCloseRetracePct,
-            minPeakPoints: row.profitProtect.minPeakPoints,
-            minPeakMode: row.profitProtect.minPeakMode,
-            minRiskPct: row.profitProtect.minRiskPct,
-            reEntryEnabled: row.profitProtect.reEntryEnabled,
-            reEntryUseLastBookVolume: row.profitProtect.reEntryUseLastBookVolume,
-            reEntrySlPoints: row.profitProtect.reEntrySlPoints,
-            maxCycles: row.profitProtect.maxCycles,
-            untilTpOnly: row.profitProtect.untilTpOnly,
-            oppositeFilter: row.profitProtect.oppositeFilter,
-            targetLadderEnabled: row.profitProtect.targetLadderEnabled,
-            targetLadderTp1Pct: row.profitProtect.targetLadderTp1Pct,
-            targetLadderTp2Pct: row.profitProtect.targetLadderTp2Pct,
-            lossGuard: row.profitProtect.lossGuard,
+            enabled: Boolean(inputPp.enabled),
+            bookPct: inputPp.bookPct,
+            bookRetracePct: inputPp.bookRetracePct,
+            bookVolumePct: inputPp.bookVolumePct,
+            fullCloseRetracePct: inputPp.fullCloseRetracePct,
+            minPeakPoints: inputPp.minPeakPoints,
+            minPeakMode: inputPp.minPeakMode,
+            minRiskPct: inputPp.minRiskPct,
+            reEntryEnabled: inputPp.reEntryEnabled,
+            reEntryUseLastBookVolume: inputPp.reEntryUseLastBookVolume,
+            reEntrySlPoints: inputPp.reEntrySlPoints,
+            maxCycles: inputPp.maxCycles,
+            untilTpOnly: inputPp.untilTpOnly,
+            oppositeFilter: inputPp.oppositeFilter,
+            targetLadderEnabled: inputPp.targetLadderEnabled,
+            targetLadderTp1Pct: inputPp.targetLadderTp1Pct,
+            targetLadderTp2Pct: inputPp.targetLadderTp2Pct,
+            lossGuard: inputPp.lossGuard,
           }
         : undefined,
+    );
+    const reEntrySlBySymbol = normalizeReentrySlRows(
+      row.profitProtect?.reEntrySlBySymbol
+        ?? storedPp?.reEntrySlBySymbol,
     );
     const lossGuardOn = Boolean(pp.lossGuard?.enabled);
     const smartEnabled = Boolean(row.smartOrder?.enabled);
@@ -125,7 +137,7 @@ export function normalizeAutoTradeAccountRows(
     rows.push({
       accountId: new Types.ObjectId(id),
       volume: clampVolume(row.volume),
-      ...(pp.enabled || lossGuardOn
+      ...(pp.enabled || lossGuardOn || reEntrySlBySymbol?.length
         ? {
             profitProtect: {
               enabled: pp.enabled,
@@ -139,6 +151,7 @@ export function normalizeAutoTradeAccountRows(
               reEntryEnabled: pp.reEntryEnabled,
               reEntryUseLastBookVolume: pp.reEntryUseLastBookVolume,
               reEntrySlPoints: pp.reEntrySlPoints,
+              ...(reEntrySlBySymbol ? { reEntrySlBySymbol } : {}),
               maxCycles: pp.maxCycles,
               untilTpOnly: pp.untilTpOnly,
               oppositeFilter: pp.oppositeFilter,

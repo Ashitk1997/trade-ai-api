@@ -153,7 +153,8 @@ export class IntelCautionService {
     }
     this.ownerIntervalAt.set(recipient.ownerId, now);
 
-    const symbols = defaultSymbols(this.config);
+    const { visible } = await this.settings.symbolView(recipient.ownerId);
+    const symbols = defaultSymbols(this.config).filter(visible);
     let sent = 0;
     let skipped = 0;
 

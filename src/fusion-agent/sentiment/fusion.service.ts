@@ -206,7 +206,9 @@ export class FusionService {
   }
 
   async evaluateMarket(ownerId: string): Promise<MarketPulseResult> {
-    const symbols = defaultSymbols(this.config);
+    const { visible } = await this.settings.symbolView(ownerId);
+    // Only the symbols that are on under My symbols: no alert, push, Telegram or market guide for the rest.
+    const symbols = defaultSymbols(this.config).filter(visible);
     const settings = await this.settings.getOrCreate(ownerId);
     const results: SymbolFusionResult[] = [];
 

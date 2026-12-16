@@ -1,8 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { ConfigService } from '@nestjs/config';
 import { User } from '../../users/user.schema';
+import { SymbolAccessService } from '../../symbols/symbol-access.service';
 import { AlertSettingsDoc, AlertSettingsDocument } from './schemas/alert-settings.schema';
 import { defaultAlertTimeframes, SYNC_TIMEFRAMES } from '../common/config.helpers';
 import {
@@ -54,6 +55,7 @@ export class SettingsService {
     @InjectModel(AlertSettingsDoc.name) private readonly model: Model<AlertSettingsDocument>,
     @InjectModel(User.name) private readonly users: Model<User>,
     private readonly config: ConfigService,
+    @Optional() private readonly symbolAccess?: SymbolAccessService,
   ) {}
 
   private validTfs(tfs: string[]): string[] {
@@ -81,21 +83,45 @@ export class SettingsService {
     return this.deliveryChatId(preferred || null);
   }
 
-  /** Distinct Telegram chats for fusion news/calendar broadcasts. */
-  async listTelegramBroadcastChats(kind: 'news' | 'calendar'): Promise<string[]> {
+  /** Which symbols this user may see alerts and news for, and the ones switched on. */
+  async symbolView(ownerId: string): Promise<{ visible: (symbol: string) => boolean; enabled: string[] }> {
+    if (!this.symbolAccess) return { visible: () => true, enabled: [] };
+    const [visible, access] = await Promise.all([this.symbolAccess.visibleTo(ownerId), this.symbolAccess.forUser(ownerId)]);
+    return { visible, enabled: access.enabled };
+  }
+
+  /**
+   * Distinct Telegram chats for a fusion news/calendar broadcast, each with the symbols to show there.
+   * `symbolsFor` returns what one user may see of the item, or null to skip that user. A chat shared by
+   * several users gets what any of them may see.
+   */
+  async listTelegramBroadcastChats(
+    kind: 'news' | 'calendar',
+    symbolsFor: (view: { visible: (symbol: string) => boolean; enabled: string[] }) => string[] | null,
+  ): Promise<Array<{ chatId: string; symbols: string[] }>> {
     const toggleKey = kind === 'news' ? 'newsAlertsEnabled' : 'calendarAlertsEnabled';
     const rows = await this.model
       .find({ telegramEnabled: { $ne: false }, [toggleKey]: { $ne: false } })
-      .select({ telegramChatId: 1, newsTelegramChatId: 1 })
+      .select({ ownerId: 1, telegramChatId: 1, newsTelegramChatId: 1 })
       .lean();
-    const ids = new Set<string>();
+    const chats = new Map<string, Set<string>>();
+    let anyChat = false;
     for (const row of rows) {
       const chat = this.newsBroadcastChatId(row);
-      if (chat) ids.add(chat);
+      if (!chat) continue;
+      anyChat = true;
+      const symbols = symbolsFor(await this.symbolView(row.ownerId));
+      if (!symbols) continue;
+      const set = chats.get(chat) ?? new Set<string>();
+      for (const symbol of symbols) set.add(symbol);
+      chats.set(chat, set);
     }
     const fallback = this.deliveryChatId();
-    if (!ids.size && fallback) ids.add(fallback);
-    return [...ids];
+    if (!anyChat && fallback) {
+      const symbols = symbolsFor({ visible: () => true, enabled: [] });
+      if (symbols) chats.set(fallback, new Set(symbols));
+    }
+    return [...chats].map(([chatId, symbols]) => ({ chatId, symbols: [...symbols] }));
   }
 
   /** Upgrade users still on factory-only 5m to env multi-TF defaults (one-time pattern). */
@@ -246,7 +272,7 @@ export class SettingsService {
         });
       }
       if (withPp.length > 0) {
-        doc.mt5AutoTradeAccounts = normalizeAutoTradeAccountRows(withPp) as AlertSettingsDoc['mt5AutoTradeAccounts'];
+        doc.mt5AutoTradeAccounts = normalizeAutoTradeAccountRows(withPp, doc.mt5AutoTradeAccounts) as AlertSettingsDoc['mt5AutoTradeAccounts'];
       } else if (dto.mt5AutoTradeEnabled === false) {
         doc.mt5AutoTradeAccounts = [];
       }

@@ -24,7 +24,7 @@ export class StrategyProfile {
   @Prop({ type: SchemaTypes.Mixed, default: {} })
   params!: Record<string, number>;
 
-  /** Minutes (5, 15, …) or MT5 bar enums (e.g. H1=16385, D1=16390). */
+  /** Minutes (5, 15, …) or MT5 bar enums (e.g. H1=16385, D1=16408). */
   @Prop({ min: 1, max: 200_000, default: 5 })
   timeframe!: number;
 

@@ -118,11 +118,14 @@ export interface MetaRpcOrderCloseResult {
 }
 
 export interface MetaRpcPriceBar {
+  /** Broker server time (MT5 bar time), as unix seconds. */
   time: number;
   open: number;
   high: number;
   low: number;
   close: number;
+  /** Real UTC open time when MetaRPC provides it (time − timeUtc = server offset). */
+  timeUtc?: number;
 }
 
 export interface MetaRpcAccountSummary {

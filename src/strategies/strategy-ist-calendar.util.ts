@@ -12,6 +12,11 @@ export function istCalendarDate(unixSec: number): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
 }
 
+/** Today's IST calendar day (YYYY-MM-DD). */
+export function istToday(): string {
+  return istCalendarDate(Math.floor(Date.now() / 1000));
+}
+
 /** Previous IST calendar day (YYYY-MM-DD), for PDH/PDL = yesterday's 1D candle. */
 export function istCalendarDayBefore(dateYmd: string): string {
   const ms = new Date(`${dateYmd}T12:00:00+05:30`).getTime() - 86_400_000;

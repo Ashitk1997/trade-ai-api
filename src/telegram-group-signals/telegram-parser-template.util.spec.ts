@@ -100,6 +100,44 @@ describe('parser templates', () => {
     expect(res.ok && res.signal.entry).toEqual({ type: 'ZONE', price: null, low: 47750, high: 47787 });
   });
 
+  describe('short zone entry (only the last digits of the second price)', () => {
+    const msg = (entry: string, side = 'SELL') =>
+      side === 'SELL'
+        ? `#XAUUSD SELL ${entry}\n\nTP1⃣ 3672\n\nTP2⃣ 3623\n\nTP3⃣ 3594\n\nSL 3715❌`
+        : `#XAUUSD BUY ${entry}\n\nTP1⃣ 3720\n\nTP2⃣ 3750\n\nTP3⃣ 3790\n\nSL 3680❌`;
+    const { rules } = learnParserTemplate({ sampleMessage: msg('3695/97'), selectedText: msg('3695/97') });
+
+    it('reads the whole message', () => {
+      const res = applyParserTemplate({ rules }, msg('3695/97'));
+      expect(res).toEqual({
+        ok: true,
+        signal: {
+          symbol: 'XAUUSD',
+          direction: 'SELL',
+          entry: { type: 'ZONE', price: null, low: 3695, high: 3697 },
+          stopLoss: 3715,
+          targets: [
+            { target: 1, price: 3672 },
+            { target: 2, price: 3623 },
+            { target: 3, price: 3594 },
+          ],
+        },
+      });
+    });
+
+    it.each([
+      ['3697/95', 'SELL', 3695, 3697],
+      ['3698/02', 'SELL', 3698, 3702],
+      ['3702/698', 'SELL', 3698, 3702],
+      ['3695-97', 'BUY', 3695, 3697],
+      ['3695.5/97.5', 'BUY', 3695.5, 3697.5],
+      ['3695/3697', 'BUY', 3695, 3697],
+    ])('%s %s', (entry, side, low, high) => {
+      const res = applyParserTemplate({ rules }, msg(entry, side));
+      expect(res.ok && res.signal.entry).toEqual({ type: 'ZONE', price: null, low, high });
+    });
+  });
+
   it('uses the default symbol when the message has none', () => {
     const { rules } = learnParserTemplate({
       sampleMessage: 'Buy now 4000\nSL 3990\nTP 4010\nTP 4020',

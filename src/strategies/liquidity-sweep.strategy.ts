@@ -1,10 +1,10 @@
 import { priceDigits } from './chart-trade-levels.util';
+import { MT5_TF } from './mt5-timeframes';
 import { completedBars, detectSweeps, detectSwings } from './smc/smc-detect';
 import { LiquiditySweep, SMC_PERIOD_SEC } from './smc/smc.types';
 import { BacktestTrade, LiveSignalEvaluation, PriceBar, StrategyParams } from './strategy.types';
 
-/** MT5 daily enum used elsewhere in the app (see trading-chart mt5TimeframeSeconds). */
-export const MT5_TIMEFRAME_D1 = 16390;
+export const MT5_TIMEFRAME_D1 = MT5_TF.D1;
 
 export interface SweepBarSet {
   m5: PriceBar[];
@@ -40,7 +40,8 @@ export const SWEEP_STRATEGY_EXITS: Record<LiquiditySweepMode, { minSlPoints: num
 
 export function resolveLiquiditySweepMode(timeframe: number): LiquiditySweepMode {
   if (timeframe === 16385) return 'H1';
-  if (timeframe === MT5_TIMEFRAME_D1) return 'D1';
+  // Sessions saved before the D1 fix stored 16390 (H6) for "D1"; sweeps have no H6 mode, so keep them on daily.
+  if (timeframe === MT5_TIMEFRAME_D1 || timeframe === MT5_TF.H6) return 'D1';
   if (timeframe === 5) return 'M5';
   return 'M15';
 }

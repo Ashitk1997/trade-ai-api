@@ -107,6 +107,11 @@ export function symbolBlockReason(
   return null;
 }
 
+/** True for a refusal written by symbolBlockReason (also when a longer message contains it). */
+export function isSymbolBlockMessage(message: string): boolean {
+  return /is disabled by the platform owner\. No order|is turned off in your symbol settings\./.test(message);
+}
+
 /**
  * Validate and clean an owner master list: valid names, no duplicates (by key), at most 200.
  * Returns an error message instead of a list when the input is not acceptable.

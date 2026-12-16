@@ -4,7 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { Model } from 'mongoose';
 import { NewsSentimentService } from '../sentiment/news-sentiment.service';
 import { NewsEvent, NewsEventDocument } from './schemas/news-event.schema';
-import { newsFingerprint, scoreNewsImpact, symbolsForHeadline } from './news-impact.util';
+import { NEWS_SYMBOLS, newsFingerprint, scoreNewsImpact, symbolsForHeadline } from './news-impact.util';
 import { TelegramService } from '../alerts/telegram.service';
 import { SettingsService } from '../settings/settings.service';
 
@@ -31,8 +31,17 @@ export class NewsService {
     return 40;
   }
 
-  async list(limit = 80, symbol?: string) {
-    const filter = symbol ? { symbols: symbol.toUpperCase() } : {};
+  /** Feed of one user: only headlines about symbols that are on for them. */
+  async listForOwner(ownerId: string, limit = 80, symbol?: string) {
+    const { visible } = await this.fusionSettings.symbolView(ownerId);
+    const wanted = (symbol ? [symbol.toUpperCase()] : [...NEWS_SYMBOLS]).filter(visible);
+    if (!wanted.length) return [];
+    const rows = await this.list(limit, wanted);
+    return rows.map((row) => ({ ...row, symbols: (row.symbols ?? []).filter(visible) }));
+  }
+
+  async list(limit = 80, symbol?: string | string[]) {
+    const filter = Array.isArray(symbol) ? { symbols: { $in: symbol } } : symbol ? { symbols: symbol.toUpperCase() } : {};
     const rows = await this.model.find(filter).sort({ publishedAt: -1, firstSeenAt: -1 }).limit(limit).lean();
     const freshWindowMs = this.freshMinutes() * 60 * 1000;
     const now = Date.now();
@@ -103,8 +112,11 @@ export class NewsService {
 
       if (shouldAlert) {
         if (this.config.get('TELEGRAM_BOT_TOKEN')) {
-          const chats = await this.fusionSettings.listTelegramBroadcastChats('news');
-          for (const chatId of chats) {
+          const chats = await this.fusionSettings.listTelegramBroadcastChats('news', ({ visible }) => {
+            const shown = (doc.symbols ?? []).filter(visible);
+            return shown.length ? shown : null;
+          });
+          for (const { chatId, symbols: shown } of chats) {
             await this.telegram.sendNewsAlert(
               {
                 title: doc.title,
@@ -112,7 +124,7 @@ export class NewsService {
                 url: doc.url,
                 impact: doc.impact,
                 impactScore: doc.impactScore,
-                symbols: doc.symbols,
+                symbols: shown,
                 impactNoteMr: doc.impactNoteMr,
                 impactNoteEn: doc.impactNoteEn,
                 minutesAgo: Math.round(minutesSincePub),

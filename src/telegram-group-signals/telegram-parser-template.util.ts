@@ -78,6 +78,23 @@ function priceOf(raw: string | undefined): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+/**
+ * Second price of a zone. Channels often write only its last digits: "3695/97" is 3695–3697 and
+ * "3698/02" is 3698–3702. The missing leading digits are taken so the result is the closest to the first price.
+ */
+function zoneEndOf(a: number, rawB: string | undefined): number | undefined {
+  const b = priceOf(rawB);
+  if (b === undefined || !rawB) return b;
+  const digits = rawB.replace(/[$€\s,]/g, '').split('.')[0]!.length;
+  // "150.20/40" shortens the decimals, not the whole number: leave it alone.
+  const sameForm = Number.isInteger(a) || rawB.includes('.');
+  if (digits >= String(Math.trunc(a)).length || !sameForm) return b;
+  const step = 10 ** digits;
+  const base = Math.floor(a / step) * step + b;
+  const nearest = [base - step, base, base + step].reduce((x, y) => (Math.abs(y - a) < Math.abs(x - a) ? y : x));
+  return Math.round(nearest * 1e5) / 1e5;
+}
+
 function compact(text: string): string {
   return text.replace(/\s+/g, ' ').trim().toUpperCase();
 }
@@ -213,7 +230,7 @@ function priceHits(text: string, label: string[], allowZone: boolean): PriceHit[
     if (a === undefined) continue;
     out.push({
       a,
-      b: priceOf(g.b),
+      b: zoneEndOf(a, g.b),
       side: g.side ? toSide(g.side) : undefined,
       n: g.n ? Number(g.n) : undefined,
     });

@@ -29,12 +29,18 @@ export const STRATEGY_IDS = [
   'XAUUSD_MRPC_SWING_H4',
   'XAUUSD_SESSION_BREAKOUT',
   'PDH_PDL_FVG_FIB',
+  'PDH_PDL_BREAKOUT_FVG',
 ] as const;
 
 export type StrategyId = (typeof STRATEGY_IDS)[number];
 
 export function isStrategyId(value: string): value is StrategyId {
   return STRATEGY_IDS.some((id) => id === value);
+}
+
+/** Both PDH/PDL + FVG strategies: same engine, M15 broker candles and limit-order runner. */
+export function isPdFvgStrategyId(value: string | undefined): boolean {
+  return value === 'PDH_PDL_FVG_FIB' || value === 'PDH_PDL_BREAKOUT_FVG';
 }
 
 export type TradeSignal = 'BUY' | 'SELL' | 'HOLD';
@@ -45,6 +51,8 @@ export interface PriceBar {
   high: number;
   low: number;
   close: number;
+  /** MetaRPC bars: real UTC open time (time is broker server time). */
+  timeUtc?: number;
 }
 
 export interface StrategyParams {
@@ -163,6 +171,38 @@ export interface StrategyParams {
   maxSellsPerDay?: number;
   /** 0 = next candle open after confirm; 1 = level-cross (high/low ± ATR offset). */
   entryMode?: number;
+  /** PDH/PDL Sweep + FVG (0/1 flags). */
+  skipShortDays?: number;
+  minTradingDayHours?: number;
+  pendingExpiryCandles?: number;
+  cancelPendingAtDayReset?: number;
+  allowReentryAfterTp?: number;
+  /** PDH/PDL sweep: optional cap, no target beyond entry ± N×risk (0 = off). */
+  takeProfitR?: number;
+  /** PDH/PDL sweep: Fib retracement levels (0 = PDH/PDL, 1 = FVG entry) for TP1–TP4. */
+  tp1Fib?: number;
+  tp2Fib?: number;
+  tp3Fib?: number;
+  tp4Fib?: number;
+  /** PDH_PDL_BREAKOUT_FVG: exact SL and TP1–TP4 distances from the entry, in price points. */
+  fixedStopPoints?: number;
+  tp1Points?: number;
+  tp2Points?: number;
+  tp3Points?: number;
+  tp4Points?: number;
+  /** PDH/PDL sweep: Fib 0 anchor, 1 = PDH/PDL, 0 = day high/low so far. */
+  fibAnchorPd?: number;
+  /** PDH/PDL sweep: which target (1–4) closes the trade. */
+  exitTarget?: number;
+  /** PDH/PDL sweep: move SL to entry after a close N×risk in profit (0 = off). */
+  breakEvenAtR?: number;
+  showPdRange?: number;
+  rangeHistoryDays?: number;
+  showBullishFvg?: number;
+  showBearishFvg?: number;
+  showMitigatedZones?: number;
+  showInvalidatedZones?: number;
+  maxHistoricalZones?: number;
 }
 
 export type StrategyCatalogEngine = 'classic' | 'candlestick';

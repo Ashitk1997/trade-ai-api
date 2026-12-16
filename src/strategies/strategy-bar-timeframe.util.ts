@@ -1,3 +1,4 @@
+import { MT5_TF, MT5_TF_SECONDS } from './mt5-timeframes';
 import { PriceBar } from './strategy.types';
 import { SMC_TF } from './smc/smc.types';
 import type { SmcBarSet } from './smc/smc.types';
@@ -17,15 +18,7 @@ export function inferBarPeriodSeconds(bars: PriceBar[]): number | undefined {
 }
 
 export function mt5PeriodSeconds(timeframe: number): number {
-  const map: Record<number, number> = {
-    16385: 3600,
-    16386: 7200,
-    16387: 10800,
-    16388: 14400,
-    16390: 86400,
-    16408: 604800,
-  };
-  if (map[timeframe]) return map[timeframe];
+  if (MT5_TF_SECONDS[timeframe]) return MT5_TF_SECONDS[timeframe];
   if (timeframe >= 1 && timeframe <= 1440) return timeframe * 60;
   return 300;
 }
@@ -43,7 +36,7 @@ export function reconcileChartTimeframe(requestedTf: number, bars: PriceBar[]): 
   const enumMap: Array<[number, number]> = [
     [3600, SMC_TF.H1],
     [14400, SMC_TF.H4],
-    [86400, 16390],
+    [86400, MT5_TF.D1],
   ];
   for (const [sec, tf] of enumMap) {
     if (Math.abs(inferred - sec) <= sec * 0.15) return tf;

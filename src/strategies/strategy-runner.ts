@@ -42,6 +42,7 @@ import {
   StrategyId,
   StrategyParams,
   TradeSignal,
+  isPdFvgStrategyId,
 } from './strategy.types';
 import { chartExitMode, simulateStrategyTrades, usesUnifiedTradeEngine } from './strategy-trade-engine';
 
@@ -80,6 +81,7 @@ function barSignal(strategyId: StrategyId, bars: PriceBar[], index: number, para
     case 'RANGE_TRADING':
     case 'BREAKOUT_RETEST_FIB':
     case 'PDH_PDL_FVG_FIB':
+    case 'PDH_PDL_BREAKOUT_FVG':
     case 'MTF_TREND_FOLLOWING':
     case 'SMART_SR_BREAKOUT':
     case 'XAUUSD_MRPC_SCALP':
@@ -165,11 +167,11 @@ export function evaluateLiveSignal(context: LiveStrategyContext): LiveSignalEval
     return evaluateBreakoutRetestFibLive({ symbol: context.symbol, params, bars });
   }
 
-  if (strategyId === 'PDH_PDL_FVG_FIB') {
+  if (isPdFvgStrategyId(strategyId)) {
     if (!bars || bars.length < 80) {
-      return { signal: 'HOLD', note: 'PDH/PDL FVG (Fib+VP) is waiting for M15 history.' };
+      return { signal: 'HOLD', note: 'PDH/PDL + FVG is waiting for M15 history.' };
     }
-    return evaluatePdFvgFibVpLive({ symbol: context.symbol, params, bars, d1Bars: context.d1Bars });
+    return evaluatePdFvgFibVpLive({ strategyId, symbol: context.symbol, params, bars, d1Bars: context.d1Bars });
   }
 
   if (strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3') {

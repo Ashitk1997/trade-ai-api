@@ -1,3 +1,4 @@
+import { SymbolAccessService } from '../symbols/symbol-access.service';
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -45,6 +46,7 @@ export class TelegramGroupSignalIngestService {
     private readonly execution: TelegramGroupSignalExecutionService,
     private readonly pushNotify: PushNotificationService,
     @Optional() private readonly parserTemplates?: TelegramParserTemplateService,
+    @Optional() private readonly symbolAccess?: SymbolAccessService,
   ) {}
 
   async ingest(input: IngestMessageInput): Promise<StandardizedTelegramSignal | undefined> {
@@ -122,6 +124,7 @@ export class TelegramGroupSignalIngestService {
         0,
         240,
       );
+      if (await this.symbolHidden(input.ownerId, hintSymbol)) return undefined;
       this.pushNotify.notifyOwner(input.ownerId, {
         title: `TG signal rejected · ${hintSymbol}`,
         body: rejectReason,
@@ -168,7 +171,9 @@ export class TelegramGroupSignalIngestService {
         .lean();
       const execErr = afterExec?.tradeExecutionError?.trim();
       const hadOrders = (afterExec?.tradeExecutions?.length ?? 0) > 0;
-      if (execErr) {
+      if (!hadOrders && (await this.symbolHidden(input.ownerId, signal.symbol))) {
+        // Switched off under My symbols: the signal is stored, but nobody is alerted.
+      } else if (execErr) {
         this.pushNotify.notifyOwner(input.ownerId, {
           title: `TG trade failed · ${signal.symbol}`,
           body: execErr.slice(0, 240),
@@ -199,6 +204,11 @@ export class TelegramGroupSignalIngestService {
       `Telegram signal ${signal.symbol} ${signal.direction} · group ${input.groupName} · msg ${input.messageId}`,
     );
     return signal;
+  }
+
+  private async symbolHidden(ownerId: string, symbol: string): Promise<boolean> {
+    if (!this.symbolAccess) return false;
+    return !(await this.symbolAccess.visibleTo(ownerId))(symbol);
   }
 
   private async tryFollowUpFromReply(

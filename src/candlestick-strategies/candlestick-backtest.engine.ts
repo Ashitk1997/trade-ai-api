@@ -1,3 +1,4 @@
+import { applyGlobalMaxStopLoss } from '../strategies/stop-loss-cap.util';
 import { PriceBar } from '../strategies/strategy.types';
 import { defaultCandlestickStrategyConfig } from './candlestick-strategy.catalog';
 import {
@@ -109,7 +110,7 @@ export function runCandlestickStrategyBacktest(
   bars: PriceBar[],
   configInput?: Partial<CandlestickStrategyConfig>,
   spread = 0,
-  options?: { lots?: number; profitProtection?: BacktestProfitProtection; toSec?: number },
+  options?: { lots?: number; profitProtection?: BacktestProfitProtection; toSec?: number; maxStopLossPoints?: number },
 ): { trades: CandlestickBacktestTrade[]; report: CandlestickBacktestReport } {
   const config: CandlestickStrategyConfig = {
     ...defaultCandlestickStrategyConfig(strategyId),
@@ -117,6 +118,7 @@ export function runCandlestickStrategyBacktest(
     strategyId,
     symbol,
   };
+  const maxStop = options?.maxStopLossPoints;
   const pipSize = pipSvc.getPipSize(symbol, config.broker, config.pipSizeOverride);
   const trades: CandlestickBacktestTrade[] = [];
   const usedKeys = new Set<string>();
@@ -161,7 +163,9 @@ export function runCandlestickStrategyBacktest(
             side: payload.signalType,
             entryTime: bar.time,
             entryPrice: entryPx,
-            stopLoss: payload.stopLoss,
+            stopLoss: maxStop
+              ? applyGlobalMaxStopLoss(symbol, payload.signalType, entryPx, payload.stopLoss, maxStop)
+              : payload.stopLoss,
             takeProfit: payload.finalTakeProfit!,
             slBufferPips: payload.slBufferPips,
             selectedTpType: payload.selectedTpType,

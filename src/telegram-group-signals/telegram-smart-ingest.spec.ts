@@ -1,3 +1,4 @@
+jest.mock('../symbols/symbol-access.service', () => ({ SymbolAccessService: class {} }));
 jest.mock('@nestjs/common', () => ({
   Injectable: () => (target: unknown) => target,
   Logger: class { log = jest.fn(); debug = jest.fn(); },

@@ -1,4 +1,4 @@
-import { PriceBar, StrategyId, StrategyParams } from './strategy.types';
+import { isPdFvgStrategyId, PriceBar, StrategyId, StrategyParams } from './strategy.types';
 import { emaCrossBarSignal } from './ema-cross.strategy';
 import { evaluateMomentumSignal } from './momentum.strategy';
 import { rsiBarSignal } from './rsi-reversion.strategy';
@@ -42,7 +42,7 @@ import {
   resolveChartFibDrawing,
   scanBreakoutRetestFibSetups,
 } from './breakout-retest-fib.strategy';
-import { latestPdLevels, scanPdFvgFibVpSetups } from './pd-fvg-fib-vp.strategy';
+import { buildPdSweepFvgChartData } from './pd-sweep-fvg.chart';
 import { SmcBarSet } from './smc/smc.types';
 import { setupInBacktestRange } from './backtest-report';
 
@@ -85,7 +85,7 @@ function barSignal(strategyId: StrategyId, bars: PriceBar[], index: number, para
     return evaluateMomentumSignal({ referenceAsk: reference, ask: bars[index].close, movePercent });
   }
   if (strategyId === 'EMA_CROSS') return emaCrossBarSignal(bars, index, params);
-  if (strategyId === 'SMC_GOLD_PRO' || strategyId === 'SMC_GOLD_CHALLENGE' || strategyId === 'EMA_200_CROSS' || strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'SRR_SCALP' || strategyId === 'MSM_SCALP' || strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'SILVER_BULLET' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || strategyId === 'PDH_PDL_FVG_FIB' || strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP' || strategyId === 'GOLD_SCALP_H1' || strategyId === 'GOLD_SCALP_M5' || strategyId === 'RANGE_TRADING' || strategyId === 'MTF_TREND_FOLLOWING' || strategyId === 'SMART_SR_BREAKOUT') {
+  if (strategyId === 'SMC_GOLD_PRO' || strategyId === 'SMC_GOLD_CHALLENGE' || strategyId === 'EMA_200_CROSS' || strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'SRR_SCALP' || strategyId === 'MSM_SCALP' || strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'SILVER_BULLET' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || isPdFvgStrategyId(strategyId) || strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP' || strategyId === 'GOLD_SCALP_H1' || strategyId === 'GOLD_SCALP_M5' || strategyId === 'RANGE_TRADING' || strategyId === 'MTF_TREND_FOLLOWING' || strategyId === 'SMART_SR_BREAKOUT') {
     return 'HOLD';
   }
   return rsiBarSignal(bars, index, params);
@@ -114,6 +114,18 @@ export interface ChartTradeSetup {
   takeProfit3?: number;
 }
 
+/** Filled price/time rectangle (PDH–PDL range, FVG zones). */
+export interface ChartBox {
+  id: string;
+  fromTime: number;
+  toTime: number;
+  top: number;
+  bottom: number;
+  fill: string;
+  border: string;
+  label?: string;
+}
+
 export interface ChartDataPayload {
   symbol: string;
   timeframe: number;
@@ -133,6 +145,7 @@ export interface ChartDataPayload {
   signalNote?: string;
   showRsi?: boolean;
   fibDrawing?: ChartFibDrawing;
+  boxes?: ChartBox[];
   pnl: {
     totalTrades: number;
     wins: number;
@@ -250,7 +263,7 @@ export function buildChartData(input: {
   if (input.strategyId === 'BREAKOUT_RETEST_FIB') {
     return buildBreakoutRetestFibChartData(input);
   }
-  if (input.strategyId === 'PDH_PDL_FVG_FIB') {
+  if (isPdFvgStrategyId(input.strategyId)) {
     return buildPdFvgFibVpChartData({ ...input, d1Bars: input.d1Bars });
   }
   if (input.strategyId === 'RANGE_TRADING') {
@@ -1517,78 +1530,7 @@ function buildPdFvgFibVpChartData(input: {
   params: StrategyParams;
   d1Bars?: PriceBar[];
 }): ChartDataPayload {
-  const { symbol, timeframe, bars, params, d1Bars } = input;
-  const overlays: ChartDataPayload['overlays'] = [];
-  const pd = latestPdLevels(bars, d1Bars);
-  if (pd) {
-    pushLevel(overlays, 'pdh-level', 'PDH', '#ef9a9a', pd.fromTime, pd.toTime, pd.pdh, 2);
-    pushLevel(overlays, 'pdl-level', 'PDL', '#81c784', pd.fromTime, pd.toTime, pd.pdl, 2);
-  }
-  const setups = scanPdFvgFibVpSetups(bars, params, symbol, d1Bars);
-  const trades = unifiedChartTrades({ strategyId: input.strategyId, symbol, timeframe, bars, params, d1Bars });
-  const tradeByEntry = new Map(trades.map((trade) => [trade.entryTime, trade]));
-  const markers: ChartMarker[] = [];
-  const lastTime = bars.at(-1)?.time ?? 0;
-  setups.forEach((setup, index) => {
-    const trade = tradeByEntry.get(setup.entryTime);
-    const closed = Boolean(trade && trade.exitPrice !== trade.entryPrice);
-    const to = trade?.exitTime ?? lastTime;
-    const latest = index === setups.length - 1;
-    markers.push({
-      time: setup.entryTime,
-      position: setup.side === 'BUY' ? 'belowBar' : 'aboveBar',
-      shape: setup.side === 'BUY' ? 'arrowUp' : 'arrowDown',
-      text: setup.reentry ? (setup.side === 'BUY' ? 'Re Buy' : 'Re Sell') : setup.side === 'BUY' ? 'Buy' : 'Sell',
-      color: setup.side === 'BUY' ? '#78d7ae' : '#d59a8e',
-    });
-    pushLevel(overlays, `pdfvg-${index}-fvg-h`, latest ? 'FVG' : '', '#7eb6ff', setup.signalTime, to, setup.fvgUpper, 2);
-    pushLevel(overlays, `pdfvg-${index}-fvg-l`, latest ? 'FVG' : '', '#7eb6ff', setup.signalTime, to, setup.fvgLower, 2);
-    pushLevel(overlays, `pdfvg-${index}-entry`, latest ? 'Entry' : '', '#ffeb3b', setup.entryTime, to, setup.entryPrice);
-    pushLevel(overlays, `pdfvg-${index}-sl`, latest ? 'SL' : '', '#ef5350', setup.entryTime, to, setup.stopLoss, 2);
-    if (latest) {
-      pushLevel(overlays, `pdfvg-${index}-tp1`, 'TP 78.6%', '#26a69a', setup.entryTime, to, setup.takeProfit1);
-      pushLevel(overlays, `pdfvg-${index}-tp2`, 'TP 61.8%', '#42a5f5', setup.entryTime, to, setup.takeProfit2);
-      pushLevel(overlays, `pdfvg-${index}-tp3`, 'TP 50%', '#7e57c2', setup.entryTime, to, setup.takeProfit3);
-    }
-    if (closed && trade) {
-      markers.push({
-        time: trade.exitTime,
-        position: setup.side === 'BUY' ? 'aboveBar' : 'belowBar',
-        shape: 'circle',
-        text: trade.points >= 0 ? 'TP' : 'SL',
-        color: trade.points >= 0 ? '#66bb6a' : '#ef5350',
-      });
-    }
-  });
-  const wins = trades.filter((trade) => trade.points > 0).length;
-  const netPoints = trades.reduce((sum, trade) => sum + trade.points, 0);
-  const last = setups.at(-1);
-  return {
-    symbol,
-    timeframe,
-    strategyId: input.strategyId,
-    bars,
-    overlays,
-    rsi: [],
-    markers,
-    tradeSetups: setups.map((setup) => ({
-      time: setup.entryTime,
-      side: setup.side,
-      entry: setup.entryPrice,
-      stopLoss: setup.stopLoss,
-      takeProfit1: setup.takeProfit1,
-      takeProfit2: setup.takeProfit2,
-    })),
-    showRsi: false,
-    signalNote: last?.reason ?? 'M15 PDH/PDL zones + FVG retest. Fib TP; prior-day fixed-range VP filter. SL 10 pts.',
-    pnl: {
-      totalTrades: trades.length,
-      wins,
-      losses: trades.length - wins,
-      winRate: trades.length ? (wins / trades.length) * 100 : 0,
-      netPoints,
-    },
-  };
+  return buildPdSweepFvgChartData(input);
 }
 
 function buildSweepChartData(input: {

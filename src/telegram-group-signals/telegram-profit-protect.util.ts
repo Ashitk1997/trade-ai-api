@@ -10,6 +10,7 @@ import type { TelegramAccountProfitProtectSettings } from './telegram-profit-pro
 import type { TelegramAutoTradeAccountRow } from './schemas/telegram-user-link.schema';
 import type { TelegramSignalTradeExecution } from './schemas/telegram-ingested-signal.schema';
 import { normalizeTargetLadderSettings } from './telegram-target-ladder.util';
+import { normalizeReentrySlRows } from '../auto-trade/reentry-sl-by-symbol.util';
 import { normalizeLossGuard, type LossGuardSettings } from '../auto-trade/loss-guard.util';
 
 export const TG_PROFIT_PROTECT_DEFAULTS: TelegramAccountProfitProtectSettings = {
@@ -38,8 +39,10 @@ export function normalizeProfitProtectSettings(
   },
 ): TelegramAccountProfitProtectSettings {
   const lossGuard = normalizeLossGuard(raw?.lossGuard);
+  const rows = normalizeReentrySlRows(raw?.reEntrySlBySymbol);
+  const bySymbol = rows ? { reEntrySlBySymbol: rows } : {};
   if (!raw?.enabled) {
-    return { ...TG_PROFIT_PROTECT_DEFAULTS, enabled: false, lossGuard };
+    return { ...TG_PROFIT_PROTECT_DEFAULTS, ...bySymbol, enabled: false, lossGuard };
   }
   const bookPct = Math.min(99, Math.max(50, raw.bookPct ?? TG_PROFIT_PROTECT_DEFAULTS.bookPct));
   const bookVolumePct = Math.min(
@@ -77,6 +80,7 @@ export function normalizeProfitProtectSettings(
     untilTpOnly: raw.untilTpOnly !== false,
     oppositeFilter: raw.oppositeFilter !== false,
     ...normalizeTargetLadderSettings({ ...raw, lossGuard: undefined }, true),
+    ...bySymbol,
     lossGuard,
   };
 }

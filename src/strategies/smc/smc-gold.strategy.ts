@@ -1,3 +1,4 @@
+import { MT5_TF } from '../mt5-timeframes';
 import { PriceBar, StrategyParams } from '../strategy.types';
 import {
   completedBars,
@@ -127,7 +128,7 @@ export async function resolveSmcBacktestBars(
   if (timeframe === SMC_TF.M15) return smcBars.m15;
   if (timeframe === SMC_TF.H1) return smcBars.h1;
   if (timeframe === SMC_TF.H4) return smcBars.h4;
-  if (timeframe === 16390) return load(16390);
+  if (timeframe === MT5_TF.D1) return load(MT5_TF.D1);
   return smcBars.m15;
 }
 

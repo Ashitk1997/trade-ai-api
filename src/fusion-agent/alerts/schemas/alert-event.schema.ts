@@ -9,6 +9,10 @@ export class AlertEvent {
   @Prop({ index: true }) timeframe: string;
   @Prop({ required: true }) decision: string;
   @Prop({ required: true, index: true }) dedupeKey: string;
+  /** Score left this side (WAIT or opposite). Back after a full candle = a new alert; sooner = same signal. */
+  @Prop() signalEndedAt?: Date;
+  /** Replaced by a newer alert of the same symbol + timeframe + side; kept as history under its own dedupeKey. */
+  @Prop() archivedAt?: Date;
   @Prop({ required: true }) finalScore: number;
   @Prop() technicalScore: number;
   @Prop() newsScore: number;

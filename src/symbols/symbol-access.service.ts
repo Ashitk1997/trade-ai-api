@@ -88,6 +88,15 @@ export class SymbolAccessService {
     return symbolBlockReason(symbol, list, await this.userDisabled(userId));
   }
 
+  /**
+   * Test for "may this user see alerts and news of this symbol": false only for symbols switched off by the
+   * owner or the user. Unlisted symbols pass, as for trades. Never use it to hide updates of open trades.
+   */
+  async visibleTo(userId: string): Promise<(symbol: string) => boolean> {
+    const [list, disabled] = await Promise.all([this.ownerList(), this.userDisabled(userId)]);
+    return (symbol) => symbolBlockReason(symbol, list, disabled) === null;
+  }
+
   /** Throws 409 when a new trade on this symbol is not allowed for this user. */
   async assertTradeAllowed(userId: string, symbol: string): Promise<void> {
     const reason = await this.blockReason(userId, symbol);

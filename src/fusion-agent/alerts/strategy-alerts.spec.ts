@@ -50,6 +50,7 @@ describe('strategy alert names', () => {
     const alertModel = {
       findOne: () => ({ select: () => ({ lean: async () => null }) }),
       create: async () => ({ _id: 'alert-id' }),
+      updateMany: async () => undefined,
     };
     const fusion = {
       evaluateMarket: async () => ({
@@ -58,14 +59,14 @@ describe('strategy alert names', () => {
         bias: { bias: 'BULLISH', marketPulse: 'Bullish' },
       }),
     };
-    const settings = { getOrCreate: async () => ({ pushEnabled: true, telegramEnabled: false }) };
+    const settings = { getOrCreate: async () => ({ pushEnabled: true, telegramEnabled: false }), symbolView: async () => ({ visible: () => true, enabled: [] }) };
     const service = new AlertsService(
       alertModel as never,
       fusion as never,
       {} as never,
       settings as never,
       { notifyOwner } as never,
-      {} as never,
+      { get: () => undefined } as never,
       {} as never,
       { maybeExecuteNewAlert: jest.fn() } as never,
     );

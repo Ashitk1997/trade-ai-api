@@ -149,6 +149,28 @@ describe('TelegramProfitProtectMonitor loss guard', () => {
     expect(placeOrder).toHaveBeenCalledTimes(1);
   });
 
+  it('AI re-entry uses the SL points set for the symbol, measured from the fill', async () => {
+    const pp = link.autoTradeAccounts[0].profitProtect as Record<string, any>;
+    const before = { ...pp.lossGuard };
+    Object.assign(pp.lossGuard, { aiReentry: true, aiReentrySlPoints: 5 });
+    pp.reEntrySlBySymbol = [{ symbol: 'BTCUSD', points: 50 }, { symbol: 'XAUUSD', points: 3 }];
+    (monitor as unknown as { directions: unknown }).directions = { latestScore: async () => 8 };
+    try {
+      bid = 3996;
+      await step();
+      at(12);
+      bid = 3993;
+      await step();
+      bid = 3994.5; // bounced 1.5 off the low, Fusion agrees
+      await step();
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+      expect(exec).toMatchObject({ lossGuardAi: true, entryPrice: 3994.8, currentStopLoss: 3991.8 });
+    } finally {
+      pp.lossGuard = before;
+      delete pp.reEntrySlBySymbol;
+    }
+  });
+
   it('a dip back to the level restarts the re-entry wait', async () => {
     bid = 3996;
     await step();

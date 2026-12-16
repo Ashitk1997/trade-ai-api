@@ -2,7 +2,7 @@ import { processHasRole } from '../modules/platform/process-roles';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
-import { istCalendarDate } from '../strategies/strategy-ist-calendar.util';
+import { istToday } from '../strategies/strategy-ist-calendar.util';
 import { CandlestickDailyReportService } from './candlestick-daily-report.service';
 import { CandlestickStrategiesService } from './candlestick-strategies.service';
 import { CandlestickStrategyConfigRecord } from './schemas/candlestick-strategy-config.schema';
@@ -52,7 +52,7 @@ export class CandlestickStrategiesScheduler implements OnModuleInit, OnModuleDes
     const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
     const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
     if (hour !== 23 || minute < 5 || minute > 6) return;
-    const day = istCalendarDate(Date.now());
+    const day = istToday();
     if (this.lastReportDay === day) return;
     this.lastReportDay = day;
     await this.runDailyReports();

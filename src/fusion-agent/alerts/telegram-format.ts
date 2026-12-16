@@ -45,10 +45,19 @@ export function formatMarketBiasTelegram(bias: MarketBiasSummary): string {
           .join(' · ')
       : '';
 
+  const activeLine = (side: 'BUY' | 'SELL') => {
+    const rows = (bias.activeSignals ?? []).filter((r) => r.side === side);
+    return rows.length
+      ? `${side === 'BUY' ? '🟢' : '🔴'} ${side} चालू: ${rows.map((r) => `${r.symbol} ${r.timeframe} (${r.finalScore.toFixed(1)})`).join(', ')}`
+      : '';
+  };
+
   return [
     `${emoji}  FUSION MARKET GUIDE${lean}`,
     BAR,
     `BUY ${bias.buyCount} · SELL ${bias.sellCount} · WAIT ${bias.waitCount} (alert needs ±${bias.minScoreForAlert})`,
+    activeLine('BUY'),
+    activeLine('SELL'),
     bias.label_mr,
     '',
     `📌 काय करावे: ${bias.action_mr}`,

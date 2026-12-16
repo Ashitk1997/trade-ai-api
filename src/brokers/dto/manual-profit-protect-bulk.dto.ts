@@ -12,6 +12,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { ReentrySlRowDto } from '../../auto-trade/dto/reentry-sl-row.dto';
 import { LossGuardDto } from '../../auto-trade/dto/loss-guard.dto';
 
 export class ManualProfitProtectSettingsDto {
@@ -74,6 +75,14 @@ export class ManualProfitProtectSettingsDto {
   @IsNumber()
   @Min(0.01)
   reEntrySlPoints?: number;
+
+  /** Re-entry SL per symbol. Not sent = keep the stored list; [] = clear it. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @ValidateNested({ each: true })
+  @Type(() => ReentrySlRowDto)
+  reEntrySlBySymbol?: ReentrySlRowDto[];
 
   @IsOptional()
   @IsInt()

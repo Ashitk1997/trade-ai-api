@@ -17,13 +17,14 @@ import {
   shouldTgFullCloseFromPeak,
   tgOppositeMove,
   tgReEntryReady,
-  tgReEntryStopLoss,
   updateExecPeak,
 } from '../telegram-group-signals/telegram-profit-protect.util';
 import type { TelegramAccountProfitProtectSettings } from '../telegram-group-signals/telegram-profit-protect.types';
 import type { TelegramSignalTradeExecution } from '../telegram-group-signals/schemas/telegram-ingested-signal.schema';
 import { partialCloseVolume } from '../auto-trade/profit-protect.util';
-import { roundPrice } from '../auto-trade/auto-trade-risk.util';
+import { reentrySlPointsFor } from '../auto-trade/reentry-sl-by-symbol.util';
+import { MetaRpcUnknownOutcomeError } from './metarpc.types';
+import { placeReentryOrder, reentryStopProblem, type ReentryResult } from './reentry-stop.util';
 import { targetLevelHit } from '../telegram-group-signals/tg-exit-classify.util';
 import {
   lossGuardDistance,
@@ -63,6 +64,25 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
     } catch {
       // Notifications are optional here.
     }
+  }
+
+  /** One message per trade: the check runs every second while the re-entry waits. */
+  private notifyReentryBlocked(ownerId: string, accountId: string, watch: { symbol: string; ticket: number }, reason: string) {
+    this.notify(ownerId, {
+      title: `${watch.symbol} re-entry waiting`,
+      body: reason,
+      kind: 'warn',
+      dedupKey: `re:manual:blocked:${accountId}:${watch.ticket}`,
+    });
+  }
+
+  /** True (and the owner is told) when a placed re-entry has no stop loss. */
+  private notifyStopProblem(ownerId: string, symbol: string, placed: Extract<ReentryResult, { status: 'placed' }>): boolean {
+    const problem = reentryStopProblem(placed.stop);
+    if (!problem) return false;
+    this.logger.warn(`Manual re-entry ${symbol} #${placed.ticket}: ${problem}`);
+    this.notify(ownerId, { title: `${symbol} re-entry problem`, body: problem, kind: 'warn', dedupKey: `re:manual:stop:${placed.ticket}` });
+    return true;
   }
 
   /** Owner's fresh Fusion score for the symbol (AI re-entry), or null. Resolved lazily like notifications. */
@@ -167,7 +187,9 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
           .find({ ownerId: account.ownerId, accountId: account._id, profitProtectPhase: 'WATCH_LOSS_REENTRY' })
           .exec();
         for (const watch of waiting) {
-          await this.runLossGuardWait(ownerId, accountId, settings.lossGuard, watch);
+          const lossGuard = settings.lossGuard
+            && { ...settings.lossGuard, aiReentrySlPoints: reentrySlPointsFor(settings.reEntrySlBySymbol, watch.symbol, settings.lossGuard.aiReentrySlPoints) };
+          await this.runLossGuardWait(ownerId, accountId, lossGuard, watch);
         }
 
         // Sweep rows whose ticket closed. Keep loss-guard waits, and give a fresh loss-guard re-entry
@@ -263,18 +285,24 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
       }
       if (!tgReEntryReady(direction, mark, exec.reEntryPivotPrice)) return;
       try {
-        const sl = roundPrice(symbol, tgReEntryStopLoss(direction, mark, settings.reEntrySlPoints));
         const reVol = resolveTgReEntryVolume(settings, openVolume, exec.profitProtectLastBookVolume);
-        const placed = await this.brokers.placeOrder(ownerId, accountId, {
+        const placed = await placeReentryOrder(this.brokers, ownerId, accountId, {
           symbol,
-          orderType: direction === 'BUY' ? 'MARKET_BUY' : 'MARKET_SELL',
           side: direction,
           volume: reVol,
-          stopLoss: sl,
+          stop: { points: reentrySlPointsFor(settings.reEntrySlBySymbol, symbol, settings.reEntrySlPoints) },
           takeProfit,
         });
-        const ticket = placed.execution.order;
-        if (ticket == null) return;
+        if (placed.status === 'blocked') {
+          this.notifyReentryBlocked(ownerId, accountId, watch, placed.reason);
+          return;
+        }
+        const { ticket, entryPrice, stopLoss: sl } = placed;
+        if (this.notifyStopProblem(ownerId, symbol, placed)) {
+          watch.profitProtectPhase = 'COMPLETE';
+          await watch.save();
+          return;
+        }
         await this.watches.deleteOne({ _id: watch._id }).exec();
         await this.watches.create({
           ownerId: watch.ownerId,
@@ -282,17 +310,22 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
           ticket,
           symbol,
           side: direction,
-          entryPrice: mark,
+          entryPrice,
           stopLoss: sl,
           takeProfit,
           profitProtectPhase: 'ACTIVE',
           profitProtectCycles: (exec.profitProtectCycles ?? 0) + 1,
           initialOpenVolume: reVol,
-          maxFavorablePrice: mark,
+          maxFavorablePrice: entryPrice,
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         this.logger.warn(`Manual PP re-entry failed: ${msg.slice(0, 100)}`);
+        if (error instanceof MetaRpcUnknownOutcomeError) {
+          // The order may exist at the broker: sending it again could double the trade.
+          watch.profitProtectPhase = 'COMPLETE';
+          await watch.save();
+        }
       }
       return;
     }
@@ -530,19 +563,24 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
     const cycles = (watch.lossGuardCycles ?? 0) + 1;
     // AI re-entry: its own SL (aiReentrySlPoints away). Otherwise the original SL.
     const ai = decision.ai;
-    const reStopLoss = decision.ai ? decision.stopLoss : watch.lossGuardStopLoss;
     try {
-      const placed = await this.brokers.placeOrder(ownerId, accountId, {
+      const placed = await placeReentryOrder(this.brokers, ownerId, accountId, {
         symbol: watch.symbol,
-        orderType: direction === 'BUY' ? 'MARKET_BUY' : 'MARKET_SELL',
         side: direction,
         volume,
-        stopLoss: reStopLoss,
+        stop: ai ? { points: settings.aiReentrySlPoints } : { price: watch.lossGuardStopLoss },
         takeProfit: watch.lossGuardTakeProfit,
         comment: LOSS_GUARD_COMMENT,
       });
-      const ticket = placed.execution.order;
-      if (ticket == null) throw new Error('broker returned no ticket');
+      if (placed.status === 'blocked') {
+        this.notifyReentryBlocked(ownerId, accountId, watch, placed.reason);
+        return;
+      }
+      const { ticket, entryPrice, stopLoss: reStopLoss } = placed;
+      if (this.notifyStopProblem(ownerId, watch.symbol, placed)) {
+        await end('re-entry without SL');
+        return;
+      }
       await this.watches.deleteOne({ _id: watch._id }).exec();
       await this.watches.create({
         ownerId: watch.ownerId,
@@ -550,14 +588,14 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
         ticket,
         symbol: watch.symbol,
         side: direction,
-        entryPrice: mark,
+        entryPrice,
         stopLoss: reStopLoss,
         takeProfit: watch.lossGuardTakeProfit,
         profitProtectPhase: 'ACTIVE',
         profitProtectCycles: 0,
         lossGuardAi: ai,
         initialOpenVolume: volume,
-        maxFavorablePrice: mark,
+        maxFavorablePrice: entryPrice,
         lossGuardExitPrice: watch.lossGuardExitPrice,
         lossGuardStopLoss: watch.lossGuardStopLoss,
         lossGuardTakeProfit: watch.lossGuardTakeProfit,
@@ -568,12 +606,12 @@ export class ManualProfitProtectMonitor implements OnModuleInit, OnModuleDestroy
       this.notify(ownerId, {
         title: `Loss guard · ${watch.symbol} ${direction} ${ai ? 'AI ' : ''}re-entry`,
         body: decision.ai
-          ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: ${volume} lots at ${mark}, SL ${reStopLoss}. Re-entry #${cycles}.`
+          ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: ${volume} lots at ${entryPrice}, SL ${reStopLoss}. Re-entry #${cycles}.`
           : `Back past ${watch.lossGuardReentryLevel ?? watch.lossGuardExitPrice}: ${volume} lots, SL ${reStopLoss}. Re-entry #${cycles}.`,
         kind: 'success',
         dedupKey: `lg:manual:re:${accountId}:${ticket}`,
       });
-      this.logger.log(`Manual loss guard re-entry ${watch.symbol} ${direction} #${ticket} (cycle ${cycles})`);
+      this.logger.log(`Manual loss guard re-entry ${watch.symbol} ${direction} #${ticket} (cycle ${cycles}) entry ${entryPrice} SL ${reStopLoss} (${placed.stop.status})`);
     } catch (error) {
       // The order may or may not exist at the broker: never retry blindly.
       const msg = error instanceof Error ? error.message : String(error);

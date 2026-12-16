@@ -38,6 +38,8 @@ describe('auto-trade loss guard', () => {
   let closePosition: jest.Mock;
   let placeSmcOrder: jest.Mock;
   let recordClose: jest.Mock;
+  let modifyOrder: jest.Mock;
+  let live: { ticket: number; priceOpen: number; stopLoss: number; volume: number };
   const plan: ManagedTradePlan = {
     ticket: 111,
     side: 'BUY',
@@ -55,13 +57,16 @@ describe('auto-trade loss guard', () => {
     at(0);
     closePosition = jest.fn(async () => undefined);
     recordClose = jest.fn(async () => undefined);
+    live = { ticket: 222, priceOpen: 3998.3, stopLoss: 3990, volume: 0.1 };
+    modifyOrder = jest.fn(async (_o: string, _a: string, i: { stopLoss: number }) => { live.stopLoss = i.stopLoss; });
     placeSmcOrder = jest.fn(async (s: Record<string, any>) => {
       s.lastOrderTicket = 222;
       return { ok: true, fill: 3998.3, ticket: 222 };
     });
     const instance = Object.create(AutoTradeService.prototype) as Record<string, unknown>;
     Object.assign(instance, {
-      brokerAccounts: { closePosition },
+      brokerAccounts: { closePosition, modifyOrder, listOpenPositions: async () => ({ positions: [{ ...live }] }) },
+      syncBrokerStops: jest.fn(),
       journal: { recordClose },
       pushNotify: { notifyOwner: jest.fn() },
       syncRangeTradeClose: jest.fn(),
@@ -121,6 +126,25 @@ describe('auto-trade loss guard', () => {
     expect(await svc.tryReentry(session, {}, 3990.3, 3990, {})).toBe(false);
     expect(session.reentryWatch).toBeUndefined();
     expect(placeSmcOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('profit-protect re-entry: SL is the set distance from the real fill, and waits when the spread is too wide', async () => {
+    const watch = {
+      side: 'BUY', entryPrice: 4010, symbol: 'XAUUSD', stopLoss: 4005, source: 'profit_protect',
+      takeProfit: 4030, takeProfit1: 4015, takeProfit2: 4020, takeProfit3: 4030,
+    };
+    session.reentryWatch = watch;
+    expect(await svc.tryReentry(session, {}, 4010, 4007, {})).toBe(false); // spread 3, SL 5
+    expect(placeSmcOrder).not.toHaveBeenCalled();
+    expect(session.reentryWatch).toBe(watch);
+
+    live = { ticket: 222, priceOpen: 4010.3, stopLoss: 4004.9, volume: 0.1 }; // asked 4009.9, filled 4010.3
+    const reentry = svc.tryReentry(session, {}, 4009.9, 4009.6, {});
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(await reentry).toBe(true);
+    expect(placeSmcOrder.mock.calls[0].slice(1, 4)).toEqual(['BUY', 4009.9, 4004.9]);
+    expect(live.stopLoss).toBe(4005.3);
+    expect(session.managedTradePlans.find((p: ManagedTradePlan) => p.ticket === 222)).toMatchObject({ entryPrice: 4010.3, stopLoss: 4005.3 });
   });
 
   it('does not exit when the broker SL is already at the level or better', async () => {

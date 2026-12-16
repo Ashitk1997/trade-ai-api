@@ -5,6 +5,7 @@ import { StrategyId, STRATEGY_IDS } from '../strategies/strategy.types';
 import { ManagedTradePlan } from './auto-trade-trailing.util';
 import type { PyramidSetup } from './auto-trade-pyramid.util';
 import { TelegramWatchEntry } from './telegram-watch.types';
+import type { PdLimitOrderRecord } from '../liquidity-sweep-fvg/pd-limit-orders';
 
 export type AutoTradeDocument = HydratedDocument<AutoTradeSession>;
 export type AutoTradeSignal = 'BUY' | 'SELL' | 'HOLD';
@@ -51,7 +52,7 @@ export class AutoTradeSession {
   @Prop({ type: SchemaTypes.Mixed })
   telegramStrategyParams?: Record<string, number>;
 
-  /** Minutes (1, 5, 15, …) or MT5 bar enums (H1=16385, H4=16388, D1=16390). */
+  /** Minutes (1, 5, 15, …) or MT5 bar enums (H1=16385, H4=16388, D1=16408). */
   @Prop({ min: 1, max: 200_000, default: 5 })
   timeframe!: number;
 
@@ -360,6 +361,14 @@ export class AutoTradeSession {
     default: [],
   })
   activityLog!: AutoTradeLogEntry[];
+
+  /** PDH_PDL_FVG_FIB logic version the session was last saved with (older sessions are disabled once for review). */
+  @Prop({ min: 0, max: 1000 })
+  pdLogicVersion?: number;
+
+  /** PDH_PDL_FVG_FIB broker/paper limit orders (latest 50). */
+  @Prop({ type: SchemaTypes.Mixed, default: [] })
+  pdLimitOrders!: PdLimitOrderRecord[];
 }
 
 export const AutoTradeSessionSchema = SchemaFactory.createForClass(AutoTradeSession);

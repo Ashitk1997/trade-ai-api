@@ -1,3 +1,4 @@
+import { MT5_TF } from '../mt5-timeframes';
 import { PriceBar } from '../strategy.types';
 
 export const XAUUSD_MRPC_TF = {
@@ -6,7 +7,7 @@ export const XAUUSD_MRPC_TF = {
   M15: 15,
   H1: 16385,
   H4: 16388,
-  D1: 16390,
+  D1: MT5_TF.D1,
 } as const;
 
 export const XAUUSD_MRPC_PERIOD_SEC = {

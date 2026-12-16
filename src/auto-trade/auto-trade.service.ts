@@ -1,3 +1,4 @@
+import { enforceReentryStop, planReentryStop, reentryStopProblem, type EnforcedStop, type ReentryStop } from '../brokers/reentry-stop.util';
 import {
   BadRequestException,
   ConflictException,
@@ -35,11 +36,13 @@ import { loadGoldScalpBarSet } from '../strategies/gold-scalping.strategy';
 import { loadMtfTrendBarSet, MTF_LIVE_MAX_M5_BARS } from '../strategies/mtf-trend-following.strategy';
 import { evaluateLiveSignal } from '../strategies/strategy-runner';
 import { loadPdFvgFibVpBarSet } from '../strategies/pd-fvg-fib-vp.strategy';
+import { PD_SWEEP_FVG_LOGIC_VERSION } from '../liquidity-sweep-fvg/pd-limit-orders';
+import { runPdLimitCycle } from '../liquidity-sweep-fvg/pd-limit-order.runner';
 import { loadSweepBarSet } from '../strategies/liquidity-sweep.strategy';
 import { loadSmcBarSet } from '../strategies/smc/smc-gold.strategy';
 import { isSmcGoldStrategy } from '../strategies/smc/smc-strategy.util';
 import { isFxSpotSessionOpen, istCalendarDate } from '../strategies/strategy-ist-calendar.util';
-import { isStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, utcDayKey } from '../strategies/strategy.types';
+import { isPdFvgStrategyId, isStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, utcDayKey } from '../strategies/strategy.types';
 import { AutoTradeBrokerSyncService } from './auto-trade-broker-sync.service';
 import { BillingService } from '../billing/billing.service';
 import { PushNotificationService } from '../notifications/push-notification.service';
@@ -629,6 +632,7 @@ export class AutoTradeService {
           strategyId: tradeStrategyId,
           strategyParams: tradeParams,
           timeframe: tradeTimeframe,
+          ...(tradeStrategyId === 'PDH_PDL_FVG_FIB' ? { pdLogicVersion: PD_SWEEP_FVG_LOGIC_VERSION } : {}),
           telegramStrategyId: tradeStrategyId,
           telegramWatchStrategies: telegramWatchStrategies,
           movePercent,
@@ -809,6 +813,44 @@ export class AutoTradeService {
   }
 
   /** Clears Gold Scalp paper-reentry leftovers that caused repeat "symbol specification" errors. */
+  /**
+   * PDH_PDL_FVG_FIB now runs the "PDH/PDL Liquidity Sweep + FVG" logic with broker limit orders. Sessions
+   * saved with the old logic are disabled once (and reset to the new defaults) so the owner reviews the
+   * backtest before trading it. Saving the session again marks it with the current version.
+   */
+  async migratePdSweepFvgSessions() {
+    const rows = await this.sessions.find({
+      strategyId: 'PDH_PDL_FVG_FIB',
+      pdLogicVersion: { $ne: PD_SWEEP_FVG_LOGIC_VERSION },
+    }).exec();
+    for (const session of rows) {
+      if (session.pdLogicVersion === 2 || session.pdLogicVersion === 3) {
+        // v3/v4 (break-even, min FVG 1 pt, Fib TP1–TP3): same strategy, so the session keeps running with the new defaults.
+        const params = { ...(session.strategyParams ?? {}) } as Record<string, number>;
+        if (!params.minFvgPoints) params.minFvgPoints = 1;
+        if (params.takeProfitR === 3) params.takeProfitR = 0;
+        session.strategyParams = mergeStrategyParams('PDH_PDL_FVG_FIB', params);
+        session.markModified('strategyParams');
+        session.pdLogicVersion = PD_SWEEP_FVG_LOGIC_VERSION;
+        this.appendLog(session, 'INFO', 'Strategy updated: TP1–TP4 = Fib retracement 0.786/0.618/0.5/0.382 (0 = PDH/PDL, 1 = entry), exit TP2, SL to entry at +1R, min FVG 1 pt.');
+        await this.saveSession(session);
+        continue;
+      }
+      const wasEnabled = session.enabled;
+      session.enabled = false;
+      session.pdLogicVersion = PD_SWEEP_FVG_LOGIC_VERSION;
+      session.strategyParams = mergeStrategyParams('PDH_PDL_FVG_FIB', {});
+      session.timeframe = 15;
+      this.appendLog(
+        session,
+        wasEnabled ? 'STOP' : 'INFO',
+        'Strategy changed to "PDH/PDL Liquidity Sweep + FVG" (limit orders, SL max 10 pts). Run a backtest, then enable it again.',
+      );
+      await this.saveSession(session);
+    }
+    if (rows.length) this.logger.log(`pd_sweep_fvg_migration sessions=${rows.length} upgraded to v${PD_SWEEP_FVG_LOGIC_VERSION}`);
+  }
+
   async repairStaleSessions() {
     const result = await this.sessions.updateMany(
       {
@@ -1192,7 +1234,7 @@ export class AutoTradeService {
         mtfTrendBars,
         sweepTimeframe: chartTf,
       });
-    } else if (strategyId === 'PDH_PDL_FVG_FIB') {
+    } else if (isPdFvgStrategyId(strategyId)) {
       const pdBars = await loadPdFvgFibVpBarSet((barTf, maxBars) => this.connections.priceHistory(
         account.platform,
         account.terminalId!,
@@ -1390,6 +1432,54 @@ export class AutoTradeService {
     }
   }
 
+  /** PDH/PDL Sweep + FVG: broker LIMIT orders (or paper simulation); filled trades close by broker SL/TP. */
+  private async runPdSweepFvgSession(
+    session: AutoTradeDocument,
+    account: BrokerAccountDocument,
+    tick: { bid: number; ask: number },
+  ): Promise<void> {
+    const params = mergeLiveStrategyParams(session.strategyId ?? 'PDH_PDL_FVG_FIB', session, session.strategyParams ?? {}) as Record<string, number>;
+    const result = await runPdLimitCycle(
+      { brokerAccounts: this.brokerAccounts, connections: this.connections },
+      {
+        ownerId: String(session.ownerId),
+        accountId: String(session.accountId),
+        symbol: session.symbol,
+        volume: session.volume,
+        params,
+        records: (session.pdLimitOrders ?? []) as never,
+        account,
+        tick,
+        // On trial: no orders on real-money accounts.
+        demoOnly: session.strategyId === 'PDH_PDL_BREAKOUT_FVG',
+        persist: async (records) => {
+          session.pdLimitOrders = records;
+          session.markModified('pdLimitOrders');
+          await this.saveSession(session);
+        },
+        log: (kind, message) => {
+          if (session.activityLog?.[0]?.message === message.slice(0, 280)) return;
+          this.appendLog(session, kind, message);
+        },
+      },
+    );
+    session.pdLimitOrders = result.records;
+    session.markModified('pdLimitOrders');
+    const active = result.records.filter((row) => row.status === 'PENDING');
+    session.lastSignal = active.length ? active[active.length - 1].side : 'HOLD';
+    session.lastSignalAt = new Date();
+    if (result.records.some((row) => row.status === 'PENDING' && row.mode === 'LIVE')) {
+      session.lastEntryAt = new Date();
+    }
+    session.lastError = undefined;
+    this.appendLogOnce(session, result.note);
+  }
+
+  private appendLogOnce(session: AutoTradeDocument, message: string) {
+    if (session.activityLog?.[0]?.message === message.slice(0, 280)) return;
+    this.appendLog(session, 'INFO', message);
+  }
+
   private async saveSession(session: AutoTradeDocument): Promise<void> {
     try {
       await session.save();
@@ -1487,6 +1577,12 @@ export class AutoTradeService {
       let tick = await this.resolveSessionTick(session, account);
       session.lastBid = tick.bid;
       session.lastAsk = tick.ask;
+
+      if (session.enabled && isPdFvgStrategyId(tradeStrategyId)) {
+        await this.runPdSweepFvgSession(session, account, tick);
+        await this.saveSession(session);
+        return;
+      }
 
       let evaluation: LiveSignalEvaluation | undefined;
 
@@ -2146,7 +2242,7 @@ export class AutoTradeService {
         || session.strategyId === 'VOLATILITY_BREAKOUT'
         || session.strategyId === 'XAUUSD_SESSION_BREAKOUT'
         || session.strategyId === 'BREAKOUT_RETEST_FIB'
-        || session.strategyId === 'PDH_PDL_FVG_FIB'
+        || isPdFvgStrategyId(session.strategyId)
         || isGoldScalpStrategyId(session.strategyId)
         || isXauusdMrpcStrategyId(session.strategyId)
         || session.strategyId === 'RANGE_TRADING'
@@ -2897,8 +2993,13 @@ export class AutoTradeService {
       }
       return false;
     }
-    // AI re-entry: its own SL (aiReentrySlPoints away). Otherwise the original SL.
-    const reStopLoss = decision.ai ? decision.stopLoss : lg.stopLoss;
+    // AI re-entry: its own SL (aiReentrySlPoints from the fill). Otherwise the original SL.
+    const stop: ReentryStop = decision.ai ? { points: settings.aiReentrySlPoints } : { price: lg.stopLoss };
+    const planned = planReentryStop(session.symbol, watch.side, { bid, ask }, stop);
+    if ('blocked' in planned) {
+      this.logReentryBlocked(session, planned.blocked);
+      return false;
+    }
     const backPast = lg.reentryLevel ?? lg.exitPrice;
 
     const marketPrice = watch.side === 'BUY' ? ask : bid;
@@ -2909,7 +3010,7 @@ export class AutoTradeService {
       session,
       watch.side,
       marketPrice,
-      reStopLoss,
+      planned.stopLoss,
       dbOnly ? undefined : watch.takeProfit,
       dbOnly,
       { logLabel: decision.ai ? 'Loss guard AI re-entry' : 'Loss guard re-entry' },
@@ -2918,6 +3019,10 @@ export class AutoTradeService {
       this.appendLog(session, 'ERROR', 'Loss guard re-entry was not confirmed; the loss guard stopped for this trade. Check MT5 positions.');
       return false;
     }
+    const enforced = await this.enforceSessionReentryStop(session, session.lastOrderTicket, watch.side, stop, dbOnly ? undefined : watch.takeProfit);
+    if (enforced.status === 'closed') return false;
+    const reStopLoss = enforced.stopLoss ?? planned.stopLoss;
+    const entryPrice = enforced.entryPrice ?? placed.fill ?? marketPrice;
     const cycles = lg.cycles + 1;
     const tp1 = watch.takeProfit1 ?? watch.takeProfit ?? marketPrice;
     const tp2 = watch.takeProfit2 ?? watch.takeProfit ?? tp1;
@@ -2925,7 +3030,7 @@ export class AutoTradeService {
       ...createStructuralManagedTradePlan({
         ticket: session.lastOrderTicket,
         side: watch.side,
-        entryPrice: placed.fill ?? marketPrice,
+        entryPrice,
         stopLoss: reStopLoss,
         takeProfit1: tp1,
         takeProfit2: tp2,
@@ -2948,7 +3053,7 @@ export class AutoTradeService {
     this.pushNotify.notifyOwner(String(session.ownerId), {
       title: `Loss guard · ${session.symbol} ${watch.side} ${decision.ai ? 'AI ' : ''}re-entry`,
       body: decision.ai
-        ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: entry ${placed.fill ?? marketPrice}, SL ${reStopLoss}. Re-entry #${cycles}.`
+        ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: entry ${entryPrice}, SL ${reStopLoss}. Re-entry #${cycles}.`
         : `Back past ${backPast}: SL ${reStopLoss}. Re-entry #${cycles}.`,
       kind: 'success',
       source: 'auto-trade',
@@ -2956,6 +3061,51 @@ export class AutoTradeService {
       dedupKey: `lg:auto:re:${String(session._id)}:${session.lastOrderTicket}`,
     });
     return true;
+  }
+
+  /** Logged once while the same reason holds: the check runs on every tick. */
+  private logReentryBlocked(session: AutoTradeDocument, reason: string): void {
+    // Numbers change with the spread; compare the text without them.
+    const shape = (text?: string) => text?.replace(/[\d.]+/g, '#');
+    if (shape(session.lastError) === shape(reason)) return;
+    session.lastError = reason;
+    this.appendLog(session, 'INFO', `Re-entry waiting: ${reason}`);
+  }
+
+  /** Makes sure the broker holds the re-entry SL; a trade left without any SL is closed and dropped. */
+  private async enforceSessionReentryStop(
+    session: AutoTradeDocument,
+    ticket: number,
+    side: 'BUY' | 'SELL',
+    stop: ReentryStop,
+    takeProfit?: number,
+  ): Promise<EnforcedStop> {
+    const enforced = await enforceReentryStop(this.brokerAccounts, String(session.ownerId), String(session.accountId), {
+      ticket, symbol: session.symbol, side, stop, takeProfit,
+    });
+    const problem = reentryStopProblem(enforced);
+    if (problem) {
+      session.lastError = problem;
+      this.appendLog(session, 'ERROR', `${problem} Ticket ${ticket}.`);
+      this.pushNotify.notifyOwner(String(session.ownerId), {
+        title: `${session.symbol} re-entry problem`,
+        body: problem,
+        kind: 'warn',
+        source: 'auto-trade',
+        href: '/auto-trade',
+        dedupKey: `re:auto:stop:${String(session._id)}:${ticket}`,
+      });
+      if (enforced.status === 'closed') {
+        session.managedTickets = (session.managedTickets ?? []).filter((t) => t !== ticket);
+      }
+    } else {
+      this.appendLog(
+        session,
+        'INFO',
+        `Re-entry ticket ${ticket}: entry ${enforced.entryPrice ?? '?'}, SL on broker ${enforced.stopLoss ?? 'not read'} (${enforced.status}).`,
+      );
+    }
+    return enforced;
   }
 
   private async tryReentry(
@@ -2995,6 +3145,17 @@ export class AutoTradeService {
         takeProfit2: watch.takeProfit2,
         takeProfit3: watch.takeProfit3,
       });
+      // Profit-protect re-entry: the SL is a distance from the fill, checked on the broker after the order.
+      const reentryPoints = profitReentry ? Math.abs(watch.entryPrice - watch.stopLoss) : 0;
+      const reentryStop: ReentryStop | undefined = reentryPoints > 0 ? { points: reentryPoints } : undefined;
+      if (reentryStop) {
+        const planned = planReentryStop(session.symbol, watch.side, { bid, ask }, reentryStop);
+        if ('blocked' in planned) {
+          this.logReentryBlocked(session, planned.blocked);
+          return false;
+        }
+        anchored.stopLoss = planned.stopLoss;
+      }
       const placed = await this.placeSmcOrder(
         session,
         watch.side,
@@ -3003,11 +3164,23 @@ export class AutoTradeService {
         dbOnly ? undefined : (anchored.takeProfit ?? watch.takeProfit),
         dbOnly,
       );
+      let reentryEntry = marketPrice;
+      if (reentryStop && placed.ok && session.lastOrderTicket) {
+        const enforced = await this.enforceSessionReentryStop(
+          session, session.lastOrderTicket, watch.side, reentryStop, dbOnly ? undefined : (anchored.takeProfit ?? watch.takeProfit),
+        );
+        if (enforced.status === 'closed') {
+          session.reentryWatch = undefined;
+          return false;
+        }
+        anchored.stopLoss = enforced.stopLoss ?? anchored.stopLoss;
+        reentryEntry = enforced.entryPrice ?? placed.fill ?? marketPrice;
+      }
       if (placed.ok && session.lastOrderTicket && watch.takeProfit1 && watch.takeProfit2) {
         const plan = createStructuralManagedTradePlan({
           ticket: session.lastOrderTicket,
           side: watch.side,
-          entryPrice: marketPrice,
+          entryPrice: reentryEntry,
           stopLoss: anchored.stopLoss,
           takeProfit1: anchored.takeProfit1 ?? watch.takeProfit1,
           takeProfit2: anchored.takeProfit2 ?? watch.takeProfit2,

@@ -9,6 +9,7 @@ import {
   BacktestProfitProtection,
   validateBacktestProtectionSettings,
 } from '../strategies/profit-protection-backtest';
+import { barTimeToUtc } from '../strategies/bar-time.util';
 import { PriceBar } from '../strategies/strategy.types';
 import { runCandlestickStrategyBacktest } from './candlestick-backtest.engine';
 import {
@@ -182,14 +183,23 @@ export class CandlestickStrategiesService {
     validateBacktestProtectionSettings(protection, symbol);
     const lots = input.lots ?? 0.01;
     const toSec = bars.length ? bars[bars.length - 1].time : Infinity;
-    return runCandlestickStrategyBacktest(
+    const result = runCandlestickStrategyBacktest(
       strategyId,
       symbol,
       bars,
       { ...config, timeframe: tf },
       spread,
-      { lots, profitProtection: protection, toSec },
+      { lots, profitProtection: protection, toSec, maxStopLossPoints: input.maxStopLossPoints },
     );
+    const toUtc = barTimeToUtc(bars);
+    return {
+      ...result,
+      trades: result.trades.map((trade) => ({
+        ...trade,
+        entryTime: toUtc(trade.entryTime),
+        ...(trade.exitTime === undefined ? {} : { exitTime: toUtc(trade.exitTime) }),
+      })),
+    };
   }
 
   async scanOwnerStrategies(ownerId: string): Promise<void> {
@@ -245,6 +255,8 @@ export class CandlestickStrategiesService {
     const finalTp = payload.finalTakeProfit;
     if (finalTp === null) return;
 
+    // Stored in real UTC: Telegram, signal history and the IST daily report read these.
+    const toUtc = barTimeToUtc(bars);
     const doc = await this.signals.create({
       ownerId: new Types.ObjectId(ownerId),
       signalId: payload.signalId,
@@ -267,8 +279,8 @@ export class CandlestickStrategiesService {
       finalTakeProfit: finalTp,
       selectedTpType: payload.selectedTpType,
       actualRiskReward: payload.actualRiskReward ?? undefined,
-      signalTime: payload.signalTime,
-      candleCloseTime: payload.candleCloseTime,
+      signalTime: toUtc(payload.signalTime),
+      candleCloseTime: toUtc(payload.candleCloseTime),
       patternBarIndices: payload.patternBarIndices,
       notificationFlags: {},
     });

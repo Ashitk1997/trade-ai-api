@@ -30,12 +30,15 @@ function roundPx(symbol: string, value: number): number {
   return Math.round(value * factor) / factor;
 }
 
+/** The D1 trend needs 210 closed candles (EMA 200); the extra ones let that EMA settle. */
+export const XAUUSD_MRPC_D1_BARS = 400;
+
 export async function loadXauusdMrpcScalpBarSet(
   load: (timeframe: number, maxBars: number) => Promise<PriceBar[]>,
   nowSec = Math.floor(Date.now() / 1000),
 ): Promise<XauusdMrpcScalpBarSet> {
   const [d1, h4, h1, m15, m5, m1] = await Promise.all([
-    load(XAUUSD_MRPC_TF.D1, 200),
+    load(XAUUSD_MRPC_TF.D1, XAUUSD_MRPC_D1_BARS),
     load(XAUUSD_MRPC_TF.H4, 400),
     load(XAUUSD_MRPC_TF.H1, 500),
     load(XAUUSD_MRPC_TF.M15, 600),
@@ -52,7 +55,7 @@ export async function loadXauusdMrpcScalpBarSet(
   };
 }
 
-function trendFromEma(bars: PriceBar[]): 'BULLISH' | 'BEARISH' | 'SIDEWAYS' {
+export function trendFromEma(bars: PriceBar[]): 'BULLISH' | 'BEARISH' | 'SIDEWAYS' {
   if (bars.length < 210) return 'SIDEWAYS';
   const closes = bars.map((b) => b.close);
   const e9 = emaSeries(closes, 9);

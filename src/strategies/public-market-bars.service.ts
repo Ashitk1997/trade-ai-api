@@ -1,6 +1,6 @@
 import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import type { PriceBar } from './strategy.types';
-import { aggregateBars, yahooIntervalAndRange, yahooSymbolForMt5 } from './public-market-bars.util';
+import { aggregateBars, PUBLIC_HOURLY_AGGREGATION, yahooIntervalAndRange, yahooSymbolForMt5 } from './public-market-bars.util';
 
 type YahooChartResponse = {
   chart?: {
@@ -68,10 +68,7 @@ export class PublicMarketBarsService {
       throw new BadGatewayException(`No public candles found for ${symbol.trim()}.`);
     }
 
-    let series = bars;
-    if (timeframe === 16388) {
-      series = aggregateBars(bars, 4);
-    }
+    const series = aggregateBars(bars, PUBLIC_HOURLY_AGGREGATION[timeframe] ?? 1);
 
     const cap = Math.max(20, Math.min(maxBars, 2000));
     return series.slice(-cap);

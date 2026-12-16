@@ -35,6 +35,15 @@ export class LossGuardSettingsRow {
 }
 
 @Schema({ _id: false })
+export class ReentrySlSymbolRow {
+  @Prop({ required: true, maxlength: 32 })
+  symbol!: string;
+
+  @Prop({ required: true, min: 0.00001, max: 100000 })
+  points!: number;
+}
+
+@Schema({ _id: false })
 export class TelegramAccountProfitProtectSettings {
   @Prop({ default: false })
   enabled!: boolean;
@@ -68,6 +77,10 @@ export class TelegramAccountProfitProtectSettings {
 
   @Prop({ default: 5, min: 0.01, max: 500 })
   reEntrySlPoints!: number;
+
+  /** Re-entry SL per symbol; symbols not listed use reEntrySlPoints. */
+  @Prop({ type: [ReentrySlSymbolRow], default: undefined })
+  reEntrySlBySymbol?: ReentrySlSymbolRow[];
 
   @Prop({ default: 0, min: 0, max: 50 })
   maxCycles!: number;

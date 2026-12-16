@@ -16,6 +16,9 @@ export function newsFingerprint(url?: string, title?: string): string {
   return createHash('sha1').update(raw).digest('hex').slice(0, 24);
 }
 
+/** Symbols a headline can be tagged with. */
+export const NEWS_SYMBOLS = ['XAUUSD', 'BTCUSD'] as const;
+
 export function symbolsForHeadline(title: string): string[] {
   const t = title.toLowerCase();
   const out = new Set<string>();

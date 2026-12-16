@@ -151,7 +151,9 @@ describe('ManualProfitProtectMonitor loss guard', () => {
     bid = 3998;
     await monitor.tick();
     at(16);
-    await monitor.tick();
+    const tick = monitor.tick();
+    await jest.advanceTimersByTimeAsync(3000); // the SL check looks for the new position a few times
+    await tick;
     expect(placeOrder).toHaveBeenCalledTimes(1);
     at(30);
     await monitor.tick();

@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { SymbolAccessService } from '../symbols/symbol-access.service';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { AutoTradeSession } from '../auto-trade/auto-trade.schema';
@@ -19,6 +20,19 @@ function isoAt(value: unknown): string {
   return new Date().toISOString();
 }
 
+/** A logged signal alert (not a trade update) of a switched-off symbol. The log has no symbol: read it from the key or title. */
+export function isHiddenSignalPush(
+  row: { source: string; title: string; dedupKey?: string },
+  visible: (symbol: string) => boolean,
+): boolean {
+  if (row.source === 'fusion-agent') {
+    const symbol = /^fusion-agent:[^:]+:([^:]+):/.exec(row.dedupKey ?? '')?.[1];
+    return symbol !== undefined && !visible(symbol);
+  }
+  const signal = /^TG signal(?: rejected)? · (\S+)$/.exec(row.title)?.[1];
+  return row.source === 'telegram-signal' && signal !== undefined && !visible(signal);
+}
+
 @Injectable()
 export class NotificationsService {
   constructor(
@@ -27,6 +41,7 @@ export class NotificationsService {
     @InjectModel(TelegramIngestedSignal.name) private readonly tgSignals: Model<TelegramIngestedSignal>,
     @InjectModel(NotificationRead.name) private readonly reads: Model<NotificationRead>,
     @InjectModel(PushNotificationLog.name) private readonly pushLogs: Model<PushNotificationLog>,
+    @Optional() private readonly symbolAccess?: SymbolAccessService,
   ) {}
 
   async markRead(ownerId: string, ids: string[]): Promise<{ ok: true; marked: number }> {
@@ -52,6 +67,9 @@ export class NotificationsService {
     const items: NotificationItem[] = [];
     const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
+    // Signal alerts follow My symbols. Trade updates (trailing SL, closes, errors of real orders) always show.
+    const visible = this.symbolAccess ? await this.symbolAccess.visibleTo(ownerId) : () => true;
+
     const pushRows = await this.pushLogs
       .find({ ownerId: owner, createdAt: { $gte: since } })
       .sort({ createdAt: -1 })
@@ -59,6 +77,7 @@ export class NotificationsService {
       .lean();
 
     for (const row of pushRows) {
+      if (isHiddenSignalPush(row, visible)) continue;
       const at = isoAt((row as WithTimestamps).createdAt);
       items.push({
         id: `push:log:${String(row._id)}`,
@@ -192,6 +211,7 @@ export class NotificationsService {
           href: '/telegram-group-signals',
         });
       }
+      if (executions.length === 0 && !visible(symbol)) continue;
       const at = isoAt((sig as WithTimestamps).createdAt);
       if (sig.status === 'REJECTED') {
         items.push({

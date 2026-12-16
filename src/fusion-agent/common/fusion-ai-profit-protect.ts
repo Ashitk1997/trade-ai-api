@@ -1,4 +1,5 @@
 import type { TelegramAccountProfitProtectSettings } from '../../telegram-group-signals/telegram-profit-protect.types';
+import { normalizeReentrySlRows } from '../../auto-trade/reentry-sl-by-symbol.util';
 import { normalizeLossGuard, type LossGuardSettings } from '../../auto-trade/loss-guard.util';
 
 /** Default profit protect for Fusion MT5 — risk-based gate + TP1/TP2 ladder from alert levels. */
@@ -29,8 +30,10 @@ export function fusionAiProfitProtect(
 ): TelegramAccountProfitProtectSettings {
   const enabled = raw?.enabled !== false;
   const lossGuard = normalizeLossGuard(raw?.lossGuard);
+  const rows = normalizeReentrySlRows(raw?.reEntrySlBySymbol);
+  const bySymbol = rows ? { reEntrySlBySymbol: rows } : {};
   if (!enabled) {
-    return { ...FUSION_AI_PROFIT_PROTECT_DEFAULTS, enabled: false, lossGuard };
+    return { ...FUSION_AI_PROFIT_PROTECT_DEFAULTS, ...bySymbol, enabled: false, lossGuard };
   }
   return {
     lossGuard,
@@ -51,5 +54,6 @@ export function fusionAiProfitProtect(
     reEntrySlPoints: raw?.reEntrySlPoints ?? FUSION_AI_PROFIT_PROTECT_DEFAULTS.reEntrySlPoints,
     reEntryUseLastBookVolume: raw?.reEntryUseLastBookVolume ?? true,
     bookRetracePct: raw?.bookRetracePct,
+    ...bySymbol,
   };
 }

@@ -27,7 +27,6 @@ import {
   tgExecToManagedPlan,
   tgOppositeMove,
   tgReEntryReady,
-  tgReEntryStopLoss,
   updateExecPeak,
 } from './telegram-profit-protect.util';
 import {
@@ -36,7 +35,6 @@ import {
 } from './telegram-auto-trade-targets.util';
 import { resolveBrokerTakeProfit, resolveFinalSignalTargetPrice } from './telegram-signal-order.util';
 import { targetLevelHit } from './tg-exit-classify.util';
-import { roundPrice } from '../auto-trade/auto-trade-risk.util';
 import { peakFavorableFromMark } from '../strategies/half-profit-trail.util';
 import { partialCloseVolume } from '../auto-trade/profit-protect.util';
 import {
@@ -61,6 +59,9 @@ import {
   lossGuardWantsAiScore,
   type LossGuardSettings,
 } from '../auto-trade/loss-guard.util';
+import { reentrySlPointsFor } from '../auto-trade/reentry-sl-by-symbol.util';
+import { MetaRpcUnknownOutcomeError } from '../brokers/metarpc.types';
+import { placeReentryOrder, reentryStopProblem } from '../brokers/reentry-stop.util';
 import { FusionDirectionService } from '../fusion-agent/direction/fusion-direction.service';
 
 @Injectable()
@@ -275,7 +276,9 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
         if (exec.profitProtectPhase === 'WATCH_LOSS_REENTRY') {
           await this.lossGuardWait({
             ownerId, accountId, symbol, direction, mark, exec, takeProfit,
-            settings: settings.lossGuard, rowId: String(row._id), messageId: row.messageId, fusion: Boolean(fusionTargets),
+            settings: settings.lossGuard
+              && { ...settings.lossGuard, aiReentrySlPoints: reentrySlPointsFor(settings.reEntrySlBySymbol, symbol, settings.lossGuard.aiReentrySlPoints) },
+            rowId: String(row._id), messageId: row.messageId, fusion: Boolean(fusionTargets),
           });
           dirty = true;
           continue;
@@ -303,32 +306,39 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
 
           try {
             await this.brokers.reconcileSession(ownerId, accountId);
-            const sl = roundPrice(
-              symbol,
-              tgReEntryStopLoss(direction, mark, settings.reEntrySlPoints),
-            );
+            const reSlPoints = reentrySlPointsFor(settings.reEntrySlBySymbol, symbol, settings.reEntrySlPoints);
             const reVol = resolveTgReEntryVolume(
               settings,
               exec.smartVolume ?? target.volume,
               exec.profitProtectLastBookVolume,
             );
-            const placed = await this.brokers.placeOrder(ownerId, accountId, {
+            const placed = await placeReentryOrder(this.brokers, ownerId, accountId, {
               symbol: await this.brokers.resolveBrokerSymbol(ownerId, accountId, symbol),
-              orderType: direction === 'BUY' ? 'MARKET_BUY' : 'MARKET_SELL',
               side: direction,
               volume: reVol,
-              stopLoss: sl,
+              stop: { points: reSlPoints },
               takeProfit,
               comment: `TG-re${row.messageId}`,
             });
-            const ticket = placed.execution.order;
-            if (ticket == null) continue;
+            if (placed.status === 'blocked') {
+              this.notifyReentryBlocked(ownerId, Boolean(fusionTargets), symbol, placed.reason, `${String(row._id)}:${accountId}`);
+              continue;
+            }
+            const ticket = placed.ticket;
+            const stopProblem = reentryStopProblem(placed.stop);
+            if (stopProblem) {
+              exec.tradeTicket = placed.stop.status === 'closed' ? 0 : ticket;
+              exec.profitProtectPhase = 'COMPLETE';
+              dirty = true;
+              this.notifyReentryStopProblem(ownerId, Boolean(fusionTargets), symbol, stopProblem, ticket);
+              continue;
+            }
 
             exec.tradeTicket = ticket;
             exec.tradePending = false;
-            exec.entryPrice = mark;
-            exec.currentStopLoss = sl;
-            exec.maxFavorablePrice = mark;
+            exec.entryPrice = placed.entryPrice;
+            exec.currentStopLoss = placed.stopLoss;
+            exec.maxFavorablePrice = placed.entryPrice;
             exec.profitProtectPeakBooked = undefined;
             exec.profitProtectPhase = 'ACTIVE';
             exec.positionExitNotifiedAt = undefined;
@@ -340,7 +350,7 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
               direction,
               ticket,
               volume: reVol,
-              slPoints: settings.reEntrySlPoints,
+              slPoints: reSlPoints,
             });
             this.pushNotify.notifyOwner(ownerId, {
               title: note.title,
@@ -352,11 +362,21 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
               voiceSpeech: note.voiceSpeech,
             });
             this.logger.log(
-              `TG profit protect re-entry ${symbol} ${direction} ticket ${ticket} acct ${accountId.slice(-6)}`,
+              `TG profit protect re-entry ${symbol} ${direction} ticket ${ticket} entry ${placed.entryPrice} SL ${placed.stopLoss} (${placed.stop.status}) acct ${accountId.slice(-6)}`,
             );
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
             this.logger.warn(`TG re-entry failed: ${msg.slice(0, 120)}`);
+            if (error instanceof MetaRpcUnknownOutcomeError) {
+              // The order may exist at the broker: sending it again could double the trade.
+              exec.profitProtectPhase = 'COMPLETE';
+              dirty = true;
+              this.notifyReentryStopProblem(
+                ownerId, Boolean(fusionTargets), symbol,
+                'The broker did not confirm the re-entry order. It was not sent again. Check your MT5 positions.',
+                `${String(row._id)}:${accountId}:${exec.profitProtectCycles ?? 0}`,
+              );
+            }
           }
           continue;
         }
@@ -770,29 +790,38 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
 
     const volume = exec.lossGuardVolume && exec.lossGuardVolume > 0 ? exec.lossGuardVolume : 0.01;
     // AI re-entry: its own SL (aiReentrySlPoints away). Otherwise the original SL.
-    const reStopLoss = decision.ai ? decision.stopLoss : exec.lossGuardStopLoss;
     const backPast = exec.lossGuardReentryLevel ?? exec.lossGuardExitPrice;
     try {
       await this.brokers.reconcileSession(ownerId, accountId);
-      const placed = await this.brokers.placeOrder(ownerId, accountId, {
+      const placed = await placeReentryOrder(this.brokers, ownerId, accountId, {
         symbol: await this.brokers.resolveBrokerSymbol(ownerId, accountId, symbol),
-        orderType: direction === 'BUY' ? 'MARKET_BUY' : 'MARKET_SELL',
         side: direction,
         volume,
-        stopLoss: reStopLoss,
+        stop: decision.ai ? { points: input.settings.aiReentrySlPoints } : { price: exec.lossGuardStopLoss },
         takeProfit: input.takeProfit,
         comment: `TG-lg${input.messageId}`,
       });
-      const ticket = placed.execution.order;
-      if (ticket == null) throw new Error('broker returned no ticket');
+      if (placed.status === 'blocked') {
+        this.notifyReentryBlocked(ownerId, input.fusion, symbol, placed.reason, `${input.rowId}:${accountId}`);
+        return;
+      }
+      const { ticket, entryPrice, stopLoss: reStopLoss } = placed;
+      const stopProblem = reentryStopProblem(placed.stop);
+      if (stopProblem) {
+        exec.tradeTicket = placed.stop.status === 'closed' ? 0 : ticket;
+        exec.lossGuardLastError = stopProblem;
+        end('re-entry without SL');
+        this.notifyReentryStopProblem(ownerId, input.fusion, symbol, stopProblem, ticket);
+        return;
+      }
       exec.tradeTicket = ticket;
       exec.tradePending = false;
-      exec.entryPrice = mark;
+      exec.entryPrice = entryPrice;
       exec.currentStopLoss = reStopLoss;
       exec.lossGuardAi = decision.ai;
       exec.lossGuardReentryLevel = undefined;
       exec.lossGuardWorstSinceExit = undefined;
-      exec.maxFavorablePrice = mark;
+      exec.maxFavorablePrice = entryPrice;
       exec.profitProtectPeakBooked = undefined;
       exec.profitProtectPhase = 'ACTIVE';
       exec.positionExitNotifiedAt = undefined;
@@ -803,12 +832,12 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
       this.notifyLossGuard(ownerId, input.fusion, {
         title: `Loss guard · ${symbol} ${direction} ${decision.ai ? 'AI ' : ''}re-entry`,
         body: decision.ai
-          ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: ${volume} lots at ${mark}, SL ${reStopLoss}. Re-entry #${exec.lossGuardCycles}.`
+          ? `Fusion direction ${decision.score > 0 ? '+' : ''}${decision.score}: ${volume} lots at ${entryPrice}, SL ${reStopLoss}. Re-entry #${exec.lossGuardCycles}.`
           : `Back past ${backPast}: ${volume} lots, SL ${reStopLoss}. Re-entry #${exec.lossGuardCycles}.`,
         kind: 'success',
         dedupKey: `lg:re:${input.rowId}:${accountId}:${ticket}`,
       });
-      this.logger.log(`Loss guard re-entry ${symbol} ${direction} ticket ${ticket} #${exec.lossGuardCycles} acct ${accountId.slice(-6)}`);
+      this.logger.log(`Loss guard re-entry ${symbol} ${direction} ticket ${ticket} #${exec.lossGuardCycles} entry ${entryPrice} SL ${reStopLoss} (${placed.stop.status}) acct ${accountId.slice(-6)}`);
     } catch (error) {
       // The order may or may not exist at the broker: never retry blindly. Stop the guard and tell the owner.
       const msg = error instanceof Error ? error.message : String(error);
@@ -822,6 +851,21 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
         dedupKey: `lg:fail:${input.rowId}:${accountId}:${exec.lossGuardCycles ?? 0}`,
       });
     }
+  }
+
+  /** One message per trade and account: the check runs every second while the re-entry waits. */
+  private notifyReentryBlocked(ownerId: string, fusion: boolean, symbol: string, reason: string, key: string): void {
+    this.notifyLossGuard(ownerId, fusion, {
+      title: `${symbol} re-entry waiting`,
+      body: reason,
+      kind: 'warn',
+      dedupKey: `re:blocked:${key}`,
+    });
+  }
+
+  private notifyReentryStopProblem(ownerId: string, fusion: boolean, symbol: string, body: string, key: string | number): void {
+    this.logger.warn(`Re-entry ${symbol} ${key}: ${body}`);
+    this.notifyLossGuard(ownerId, fusion, { title: `${symbol} re-entry problem`, body, kind: 'warn', dedupKey: `re:stop:${key}` });
   }
 
   private notifyLossGuard(

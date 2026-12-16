@@ -15,8 +15,8 @@ export class FusionAgentNewsController {
   ) {}
 
   @Get()
-  feed(@Query('limit') limit?: string, @Query('symbol') symbol?: string) {
-    return this.news.list(limit ? Number(limit) : 80, symbol);
+  feed(@Req() request: AuthenticatedRequest, @Query('limit') limit?: string, @Query('symbol') symbol?: string) {
+    return this.news.listForOwner(request.user.id, limit ? Number(limit) : 80, symbol);
   }
 
   @Post('poll')
@@ -25,9 +25,9 @@ export class FusionAgentNewsController {
   }
 
   @Get('calendar')
-  calendarFeed(@Query('limit') limit?: string, @Query('upcoming') upcoming?: string) {
+  calendarFeed(@Req() request: AuthenticatedRequest, @Query('limit') limit?: string, @Query('upcoming') upcoming?: string) {
     const upcomingOnly = upcoming !== '0' && upcoming !== 'false';
-    return this.calendar.listUpcoming(limit ? Number(limit) : 20, upcomingOnly);
+    return this.calendar.listUpcomingForOwner(request.user.id, limit ? Number(limit) : 20, upcomingOnly);
   }
 
   @Post('calendar/sync')

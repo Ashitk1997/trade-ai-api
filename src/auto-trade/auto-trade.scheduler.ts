@@ -19,6 +19,7 @@ export class AutoTradeScheduler implements OnModuleInit, OnModuleDestroy {
     // Telegram bot polling must run in exactly one process (two pollers fight over getUpdates).
     if (processHasRole('execution-worker')) {
       void this.autoTrade.repairStaleSessions();
+      void this.autoTrade.migratePdSweepFvgSessions();
       this.timer = setInterval(() => void this.autoTrade.runEnabledSessions(), 45_000);
       this.timer.unref();
       const growthFast = setInterval(() => void this.autoTrade.runCapitalGrowthSessions(), 12_000);

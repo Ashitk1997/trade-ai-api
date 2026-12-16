@@ -21,6 +21,7 @@ export const VISIBLE_STRATEGY_IDS = [
   'XAUUSD_MRPC_SWING_H4',
   'XAUUSD_SESSION_BREAKOUT',
   'PDH_PDL_FVG_FIB',
+  'PDH_PDL_BREAKOUT_FVG',
 ] as const satisfies readonly StrategyId[];
 
 const visibleSet = new Set<string>(VISIBLE_STRATEGY_IDS);
@@ -68,6 +69,7 @@ export function defaultAutoTradeTimeframe(strategyId: StrategyId): number {
       return 16388;
     case 'XAUUSD_SESSION_BREAKOUT':
     case 'PDH_PDL_FVG_FIB':
+    case 'PDH_PDL_BREAKOUT_FVG':
       return 15;
     default:
       return 15;
@@ -506,30 +508,75 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
   },
   {
     id: 'PDH_PDL_FVG_FIB',
-    name: 'PDH/PDL FVG + Fib (VP)',
+    name: 'PDH/PDL Liquidity Sweep + FVG',
     description:
-      'XAUUSD M15. PDH/PDL (MetaRPC D1). Max 1 BUY + 1 SELL per IST day (no FVG re-entries). SELL @ FVG low: SL +10, Fib TP 78.6/61.8/50% of PD range. BUY @ FVG high mirrored. Backtest default exit TP3 (largest Fib target).',
+      'M15. Previous day high/low from broker D1 (IST optional; short Sunday candle skipped). PDL wick sweep → later bullish FVG → BUY LIMIT at FVG high, SL FVG low. PDH wick sweep → later bearish FVG → SELL LIMIT at FVG low, SL FVG high. TP1–TP4 = Fib retracement 0.786 / 0.618 / 0.5 / 0.382 with 0 at PDH (BUY) / PDL (SELL) and 1 at the FVG entry (exit at TP2 by default); SL moves to entry after a close at +1R. SL is the FVG edge, at most 10 pts (a wider SL is moved to 10). 1 BUY + 1 SELL setup per day; pending expires after 30 candles or at day reset.',
     defaults: {
-      zoneBufferPoints: 8,
-      minFvgPoints: 0.3,
-      fibTp1Level: 0.786,
-      fibTp2Level: 0.618,
-      fibTp3Level: 0.5,
-      vpValueAreaPct: 0.7,
-      vpBinCount: 40,
-      vpFilterEnabled: 1,
-      pdDayMode: 1,
-      maxReentriesPerFvg: 0,
+      pdDayMode: 0,
+      skipShortDays: 1,
+      minTradingDayHours: 6,
+      maxStopPoints: 10,
+      minRewardMultiple: 0,
+      minFvgPoints: 1,
+      pendingExpiryCandles: 30,
       maxBuysPerDay: 1,
       maxSellsPerDay: 1,
-      maxTradesPerDay: 2,
-      retestWindow: 24,
+      cancelPendingAtDayReset: 1,
+      allowReentryAfterTp: 1,
+      takeProfitR: 0,
+      tp1Fib: 0.786,
+      tp2Fib: 0.618,
+      tp3Fib: 0.5,
+      tp4Fib: 0.382,
+      fibAnchorPd: 1,
+      exitTarget: 2,
+      breakEvenAtR: 1,
+      showPdRange: 1,
+      rangeHistoryDays: 5,
+      showBullishFvg: 1,
+      showBearishFvg: 1,
+      showMitigatedZones: 1,
+      showInvalidatedZones: 1,
+      maxHistoricalZones: 30,
       stopLossPoints: 10,
       takeProfitPoints: 0,
       takeProfit2Points: 0,
       takeProfit3Points: 0,
-      trailBufferPoints: 2,
-      trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'PDH_PDL_BREAKOUT_FVG',
+    name: 'PDH/PDL Breakout + FVG (Demo)',
+    description:
+      'M15, on trial: broker orders go to demo accounts only, other accounts are simulated. Candle close below the previous day low → later bearish FVG → SELL LIMIT at FVG low. Close above the previous day high → later bullish FVG → BUY LIMIT at FVG high. A wick alone does not count. SL 10 pts from entry; TP1–TP4 = 10 / 20 / 30 / 40 pts (exit at TP2 by default); SL moves to entry after a close at +1R. 1 BUY + 1 SELL per day; pending expires after 30 candles or at day reset.',
+    defaults: {
+      pdDayMode: 0,
+      skipShortDays: 1,
+      minTradingDayHours: 6,
+      fixedStopPoints: 10,
+      tp1Points: 10,
+      tp2Points: 20,
+      tp3Points: 30,
+      tp4Points: 40,
+      exitTarget: 2,
+      breakEvenAtR: 1,
+      minFvgPoints: 1,
+      pendingExpiryCandles: 30,
+      maxBuysPerDay: 1,
+      maxSellsPerDay: 1,
+      cancelPendingAtDayReset: 1,
+      allowReentryAfterTp: 1,
+      showPdRange: 1,
+      rangeHistoryDays: 5,
+      showBullishFvg: 1,
+      showBearishFvg: 1,
+      showMitigatedZones: 1,
+      showInvalidatedZones: 1,
+      maxHistoricalZones: 30,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
     },
   },
   {
@@ -711,6 +758,9 @@ export function mergeStrategyParams(
     }
     merged[key] = numeric;
   }
+  // The strategy id alone picks sweep or breakout; a saved or typed value can never switch the logic.
+  delete merged.pdSetupMode;
+  if (strategyId === 'PDH_PDL_BREAKOUT_FVG') merged.pdSetupMode = 1;
   if (merged.trailPeakLockPct === undefined) merged.trailPeakLockPct = 50;
   return merged;
 }

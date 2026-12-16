@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { istCalendarDate } from '../strategies/strategy-ist-calendar.util';
+import { istToday } from '../strategies/strategy-ist-calendar.util';
 import { CANDLESTICK_STRATEGY_CATALOG, candlestickStrategyMeta } from './candlestick-strategy.catalog';
 import { CandlestickStrategyId } from './candlestick-strategy.types';
 import { CandlestickSignalRecord } from './schemas/candlestick-signal.schema';
@@ -46,7 +46,7 @@ export class CandlestickDailyReportService {
     strategyId: CandlestickStrategyId,
     dayKey?: string,
   ): Promise<StrategyDailyMetrics> {
-    const reportDate = dayKey ?? istCalendarDate(Date.now());
+    const reportDate = dayKey ?? istToday();
     const dayStart = Math.floor(new Date(`${reportDate}T00:00:00+05:30`).getTime() / 1000);
     const dayEnd = dayStart + 86_400;
     const rows = await this.signals
@@ -133,7 +133,7 @@ export class CandlestickDailyReportService {
   }
 
   async buildCombinedMetrics(ownerId: string, dayKey?: string): Promise<{ table: string; metrics: Record<string, number> }> {
-    const reportDate = dayKey ?? istCalendarDate(Date.now());
+    const reportDate = dayKey ?? istToday();
     const lines = ['CANDLESTICK STRATEGIES DAILY REPORT', '', '| Strategy | Signals | Trades | Wins | Losses | Win Rate |', '|---|---:|---:|---:|---:|---:|'];
     let totalSignals = 0;
     let totalTrades = 0;
@@ -170,7 +170,7 @@ export class CandlestickDailyReportService {
   }
 
   async sendDailyReportsForOwner(ownerId: string, configs: Array<{ strategyId: CandlestickStrategyId; telegramChatId?: string }>, force = false): Promise<void> {
-    const reportDate = istCalendarDate(Date.now());
+    const reportDate = istToday();
     for (const cfg of configs) {
       const exists = await this.reports.findOne({ ownerId: new Types.ObjectId(ownerId), strategyId: cfg.strategyId, reportDate }).lean();
       if (exists?.delivered && !force) continue;

@@ -1,3 +1,4 @@
+import { isSymbolBlockMessage } from '../symbols/symbol-access.util';
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -44,6 +45,8 @@ export class TelegramGroupSignalNotifierService {
   ): Promise<void> {
     const error = input.error.replace(/\s+/g, ' ').trim();
     if (!error) return;
+    // Refused only because the symbol is switched off: the user asked for no alerts on it.
+    if (isSymbolBlockMessage(error)) return;
     if (!this.telegram.hasBotToken()) return;
 
     const chatId = await this.resolveLogChatId(ownerId);

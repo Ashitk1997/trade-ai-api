@@ -10,6 +10,13 @@ export type MarketBiasWaitRow = {
   pulseSummary: string;
 };
 
+export type MarketBiasActiveSignal = {
+  symbol: string;
+  timeframe: string;
+  side: 'BUY' | 'SELL';
+  finalScore: number;
+};
+
 export type MarketBiasClosestSignal = {
   symbol: string;
   timeframe: string;
@@ -39,6 +46,8 @@ export interface MarketBiasSummary {
   marketPulse: string;
   evaluatedAt: string;
   waitRows?: MarketBiasWaitRow[];
+  /** Symbol + timeframe pairs whose score is at BUY/SELL now (not necessarily new). */
+  activeSignals?: MarketBiasActiveSignal[];
 }
 
 function scoreLeanFromAvg(avg: number): MarketBias {
@@ -110,9 +119,9 @@ function buildActionCopy(input: {
   if (buyCount > 0 || sellCount > 0) {
     const dom = buyCount >= sellCount ? 'BUY' : 'SELL';
     return {
-      action_en: `Use open ${dom} alerts for entries — smaller size if counts are mixed (BUY ${buyCount} / SELL ${sellCount}).`,
-      action_mr: `नवीन alert आहे — ${dom} सिग्नलनुसار plan करा. मिक्स असेल तर लहान lot + tight SL.`,
-      action_hi: `नया alert — ${dom} signals के हिसाब से plan करें। mix हो तो छोटा lot।`,
+      action_en: `${dom} signal is active (not necessarily new) — use the entry/SL/TP from its own alert and do not chase if price has moved away. If BUY and SELL are mixed, use a smaller lot.`,
+      action_mr: `${dom} सिग्नल चालू आहे (नवीन असेलच असं नाही) — Entry/SL/TP त्याच्या alert मध्ये पहा. भाव पुढे गेला असेल तर मागे धावू नका. BUY/SELL मिक्स असेल तर लहान lot.`,
+      action_hi: `${dom} signal चालू है (नया होना ज़रूरी नहीं) — Entry/SL/TP उसके alert में देखें। भाव आगे निकल गया हो तो पीछा न करें। mix हो तो छोटा lot।`,
     };
   }
 
@@ -252,5 +261,10 @@ export function summarizeMarketBias(
     marketPulse,
     evaluatedAt: pulse.evaluatedAt,
     waitRows: waitRowsFrom(pulse.symbols),
+    activeSignals: pulse.symbols.flatMap((r) =>
+      r.decision === 'WAIT'
+        ? []
+        : [{ symbol: r.symbol, timeframe: r.timeframe, side: r.decision, finalScore: r.finalScore }],
+    ),
   };
 }

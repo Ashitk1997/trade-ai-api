@@ -30,8 +30,9 @@ import { loadGoldScalpBarSet } from './gold-scalping.strategy';
 import { loadMtfTrendBarSet, MTF_BACKTEST_MAX_M5_BARS } from './mtf-trend-following.strategy';
 import { chartBarsForSmartSr, loadSmartSrBarSet } from './smart-sr-breakout.strategy';
 import { loadSweepBarSet, resolveLiquiditySweepMode, sweepBarsForMode } from './liquidity-sweep.strategy';
+import { MT5_TF } from './mt5-timeframes';
 import { loadSmcBarSet, resolveSmcBacktestBars } from './smc/smc-gold.strategy';
-import { barsForPdFvgScan, loadPdFvgFibVpBarSet, PD_FVG_SIGNAL_TF_SEC } from './pd-fvg-fib-vp.strategy';
+import { barsForPdFvgScan, loadPdFvgFibVpBarSet, PD_FVG_D1_TF, PD_FVG_SIGNAL_TF_SEC } from './pd-fvg-fib-vp.strategy';
 import { loadXauusdMrpcScalpBarSet } from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.strategy';
 import {
   isXauusdMrpcStrategyId,
@@ -45,7 +46,7 @@ import {
   pickSweepDisplayBars,
   reconcileChartTimeframe,
 } from './strategy-bar-timeframe.util';
-import { PriceBar, StrategyParams } from './strategy.types';
+import { isPdFvgStrategyId, PriceBar, StrategyParams } from './strategy.types';
 import {
   validateBacktestProtectionSettings as validateBacktestProtection,
   type BacktestProfitProtection,
@@ -283,17 +284,28 @@ export class StrategiesService {
         backtestPriceHistoryQuery(fromSec, toSec, 5).maxBars,
       );
       bars = sweepBarsForMode(sweepBars, resolveLiquiditySweepMode(runPreset.timeframe));
-    } else if (runPreset.strategyId === 'PDH_PDL_FVG_FIB') {
+    } else if (isPdFvgStrategyId(runPreset.strategyId)) {
       /** Warmup only (no 2000-bar floor) — fewer MetaRPC pages for short IST ranges. */
       const PDH_M15_WARMUP = 800;
       const PDH_D1_WARMUP = 90;
       const m15Query = backtestPriceHistoryQuery(fromSec, toSec, 15, PDH_M15_WARMUP);
-      const d1Query = backtestPriceHistoryQuery(fromSec, toSec, 16390, PDH_D1_WARMUP);
+      const d1Query = backtestPriceHistoryQuery(fromSec, toSec, PD_FVG_D1_TF, PDH_D1_WARMUP);
       const d1Load = { ...d1Query, maxBars: Math.min(250, Math.max(d1Query.maxBars, 100)) };
-      const [m15, d1] = await Promise.all([
-        this.loadBacktestBars(account, input.symbol.trim(), 15, m15Query, historyTelemetry),
-        this.loadBacktestBars(account, input.symbol.trim(), 16390, d1Load, historyTelemetry),
-      ]);
+      // Broker D1 boundaries and broker prices only: never fall back to the public (futures) feed.
+      if (!account?.terminalId) {
+        throw new ConflictException(
+          'Connect an MT5 account for the PDH/PDL Liquidity Sweep backtest — it uses MetaRPC broker candles, not public data.',
+        );
+      }
+      const loadBroker = (timeframe: number, query: { maxBars: number; fromTime?: number; toTime?: number }) =>
+        this.loadBars(account, input.symbol.trim(), timeframe, query.maxBars, { fromTime: query.fromTime, toTime: query.toTime })
+          .catch((error: unknown) => {
+            if (error instanceof MetaRpcTerminalNotFoundError) {
+              throw new ConflictException('MT5 terminal session expired — connect the account again, then rerun the backtest.');
+            }
+            throw error;
+          });
+      const [m15, d1] = await Promise.all([loadBroker(15, m15Query), loadBroker(PD_FVG_D1_TF, d1Load)]);
       const scanNow = Math.min(toSec, Math.floor(Date.now() / 1000));
       bars = barsForPdFvgScan(m15, PD_FVG_SIGNAL_TF_SEC, scanNow);
       d1Bars = d1;
@@ -327,6 +339,7 @@ export class StrategiesService {
       spread: input.spread ?? 0,
       slippage: input.slippage ?? 0,
       exitMode: input.exitMode,
+      maxStopLossPoints: input.maxStopLossPoints,
       tradingDays: input.tradingDays,
       loadedAt: new Date().toISOString(),
       challengeTier: input.challengeTier,
@@ -337,7 +350,7 @@ export class StrategiesService {
   }
 
   async chartData(ownerId: string, input: ChartDataDto) {
-    if (input.strategyId === 'PDH_PDL_FVG_FIB') {
+    if (isPdFvgStrategyId(input.strategyId)) {
       input = { ...input, timeframe: 15 };
     }
     const account = await this.resolveChartMt5Account(ownerId, input.accountId);
@@ -366,7 +379,7 @@ export class StrategiesService {
     };
 
     const params = mergeStrategyParams(input.strategyId, input.params) as StrategyParams;
-    const pdFvg = input.strategyId === 'PDH_PDL_FVG_FIB';
+    const pdFvg = isPdFvgStrategyId(input.strategyId);
     if (pdFvg && !account?.terminalId) {
       throw new ConflictException(
         'Connect an MT5 account for PDH/PDL FVG live chart — this strategy uses MetaRPC broker candles, not public Yahoo data.',
@@ -456,13 +469,13 @@ export class StrategiesService {
       return { ...chart, dataSource: 'mt5' as const, accountSummary };
     } else if (smc && smcBars) {
       const loaded =
-        requestedTf === 1 || requestedTf === 16390
+        requestedTf === 1 || requestedTf === MT5_TF.D1
           ? await fetchBars(input.symbol, requestedTf, maxBars)
           : undefined;
       bars = pickSmcDisplayBars(smcBars, requestedTf, loaded);
     } else if (sweep && sweepBars) {
       const loaded =
-        requestedTf === 1 || requestedTf === 16388 || requestedTf === 16390
+        requestedTf === 1 || requestedTf === MT5_TF.H4 || requestedTf === MT5_TF.D1
           ? await fetchBars(input.symbol, requestedTf, maxBars)
           : undefined;
       bars = pickSweepDisplayBars(sweepBars, requestedTf, loaded);
@@ -616,7 +629,7 @@ export class StrategiesService {
         emaBars: { m5, m15 },
       });
       return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (input.strategyId === 'PDH_PDL_FVG_FIB') {
+    } else if (isPdFvgStrategyId(input.strategyId)) {
       const pdBars = await loadPdFvgFibVpBarSet(
         (tf, max) => this.loadBars(account, input.symbol, tf, max),
       );

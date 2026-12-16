@@ -1,4 +1,5 @@
 import type { LossGuardSettings } from '../auto-trade/loss-guard.util';
+import type { ReentrySlRow } from '../auto-trade/reentry-sl-by-symbol.util';
 
 export type TelegramAccountProfitProtectSettings = {
   enabled: boolean;
@@ -18,7 +19,10 @@ export type TelegramAccountProfitProtectSettings = {
   reEntryEnabled: boolean;
   /** Re-entry market size = last booked close volume (else account lots). */
   reEntryUseLastBookVolume: boolean;
+  /** General re-entry SL; `reEntrySlBySymbol` wins for the symbols it lists. */
   reEntrySlPoints: number;
+  /** Re-entry SL per symbol, for profit-protection and AI re-entries. */
+  reEntrySlBySymbol?: ReentrySlRow[];
   maxCycles: number;
   untilTpOnly: boolean;
   oppositeFilter: boolean;

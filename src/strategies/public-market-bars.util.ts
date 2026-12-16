@@ -1,4 +1,15 @@
+import { MT5_TF } from './mt5-timeframes';
 import type { PriceBar } from './strategy.types';
+
+/** Public data has no multi-hour candles: these are built from this many 60m bars. */
+export const PUBLIC_HOURLY_AGGREGATION: Readonly<Record<number, number>> = {
+  [MT5_TF.H2]: 2,
+  [MT5_TF.H3]: 3,
+  [MT5_TF.H4]: 4,
+  [MT5_TF.H6]: 6,
+  [MT5_TF.H8]: 8,
+  [MT5_TF.H12]: 12,
+};
 
 export function yahooSymbolForMt5(symbol: string): string {
   const compact = symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -19,9 +30,11 @@ export function yahooIntervalAndRange(timeframe: number, maxBars: number): { int
   if (timeframe === 15) return { interval: '15m', range: maxBars > 500 ? '1mo' : '5d' };
   if (timeframe === 30) return { interval: '30m', range: '1mo' };
   if (timeframe === 60) return { interval: '60m', range: '3mo' };
-  if (timeframe === 16388) return { interval: '60m', range: '6mo' };
+  if (PUBLIC_HOURLY_AGGREGATION[timeframe]) return { interval: '60m', range: '6mo' };
   if (timeframe === 240) return { interval: '60m', range: '1y' };
-  if (timeframe === 16390 || timeframe === 1440) return { interval: '1d', range: '2y' };
+  if (timeframe === MT5_TF.D1 || timeframe === 1440) return { interval: '1d', range: '2y' };
+  if (timeframe === MT5_TF.W1) return { interval: '1wk', range: '10y' };
+  if (timeframe === MT5_TF.MN1) return { interval: '1mo', range: 'max' };
   if (timeframe >= 1 && timeframe <= 1440) {
     if (timeframe <= 5) return { interval: '5m', range: '5d' };
     if (timeframe <= 15) return { interval: '15m', range: '1mo' };

@@ -322,7 +322,12 @@ export class TelegramGroupSignalsService {
     }
 
     if (input.accountVolumes !== undefined) {
-      const rows = normalizeAutoTradeAccountRows(input.accountVolumes);
+      const saved = await this.links
+        .findOne({ ownerId: new Types.ObjectId(ownerId) })
+        .select('autoTradeAccounts')
+        .lean()
+        .exec();
+      const rows = normalizeAutoTradeAccountRows(input.accountVolumes, saved?.autoTradeAccounts);
       patch.autoTradeAccounts = rows;
       patch.smartOrders = syncLegacySmartOrdersFromAccountRows(rows);
       if (rows[0]) {

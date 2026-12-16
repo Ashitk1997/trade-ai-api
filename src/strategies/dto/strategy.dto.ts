@@ -76,7 +76,7 @@ export class SaveStrategyProfileDto {
   @IsOptional()
   @IsNumber()
   @Min(1)
-  /** M1–M30 minutes, or MT5 enums (e.g. H1=16385, D1=16390). */
+  /** M1–M30 minutes, or MT5 enums (e.g. H1=16385, D1=16408). */
   @Max(200_000)
   timeframe?: number;
 
@@ -222,8 +222,16 @@ export class BacktestReportDto {
   @Max(50)
   slippage?: number;
 
-  @IsIn(['TP1', 'TP2', 'TP3', 'ALL'])
-  exitMode!: 'TP1' | 'TP2' | 'TP3' | 'ALL';
+  /** TP4 exists only for the PDH/PDL sweep strategy (other strategies treat it as TP3). */
+  @IsIn(['TP1', 'TP2', 'TP3', 'TP4', 'ALL'])
+  exitMode!: 'TP1' | 'TP2' | 'TP3' | 'TP4' | 'ALL';
+
+  /** Largest SL distance in a backtest (price points). A narrower strategy SL is kept. */
+  @IsOptional()
+  @IsNumber()
+  @Min(0.1)
+  @Max(5000)
+  maxStopLossPoints?: number;
 
   /** ALL keeps every weekday. MON_WED keeps only Monday, Tuesday, and Wednesday in IST. */
   @IsOptional()

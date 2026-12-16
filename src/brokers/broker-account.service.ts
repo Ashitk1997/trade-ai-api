@@ -1,3 +1,4 @@
+import { normalizeReentrySlRows } from '../auto-trade/reentry-sl-by-symbol.util';
 import {
   BadGatewayException,
   BadRequestException,
@@ -238,7 +239,8 @@ export class BrokerAccountService {
   async listOpenPositions(
     ownerId: string,
     accountId?: string,
-    meta?: { ownerEmail?: string; includeAccountSummary?: boolean },
+    /** fresh: read the broker now instead of the few-seconds-old cached list. */
+    meta?: { ownerEmail?: string; includeAccountSummary?: boolean; fresh?: boolean },
   ) {
     const includeAccountSummary = meta?.includeAccountSummary !== false;
     const query: Record<string, unknown> = { ownerId: new Types.ObjectId(ownerId) };
@@ -276,6 +278,7 @@ export class BrokerAccountService {
         continue;
       }
       connectedAccounts += 1;
+      if (meta?.fresh) this.connections.invalidateTerminalPositionReads(account.platform, account.terminalId);
       if (includeAccountSummary) {
         try {
           const summary = await this.connections.accountSummary(account.platform, account.terminalId);
@@ -873,6 +876,21 @@ export class BrokerAccountService {
       this.logger.warn(`Order recovery read failed for ${accountId}: ${reason}`);
       return { status: 'unavailable', reason: reason.slice(0, 200) };
     }
+  }
+
+  /**
+   * Open positions and pending orders now on one account. Unlike listOpenPositions, throws when the
+   * account is not connected or cannot be read, so "nothing open" is never guessed.
+   */
+  async readLiveOrders(ownerId: string, accountId: string): Promise<{ ticket: number; comment?: string }[]> {
+    const account = await this.findOwned(ownerId, accountId);
+    if (!account.terminalId || account.connectionStatus !== 'CONNECTED') throw new Error('Account is not connected.');
+    this.connections.invalidateTerminalPositionReads(account.platform, account.terminalId);
+    const [positions, pending] = await Promise.all([
+      this.connections.listPositions(account.platform, account.terminalId),
+      this.connections.listPendingOrders(account.platform, account.terminalId),
+    ]);
+    return [...positions, ...pending].map((row) => ({ ticket: row.ticket, comment: row.comment }));
   }
 
   /**
@@ -1866,7 +1884,10 @@ export class BrokerAccountService {
     const updated: string[] = [];
     for (const accountId of input.accountIds) {
       const account = await this.findOwned(ownerId, accountId);
-      account.manualProfitProtect = settings as unknown as Record<string, unknown>;
+      // A client that does not send the per-symbol re-entry SL (older app) keeps the stored list.
+      const kept = settings.reEntrySlBySymbol
+        ?? normalizeReentrySlRows((account.manualProfitProtect as { reEntrySlBySymbol?: unknown } | undefined)?.reEntrySlBySymbol);
+      account.manualProfitProtect = { ...settings, ...(kept ? { reEntrySlBySymbol: kept } : {}) } as unknown as Record<string, unknown>;
       await account.save();
       updated.push(String(account.id));
     }

@@ -87,6 +87,13 @@ export class CandlestickBacktestDto {
   @Max(100)
   lots?: number;
 
+  /** Every trade uses exactly this SL distance (price points). Omit for the pattern SL. */
+  @IsOptional()
+  @IsNumber()
+  @Min(0.1)
+  @Max(5000)
+  maxStopLossPoints?: number;
+
   @IsOptional()
   @IsObject()
   profitProtection?: Record<string, unknown>;

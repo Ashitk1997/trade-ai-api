@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, PipelineStage } from 'mongoose';
+import { Model } from 'mongoose';
 import { FusionService, SymbolFusionResult } from '../sentiment/fusion.service';
 import type { MarketBiasSummary } from '../sentiment/market-bias.util';
 import { fusionStrategyDisplayName } from '../common/strategy-display.util';
@@ -10,7 +10,9 @@ import type { AlertSettingsDocument } from '../settings/schemas/alert-settings.s
 import { AlertEvent } from './schemas/alert-event.schema';
 import { TelegramService } from './telegram.service';
 import { SettingsService } from '../settings/settings.service';
+import { defaultSymbols } from '../common/config.helpers';
 import { shouldSkipSymbolAlerts } from '../common/market-hours';
+import { tfMs } from '../market-data/journal-candles.util';
 import { AlertOutcomeService } from './alert-outcome.service';
 import { PushNotificationService } from '../../notifications/push-notification.service';
 import { FusionDirectionService } from '../direction/fusion-direction.service';
@@ -35,7 +37,7 @@ export class AlertsService implements OnModuleInit {
     @Optional() private readonly directions?: FusionDirectionService,
   ) {}
 
-  /** One stored row per symbol + timeframe + side (no time bucket). */
+  /** One current row per owner + symbol + timeframe + side; earlier signals are archived under another key. */
   dedupeKey(r: SymbolFusionResult): string {
     return `${r.symbol}:${r.timeframe}:${r.decision}`;
   }
@@ -51,15 +53,16 @@ export class AlertsService implements OnModuleInit {
     }
   }
 
-  /** Keep newest per symbol+timeframe+decision; align dedupeKey; drop extras. */
+  /**
+   * Keep the newest current alert per owner+symbol+timeframe+decision; align dedupeKey; drop extras.
+   * Archived alerts are real earlier signals, never duplicates.
+   */
   async cleanupDuplicates(): Promise<number> {
-    const groups = await this.alertModel.aggregate<{
-      _id: { symbol: string; timeframe: string; decision: string };
-      docs: { id: unknown; createdAt: Date }[];
-    }>([
+    const groups = await this.alertModel.aggregate<{ docs: { id: unknown; createdAt: Date }[] }>([
+      { $match: { archivedAt: null } },
       {
         $group: {
-          _id: { symbol: '$symbol', timeframe: '$timeframe', decision: '$decision' },
+          _id: { ownerId: '$ownerId', symbol: '$symbol', timeframe: '$timeframe', decision: '$decision' },
           docs: { $push: { id: '$_id', createdAt: '$createdAt' } },
           count: { $sum: 1 },
         },
@@ -79,7 +82,10 @@ export class AlertsService implements OnModuleInit {
       await this.alertModel.deleteMany({ _id: { $in: idsToDelete } });
     }
 
-    const survivors = await this.alertModel.find({}).select('symbol timeframe decision dedupeKey').lean();
+    const survivors = await this.alertModel
+      .find({ archivedAt: null })
+      .select('symbol timeframe decision dedupeKey')
+      .lean();
     for (const doc of survivors) {
       const expected = `${doc.symbol}:${doc.timeframe}:${doc.decision}`;
       if (doc.dedupeKey !== expected) {
@@ -87,24 +93,7 @@ export class AlertsService implements OnModuleInit {
       }
     }
 
-    let removedByKey = 0;
-    const dupKeys = await this.alertModel.aggregate<{ _id: string; docs: { id: unknown; createdAt: Date }[] }>([
-      { $group: { _id: '$dedupeKey', docs: { $push: { id: '$_id', createdAt: '$createdAt' } }, count: { $sum: 1 } } },
-      { $match: { count: { $gt: 1 } } },
-    ]);
-    const keyDeletes: unknown[] = [];
-    for (const g of dupKeys) {
-      const sorted = [...g.docs].sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-      );
-      for (let i = 1; i < sorted.length; i++) keyDeletes.push(sorted[i].id);
-    }
-    if (keyDeletes.length) {
-      const r = await this.alertModel.deleteMany({ _id: { $in: keyDeletes } });
-      removedByKey = r.deletedCount ?? 0;
-    }
-
-    return idsToDelete.length + removedByKey;
+    return idsToDelete.length;
   }
 
   async deleteAll(ownerId: string): Promise<number> {
@@ -121,25 +110,12 @@ export class AlertsService implements OnModuleInit {
       this.logger.warn(`Alert outcome refresh skipped: ${(e as Error).message}`);
     }
 
-    const match: Record<string, string> = { ownerId };
-    if (symbol) match.symbol = symbol.toUpperCase();
+    // Alerts of switched-off symbols stay stored and show again when the symbol is turned back on.
+    const { visible } = await this.settings.symbolView(ownerId);
+    const stored = symbol ? [symbol.toUpperCase()] : ((await this.alertModel.distinct('symbol', { ownerId })) as string[]);
+    const match = { ownerId, symbol: { $in: stored.filter(visible) } };
 
-    const pipeline: PipelineStage[] = [];
-    if (Object.keys(match).length) pipeline.push({ $match: match });
-    pipeline.push(
-      { $sort: { createdAt: -1 } },
-      {
-        $group: {
-          _id: { symbol: '$symbol', timeframe: '$timeframe', decision: '$decision' },
-          doc: { $first: '$$ROOT' },
-        },
-      },
-      { $replaceRoot: { newRoot: '$doc' } },
-      { $sort: { createdAt: -1 } },
-      { $limit: limit },
-    );
-
-    return this.alertModel.aggregate(pipeline);
+    return this.alertModel.find(match).sort({ createdAt: -1 }).limit(limit).lean();
   }
 
   /** Fields that may change every scan (never overwrite frozen entry/SL/TP on existing alerts). */
@@ -223,6 +199,56 @@ export class AlertsService implements OnModuleInit {
     }
   }
 
+  /** Marks stored BUY/SELL alerts as ended when this scan no longer shows that side. Keeps the first end time. */
+  private async endLeftSignals(ownerId: string, results: SymbolFusionResult[], now: Date): Promise<void> {
+    const keys = results.flatMap((r) =>
+      (['BUY', 'SELL'] as const)
+        .filter((side) => side !== r.decision)
+        .map((side) => this.dedupeKey({ ...r, decision: side })),
+    );
+    if (!keys.length) return;
+    await this.alertModel.updateMany(
+      { ownerId, dedupeKey: { $in: keys }, signalEndedAt: null },
+      { $set: { signalEndedAt: now } },
+    );
+  }
+
+  /**
+   * A switched-off symbol is no longer scanned: end its open signals, so that turning it on again later
+   * gives a new alert instead of continuing the old one.
+   */
+  private async endHiddenSignals(ownerId: string, now: Date): Promise<void> {
+    const { visible } = await this.settings.symbolView(ownerId);
+    const hidden = defaultSymbols(this.config).filter((symbol) => !visible(symbol));
+    if (!hidden.length) return;
+    await this.alertModel.updateMany(
+      { ownerId, symbol: { $in: hidden }, archivedAt: null, signalEndedAt: null },
+      { $set: { signalEndedAt: now } },
+    );
+  }
+
+  /**
+   * The signal is on again and a row exists. Away for at least one candle of its timeframe: archive the old
+   * row so a new alert is created (true). Shorter: score flicker or a brief data gap, same signal (false).
+   */
+  private async archiveIfReturned(
+    existing: { _id: unknown; signalEndedAt?: Date },
+    key: string,
+    timeframe: string,
+    now: Date,
+  ): Promise<boolean> {
+    if (!existing.signalEndedAt) return false;
+    if (now.getTime() - new Date(existing.signalEndedAt).getTime() < tfMs(timeframe, 1)) {
+      await this.alertModel.updateOne({ _id: existing._id }, { $unset: { signalEndedAt: 1 } });
+      return false;
+    }
+    await this.alertModel.updateOne(
+      { _id: existing._id, dedupeKey: key },
+      { $set: { dedupeKey: `${key}:${String(existing._id)}`, archivedAt: now } },
+    );
+    return true;
+  }
+
   getLastMarketBias(ownerId: string): MarketBiasSummary | null {
     return this.lastMarketBiasByOwner.get(ownerId) ?? null;
   }
@@ -249,6 +275,9 @@ export class AlertsService implements OnModuleInit {
     this.lastMarketBiasByOwner.set(ownerId, bias);
     const settings = await this.settings.getOrCreate(ownerId);
     let created = 0;
+    const now = new Date();
+    await this.endLeftSignals(ownerId, pulse.symbols, now);
+    await this.endHiddenSignals(ownerId, now);
 
     for (const result of pulse.symbols) {
       if (result.decision === 'WAIT') continue;
@@ -258,9 +287,9 @@ export class AlertsService implements OnModuleInit {
 
       const existing = await this.alertModel
         .findOne({ ownerId, dedupeKey: key })
-        .select('_id telegramSentAt telegramMessageId')
+        .select('_id telegramSentAt telegramMessageId signalEndedAt')
         .lean();
-      if (existing) {
+      if (existing && !(await this.archiveIfReturned(existing, key, result.timeframe, now))) {
         await this.alertModel.updateOne(
           { _id: existing._id },
           { $set: this.buildMutableFields(ownerId, result, pulse.marketPulse, key) },
@@ -307,7 +336,8 @@ export class AlertsService implements OnModuleInit {
       }
     }
 
-    await this.maybeSendMarketBiasTelegram(ownerId, bias, created);
+    // Nothing scanned (all symbols off, or the market of the enabled ones is closed): no guide to send.
+    if (pulse.symbols.length) await this.maybeSendMarketBiasTelegram(ownerId, bias, created);
 
     this.lastPipelineRun = new Date();
     this.lastPipelineCreated += created;
@@ -347,7 +377,7 @@ export class AlertsService implements OnModuleInit {
       lastRunAt: this.lastPipelineRun?.toISOString() ?? null,
       lastCreated: this.lastPipelineCreated,
       note_mr:
-        'Manual Scan आवश्यक नाही — API चालू असताना दर ~3 मिनिटांनी 5m/15m/1h/4h वर आपोआप fusion scan. नवीन BUY/SELL वर push + Telegram (जुने dedupe key वर पुन्हा Telegram नाही).',
+        'Manual Scan आवश्यक नाही — API चालू असताना दर ~3 मिनिटांनी 5m/15m/1h/4h वर आपोआप fusion scan. नवीन BUY/SELL वर push + Telegram (चालू signal वर पुन्हा Telegram नाही; signal किमान एक candle बंद राहून परत आला तर नवीन alert).',
     };
   }
 }
