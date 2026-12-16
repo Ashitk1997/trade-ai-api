@@ -27,6 +27,7 @@ import {
   type PlanFeature,
 } from './plan-features';
 import { parseEnvBool } from '../config/parse-env-bool';
+import { isIndiaOpen } from '../india/common/india-open';
 import {
   isStarterMarketTrialActive,
   trialMarketDaysRemaining,
@@ -184,6 +185,8 @@ export class BillingService {
       /** Only what a running paid plan or a running add-on grants: not the free trial, not an ended plan. */
       paidFeatures: owner ? PLAN_FEATURES.map((f) => f.key) : paidFeatures,
       featureAccessEnforced: this.featureAccessEnforced(),
+      /** Apps show the India auto trade menu to customers only when this is true. Admins always see it. */
+      indiaOpen: isIndiaOpen(this.config),
     };
   }
 

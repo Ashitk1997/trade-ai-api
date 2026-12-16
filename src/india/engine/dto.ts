@@ -9,6 +9,15 @@ export class ConnectAccountDto {
   @IsString() @IsNotEmpty() @MaxLength(4000) accessToken!: string;
 }
 
+export class StartLoginDto {
+  @IsString() @IsNotEmpty() brokerId!: string;
+  @IsOptional() @IsString() @MaxLength(40) clientId?: string;
+}
+
+export class FinishLoginDto {
+  @IsString() @IsNotEmpty() @MaxLength(500) tokenId!: string;
+}
+
 export class CreateDeploymentDto {
   @IsIn(STRATEGIES.map((strategy) => strategy.id)) strategyId!: string;
   @IsIn([...UNDERLYINGS]) underlying!: string;

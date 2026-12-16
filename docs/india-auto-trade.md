@@ -8,6 +8,7 @@ Auto trade for Indian index options (NIFTY, BANKNIFTY, SENSEX). **Paper trading 
 |---|---|---|
 | `trade-ai-api` (`dist/main.js`) | `/india/*` routes, login, billing, forex | the API URL |
 | `trade-ai-india-worker` (`dist/india-worker.js`) | India trade engine | none |
+| one for each running backtest (`dist/india-backtest.js`) | started by the worker, ends by itself | none |
 
 They talk only through the database `INDIA_DB_NAME` (default `trade_ai_india`, on the same MongoDB server). The MongoDB user must be allowed to read and write it. Either process can be restarted without touching the other.
 
@@ -21,6 +22,61 @@ Run one worker. If a second one is started by mistake it stands by: only the hol
 
 Prices are checked about once a second (Dhan's quote limit). Paper fills use the option's last traded price, and P&L is before brokerage and taxes. Strike, expiry and lot size come from Dhan's daily instrument file. There is no limit on trades or on daily loss.
 
+Entry is a stop order (the index breaks through the entry) or, when the strategy asks for it, a limit order (the index comes back to the entry). A strategy can also have a first target: half is sold there and the stop moves to the entry.
+
+The user gets a notification for each paper entry, first target and exit (`engine/trade-alert.service.ts`, sent by the API within about 5 seconds).
+
+### Opening Range Retest
+
+Code: `src/india/strategy/opening-range-retest.ts`. 5-minute candles, NIFTY, BANKNIFTY or SENSEX, buy and sell.
+
+1. Range: high and low of 09:15 to 09:30.
+2. Breakout: a candle closes beyond the range, and the one before it did not.
+3. Retest: a later candle touches the level and closes beyond it again. A candle that touches it but closes inside is not a retest; the next candles can still be one.
+4. Entry: a limit order at the range high (buy) or low (sell). It waits until 15:15.
+5. Stop loss: the lowest low (buy) or highest high (sell) since the breakout candle, plus the SL buffer (suggested 0.1 point, 2 ticks).
+6. Half is sold at 1:1, then the stop is at the entry. The rest is sold at 1:2. So lots must be 2, 4, 6…
+7. One trade at a time, any number a day. After a trade a new breakout is needed.
+
+The previous day's high and low do not affect trades. If one of the first three candles is missing, there is no trade that day.
+
+### 15m Range Retest (50% SL)
+
+Code: `src/india/strategy/opening-range-midpoint.ts`. Same range and candles as above, different entry, stop and target.
+
+1. Breakout: a 5-minute candle closes beyond the 09:15 to 09:30 range, and the one before it did not.
+2. Entry: at the first touch of the broken level after that, without waiting for a candle to close (limit order until 15:15).
+3. Stop loss: the middle of the range (plus the SL buffer, suggested 0).
+4. Target: 1:2. Everything is sold at once, so any number of lots works. (The previous swing as a nearer target was tried: a higher win rate but a worse result on all three indices.)
+5. One trade at a time, any number a day, each after a new breakout.
+
+### 15m Range + PDH/PDL Retest (1:5)
+
+In the same file. Like the strategy above with two differences: it buys only when the range high is above the previous day's high (sells only when the range low is below the previous day's low), and the target is 1:5, so most winners run until 15:15.
+
+On BANKNIFTY it trades only on the day its options expire (now once a month; the trading day before when that is a holiday), live and in the backtest. `expiryDayOnly` in the strategy sets this. The engine takes the expiry from the broker's contract list, the backtest from `premium.ts`.
+
+It was chosen on index data of 2022 to 2024 and checked on 2025 and 2026. The advantage is small and not proven with real option prices. `india.spec.ts` ("live and backtest") checks that the live engine makes the same trades as the backtest.
+
+The backtest report shows the previous day's high and low for every trade of every strategy. They affect only the trades of the last strategy.
+
+## Backtest
+
+On the same page, for everyone who may use India auto trade. Code: `src/india/backtest/`.
+
+- The worker starts each backtest as a process of its own, so live trades are not delayed. At most 2 run at a time, and 1 for each user. Nothing extra has to be deployed.
+- Setups, entry, exit and the 15:15 close use the live code (`strategy/`, `engine/rules.ts`), on one-minute index candles. A new strategy works in the backtest by itself.
+- The option is the strike nearest to the index at the entry, priced with Dhan's one-minute expired option data. Inside a minute, its price is taken at the same point of its high-low range as the index in its own range.
+- If stop loss and another level are touched in the same minute, the stop loss counts. Slippage is not included.
+- Today's lot size and today's charges (`charges.ts`, rates of April 2026) are used for every date. Check the rates after each budget.
+- A trade without a price at Dhan is listed as "No data" and is in no total.
+- Index candles come from Upstox when `UPSTOX_ANALYTICS_TOKEN` is set (from January 2022), else from the user's broker. Option prices always come from the user's broker. A user without a connected broker gets the result in index points, plus an estimated P&L in rupees for the chosen lots after charges. The option prices for it are calculated (`premium.ts`, Black-Scholes) from the index, India VIX and the days left to the nearest expiry. On at-the-money options of November and December 2026 they were usually within 10 to 15 percent of the real prices. The result of a trade is less certain than one price: for 22 BANKNIFTY trades of November and December 2026 the real premiums lost 857 points and the calculated ones 464. Expiry days could not be checked. Expiry weekdays are in the same file: change them when an exchange does. The lot size is read from Dhan's public instrument file. In both cases the report also shows about what the option costs at the stop and the targets.
+- Upstox allows 2,000 requests in 30 minutes for the token, shared with the India candlestick page. One year needs about 28 (index and India VIX). Before customers use it, check with Upstox that results for other people may be made with this token.
+- Limits: 1 year for each run, 5 years back. The last 20 runs of a user are kept.
+- Speed: in points a few seconds. In rupees one Dhan request a second, so live trading keeps the rest of Dhan's limit. One day with trades needs one to a few requests.
+
+Still to be checked with a real Dhan login: that BANKNIFTY and SENSEX history exists, and that `expiryCode` 1 with `WEEK` is the nearest expiry also in the week of a monthly expiry.
+
 ## Plans
 
 - Feature key `india_auto_trade`. It is sold separately: no forex plan and no free trial includes it, and it is checked even when `PLAN_FEATURE_ACCESS` is off.
@@ -33,19 +89,36 @@ Prices are checked about once a second (Dhan's quote limit). Paper fills use the
 
 1. In `.env` set `INDIA_ENCRYPTION_KEY` (see `.env.example`). Without it the forex API works as before, India login is refused and the worker does not start.
 2. Local: `npm run dev:all` runs the API and the worker together and restarts both when code changes (`npm run start:dev` runs only the API). Server: `bash deploy.sh` in `release-api/` starts both.
-3. Keep `INDIA_ACCESS=admin` until it is opened to customers, then set `all` and restart the API.
+3. Keep `INDIA_ACCESS=admin` until it is opened to customers, then set `all` and restart the API. The menu link appears for customers on the web and in the app at that point, with a lock when their plan does not include India.
 
 Tests: `npm test -- src/india/`.
 
 ## Add a broker
 
-Implement `BrokerAdapter` (`src/india/broker/broker.types.ts`), then register it in `src/india/broker/broker.registry.ts` and as a provider in `src/india/india-core.module.ts`. The engine, strategies and pages need no change if the broker logs in with a client id and access token.
+Implement `BrokerAdapter` (`src/india/broker/broker.types.ts`), then register it in `src/india/broker/broker.registry.ts` and as a provider in `src/india/india-core.module.ts`. `indexHistory` and `optionHistory` are optional: without them the broker has no backtest. The engine, strategies and pages need no change if the broker logs in with a client id and access token.
 
 ## Add a strategy
 
-Implement `Strategy` (`src/india/strategy/strategy.types.ts`) and add it to `src/india/strategy/strategy.registry.ts`. It appears on the web page and in the app by itself.
+Implement `Strategy` (`src/india/strategy/strategy.types.ts`) and add it to `src/india/strategy/strategy.registry.ts`. It appears on the web page and in the app by itself. Optional settings there: allowed timeframes, even lots, suggested SL buffer, one trade at a time.
 
 ## Dhan
 
 - Needs a client id, an access token (valid 24 hours) and the paid Data API plan.
-- The worker renews a token that is still valid, starting 6 hours before it expires. After it has expired, the user must paste a new one.
+- The worker renews a token that is still valid, starting 6 hours before it expires. After it has expired, the user must connect again. Dhan documents renewal only for tokens created in Dhan Web, so after "Login with Dhan" expect to log in once a day.
+- The user gets a notification (phone push and the in-app list) up to 2 hours before the login ends when it was not renewed, and one after it has ended. They are sent by the API on weekdays from 08:00 to 15:30 IST, and only while a strategy is running or a trade is open. A login that Dhan ends early (a newer token was created) is shown only on the India page.
+- Dhan keeps one token active at a time: creating or logging in to a new one ends the old one.
+
+### Login with Dhan
+
+The user logs in on Dhan's own page with mobile number and OTP or PIN; this app never sees them. Set one pair of keys in `.env` and restart the API:
+
+| Keys | Who can log in |
+|---|---|
+| `DHAN_API_KEY`, `DHAN_API_SECRET` | Only the Dhan account that created the key (Dhan Web, Profile, Trading & Data APIs, API key). Valid 12 months. |
+| `DHAN_PARTNER_ID`, `DHAN_PARTNER_SECRET` | Every Dhan customer. Dhan gives these after approving the partner application. |
+
+Register this redirect URL at Dhan: `<web address>/india-auto-trade`. The address must be the one the user has open and is logged in on. From the mobile app the phone must be able to open it too, so `localhost` works only for the web page on the same computer.
+
+### Sandbox
+
+`https://sandbox.dhan.co/v2` has order endpoints and candles but no live prices (`/marketfeed/ltp`), and needs its own client id and token. It cannot run paper trading. It is meant for testing order placement, when live orders are built.

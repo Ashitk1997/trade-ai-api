@@ -12,12 +12,20 @@ import { BillingService } from '../billing/billing.service';
 import { validateEnvironment } from '../config/env.validation';
 import { TradingAuditModule } from '../modules/audit/trading-audit.module';
 import { PlatformModule } from '../modules/platform/platform.module';
+import { BacktestDispatcher } from './backtest/backtest-dispatcher.service';
+import { BacktestRunner } from './backtest/backtest-runner.service';
+import { groupMinutes, runDay } from './backtest/simulate';
+import { Backtest } from './backtest/backtest.schema';
+import { DhanAdapter } from './broker/dhan/dhan.adapter';
 import { IndiaAccessService } from './common/india-access.service';
 import { EngineService } from './engine/engine.service';
 import { BrokerAccount, Deployment, Trade } from './engine/schemas';
+import { TokenReminderService } from './engine/token-reminder.service';
+import { TradeAlertService } from './engine/trade-alert.service';
 import { INDIA_CONNECTION } from './india-database.module';
 import { IndiaWorkerService } from './india-worker.service';
 import { IndiaModule } from './india.module';
+import { findStrategy } from './strategy/strategy.registry';
 
 /** The API module and the worker as two separate apps on one real database. Only Dhan's servers are faked. */
 function testApiModule() {
@@ -48,14 +56,55 @@ const CSV = [
   'NSE,D,101,OPTIDX,NIFTY,NIFTY 22 DEC 25000 CALL,65.0,2026-12-22,25000.0,CE',
   'NSE,D,102,OPTIDX,NIFTY,NIFTY 22 DEC 25050 CALL,65.0,2026-12-22,25050.0,CE',
   'NSE,D,103,OPTIDX,NIFTY,NIFTY 22 DEC 25050 PUT,65.0,2026-12-22,25050.0,PE',
+  'NSE,D,999,OPTIDX,NIFTY,NIFTY FAR 25050 CALL,65.0,2099-12-29,25050.0,CE',
   'NSE,D,104,OPTIDX,NIFTY,NIFTY 29 DEC 25050 CALL,65.0,2026-12-29,25050.0,CE',
 ].join('\n');
 
-const dhan = { prices: {} as Record<string, Record<string, number>>, candles: [] as number[][], reject: false };
+const BT_DAY = '2026-06-10';
+/** One minute in each 15-minute candle is enough to build the candle. */
+const BT_PATTERN = [
+  ['09:15', 25010, 25020, 25000, 25015], ['09:30', 25015, 25025, 25005, 25010], ['09:45', 25010, 25022, 25002, 25012],
+  ['10:00', 25010, 25015, 24985, 24995], ['10:15', 24990, 25030, 24980, 25025],
+] as const;
+/** A day with an opening range of 25000 to 25020, a breakout at 09:30, a retest at 09:35, then entry and both targets. */
+const ORR_DAY = '2026-07-08';
+const ORR_PATTERN = [
+  ['09:15', 25010, 25020, 25000, 25015], ['09:20', 25015, 25018, 25002, 25010], ['09:25', 25010, 25015, 25005, 25012],
+  ['09:30', 25012, 25040, 25010, 25035], ['09:35', 25035, 25038, 25019, 25030],
+] as const;
+const ORR_LATER = [
+  ['09:40', 25030, 25030, 25019, 25022], ['09:41', 25022, 25032, 25021, 25031], ['09:42', 25031, 25045, 25030, 25044],
+] as const;
+const dhan = { upstox: [] as string[], rolling: [] as Array<Record<string, unknown>>, flaky: 0, noOptions: false, logins: [] as string[], loginClient: '1000', prices: {} as Record<string, Record<string, number>>, candles: [] as number[][], reject: false as boolean | '808' };
 const realFetch = global.fetch;
 
 function fakeDhan(url: string, init?: RequestInit): Response {
+  if (url.startsWith('https://api.upstox.com/v3/historical-candle/')) {
+    dhan.upstox.push(decodeURIComponent(url));
+    if ((init!.headers as Record<string, string>).Authorization !== 'Bearer upstox-token') {
+      return Response.json({ status: 'error', errors: [{ message: 'Invalid token' }] }, { status: 401 });
+    }
+    const [to, from] = url.split('/').slice(-2);
+    if (decodeURIComponent(url).includes('India VIX')) {
+      const candles = BT_DAY >= from && BT_DAY <= to ? [[`${BT_DAY}T09:15:00+05:30`, 14, 14, 14, 14, 0, 0]] : [];
+      return Response.json({ status: 'success', data: { candles } });
+    }
+    // Upstox sends the newest candle first.
+    const rows = BT_DAY >= from && BT_DAY <= to
+      ? [...BT_PATTERN, ['10:30', 25022, 25028, 25020, 25025], ['10:31', 25025, 25035, 25025, 25034], ['10:40', 25034, 25150, 25034, 25140]] : [];
+    const candles = rows.map(([time, ...prices]) => [`${BT_DAY}T${time}:00+05:30`, ...prices, 0, 0]).reverse();
+    return Response.json({ status: 'success', data: { candles } });
+  }
   if (url.includes('scrip-master')) return new Response(CSV);
+  if (url.startsWith('https://auth.dhan.co')) {
+    const keys = init!.headers as Record<string, string>;
+    dhan.logins.push(url);
+    if (url.includes('/partner/') ? keys.partner_secret !== 'ps' : keys.app_secret !== 'as') return Response.json({}, { status: 401 });
+    if (url.endsWith('/partner/generate-consent')) return Response.json({ consentId: 'c-1', consentStatus: 'GENERATED' });
+    if (url.includes('/app/generate-consent')) return Response.json({ consentAppId: 'a-1', status: 'success' });
+    return Response.json({ dhanClientId: dhan.loginClient, accessToken: 'otp-token' });
+  }
+  if (dhan.reject === '808') return Response.json({ data: { 808: 'Authentication Failed' }, status: 'failed' }, { status: 401 });
   if (dhan.reject) return Response.json({ errorCode: 'DH-901', errorMessage: 'Invalid token' }, { status: 401 });
   const body = JSON.parse(String(init?.body ?? '{}'));
   if (url.endsWith('/marketfeed/ltp')) {
@@ -67,6 +116,43 @@ function fakeDhan(url: string, init?: RequestInit): Response {
       }
     }
     return Response.json({ data, status: 'success' });
+  }
+  if (url.endsWith('/charts/rollingoption')) {
+    dhan.rolling.push(body);
+    if (dhan.noOptions || ![BT_DAY, ORR_DAY].includes(body.fromDate)) return Response.json({ errorCode: 'DH-907', errorMessage: 'No data' }, { status: 400 });
+    // The index rises through two strikes, so the rolling series change strike at 10:40.
+    const offset = Number(String(body.strike).replace('ATM', '') || 0);
+    const rows = body.fromDate === ORR_DAY
+      ? [['09:40', 25000, 100, 104], ['09:41', 25050, 106, 110], ['09:42', 25050, 112, 120]] as const
+      : [['10:31', 25050, 100, 104], ['10:40', 25150, 160, 170]] as const;
+    const ce = {
+      timestamp: rows.map(([time]) => ist(`${time}:00`, body.fromDate)),
+      strike: rows.map(([, atm]) => atm + offset * 50),
+      open: rows.map(([, , low]) => low), low: rows.map(([, , low]) => low),
+      high: rows.map(([, , , high]) => high), close: rows.map(([, , , high]) => high),
+    };
+    return Response.json({ data: { ce, pe: null } });
+  }
+  if (url.endsWith('/charts/intraday') && body.fromDate < '2026-12-01') {
+    if (dhan.flaky > 0) {
+      dhan.flaky -= 1;
+      return Response.json({ errorCode: 'DH-904', errorMessage: 'Too many requests' }, { status: 429 });
+    }
+    if (ORR_DAY >= body.fromDate && ORR_DAY <= body.toDate) {
+      const rows = [...ORR_PATTERN, ...ORR_LATER];
+      const pick = (i: 1 | 2 | 3 | 4) => rows.map((row) => row[i]);
+      return Response.json({ timestamp: rows.map(([time]) => ist(`${time}:00`, ORR_DAY)), open: pick(1), high: pick(2), low: pick(3), close: pick(4) });
+    }
+    if (BT_DAY < body.fromDate || BT_DAY > body.toDate) return Response.json({ errorCode: 'DH-907', errorMessage: 'No data' }, { status: 400 });
+    const rows = [
+      ...BT_PATTERN,
+      ['10:30', 25022, 25028, 25020, 25025], // below the entry
+      ['10:31', 25025, 25035, 25025, 25034], // entry 25030 in the middle of the minute
+      ['10:40', 25034, 25150, 25034, 25140], // target
+    ] as const;
+    const times = rows.map(([time]) => ist(`${time}:00`, BT_DAY));
+    const pick = (i: 1 | 2 | 3 | 4) => rows.map((row) => row[i]);
+    return Response.json({ timestamp: times, open: pick(1), high: pick(2), low: pick(3), close: pick(4) });
   }
   if (url.endsWith('/charts/intraday')) {
     const column = (i: number) => dhan.candles.map((row) => row[i]);
@@ -109,12 +195,20 @@ describe('India paper trading', () => {
       INDIA_ENCRYPTION_KEY: 'ab'.repeat(32),
       INDIA_ACCESS: 'admin',
       PLAN_FEATURE_ACCESS: 'false',
+      UPSTOX_ANALYTICS_TOKEN: '',
+      FIREBASE_SERVICE_ACCOUNT_JSON: '',
+      FIREBASE_SERVICE_ACCOUNT_PATH: '',
+      DHAN_API_KEY: '',
+      DHAN_API_SECRET: '',
+      DHAN_PARTNER_ID: '',
+      DHAN_PARTNER_SECRET: '',
     });
     global.fetch = (async (url: string, init?: RequestInit) => fakeDhan(String(url), init)) as typeof fetch;
     app = await NestFactory.create(testApiModule(), { logger: false, abortOnError: false });
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
     await app.listen(0, '127.0.0.1');
     base = await app.getUrl();
+    app.get(TradeAlertService).onApplicationShutdown(); // the tests call check() with their own clock
     await app.get<Connection>(getConnectionToken()).collection('users').insertMany([
       { _id: new Types.ObjectId(OWNER), email: 'owner@example.com', role: 'super_admin' },
       { _id: new Types.ObjectId(CUSTOMER), email: 'customer@example.com', role: 'user' },
@@ -372,10 +466,504 @@ describe('India paper trading', () => {
     expect((await call('DELETE', '/india/account')).status).toBe(409);
   });
 
+  it('tells the apps to show the India menu to customers only when access is opened', async () => {
+    const billing = app.get(BillingService);
+    const config = app.get(ConfigService);
+    expect((await billing.getSubscription(CUSTOMER)).indiaOpen).toBe(false);
+    config.set('INDIA_ACCESS', 'all');
+    try {
+      expect((await billing.getSubscription(CUSTOMER)).indiaOpen).toBe(true);
+      expect((await call('GET', '/india/overview', undefined, CUSTOMER, 'user')).status).toBe(200);
+    } finally {
+      config.set('INDIA_ACCESS', 'admin');
+    }
+  });
+
+  describe('Opening Range Retest', () => {
+    const setUp = async () => {
+      await deployments.deleteMany({});
+      dhan.candles = ORR_PATTERN.map(([time, ...prices]) => [ist(`${time}:00`), ...prices]);
+      dhan.prices.IDX_I[13] = 25030;
+      const created = await call('POST', '/india/deployments', {
+        strategyId: 'OPENING_RANGE_RETEST', underlying: 'NIFTY', timeframe: 5, lots: 2, slBufferPoints: 0.1,
+      });
+      expect(created.status).toBe(201);
+      await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('09:30:00') } });
+      await run(ist('09:40:03'));
+      return String(created.body._id);
+    };
+    const at = async (time: string, index: number, option: number) => {
+      dhan.prices.IDX_I[13] = index;
+      dhan.prices.NSE_FNO[101] = option;
+      await run(ist(time));
+      return only();
+    };
+
+    it('waits with a limit order, sells half at TP1 and the rest at the entry', async () => {
+      await setUp();
+      expect(await only()).toMatchObject({
+        status: 'WAITING', entryType: 'LIMIT', side: 'BUY', spotEntry: 25020, spotStop: 25009.9, spotTarget1: 25030.1, spotTarget: 25040.2,
+      });
+      // Already beyond both targets: a limit order keeps waiting.
+      expect((await at('09:41:00', 25050, 140)).status).toBe('WAITING');
+      expect(await at('09:42:00', 25020, 120)).toMatchObject({ status: 'OPEN', strike: 25000, quantity: 130, entryPrice: 120, target1Done: false });
+      expect(await at('09:43:00', 25031, 126)).toMatchObject({ status: 'OPEN', target1Done: true, target1Quantity: 65, target1Price: 126, quantity: 130 });
+      expect((await at('09:43:01', 25031, 127)).target1Price).toBe(126);
+      expect(await at('09:44:00', 25019, 119)).toMatchObject({ status: 'CLOSED', exitReason: 'BREAKEVEN', exitPrice: 119, pnl: 325 });
+      const { body } = await call('GET', '/india/overview');
+      expect(body.history[0]).toMatchObject({ spotTarget1: 25030.1, target1Price: 126, target1Quantity: 65 });
+    });
+
+    it('sells the rest at TP2, and everything at the stop before TP1', async () => {
+      await setUp();
+      await at('09:42:00', 25020, 120);
+      await at('09:43:00', 25031, 126);
+      expect(await at('09:44:00', 25041, 131)).toMatchObject({ exitReason: 'TARGET', pnl: 1105 });
+      await trades.deleteMany({});
+      await setUp();
+      await at('09:42:00', 25020, 120);
+      const lost = await at('09:43:00', 25009, 110);
+      expect(lost).toMatchObject({ exitReason: 'STOP_LOSS', pnl: -1300 });
+      expect(lost.target1Price).toBeUndefined();
+    });
+
+    it('opens no second trade while one is open, and needs a new breakout after it', async () => {
+      const id = await setUp();
+      await at('09:42:00', 25020, 120);
+      dhan.candles.push([ist('09:40:00'), 25030, 25031, 25015, 25018], [ist('09:45:00'), 25018, 25035, 25018, 25033], [ist('09:50:00'), 25033, 25034, 25019, 25028]);
+      await run(ist('09:55:03'));
+      expect(await trades.countDocuments()).toBe(1);
+      await at('09:56:00', 25009, 110);
+      await deployments.updateOne({ _id: id }, { $set: { lastBarTime: ist('09:45:00') } });
+      await run(ist('09:56:30'));
+      expect(await trades.countDocuments()).toBe(1);
+      expect((await deployments.findOne().lean())!.lastBarTime).toBe(ist('09:50:00'));
+    });
+
+    it('refuses other timeframes and an odd number of lots', async () => {
+      const id = await setUp();
+      const create = (change: object) => call('POST', '/india/deployments', {
+        strategyId: 'OPENING_RANGE_RETEST', underlying: 'SENSEX', timeframe: 5, lots: 2, slBufferPoints: 0.1, ...change,
+      });
+      expect((await create({ timeframe: 15 })).body.message).toMatch(/only on 5 min/);
+      expect((await create({ lots: 3 })).body.message).toMatch(/2, 4, 6/);
+      expect((await call('PATCH', `/india/deployments/${id}`, { lots: 1 })).status).toBe(400);
+      expect((await call('POST', '/india/backtests', {
+        strategyId: 'OPENING_RANGE_RETEST', underlying: 'NIFTY', timeframe: 15, lots: 2, slBufferPoints: 0.1, from: '2026-07-01', to: '2026-07-31',
+      })).status).toBe(400);
+    });
+
+    it('tells the user about the entry, TP1 and the exit, once each', async () => {
+      const forex = app.get<Connection>(getConnectionToken());
+      await forex.collection('push_notification_logs').deleteMany({});
+      const alerts = app.get(TradeAlertService);
+      const seen = async (time: string) => {
+        await alerts.check(ist(time) * 1000);
+        await alerts.check(ist(time) * 1000 + 1000);
+        await new Promise((done) => setTimeout(done, 300));
+        return (await forex.collection('push_notification_logs').find().sort({ _id: 1 }).toArray()).map((row) => row.title as string);
+      };
+      await setUp();
+      expect(await seen('09:41:00')).toEqual([]);
+      const { optionSymbol } = await at('09:42:00', 25020, 120);
+      const expected = [`Bought ${optionSymbol}`];
+      expect(await seen('09:42:05')).toEqual(expected);
+      await at('09:43:00', 25031, 126);
+      expected.push(`TP1 hit: ${optionSymbol}`);
+      expect(await seen('09:43:05')).toEqual(expected);
+      await at('09:44:00', 25019, 119);
+      expected.push(`Breakeven hit: ${optionSymbol}`);
+      expect(await seen('09:44:05')).toEqual(expected);
+      (alerts as unknown as { sent: Map<string, number> }).sent.clear(); // as after a restart
+      expect(await seen('09:44:30')).toEqual(expected);
+    });
+  });
+
+  it('trades BANKNIFTY with the PDH/PDL strategy only on expiry day', async () => {
+    const atmOption = jest.spyOn(worker.get(DhanAdapter), 'atmOption');
+    const before = ['2026-12-15'].map((day) => [ist('09:15:00', day), 25000, 25005, 24995, 25000]);
+    // A breakout of a range that is above the high of the day before.
+    dhan.candles = [...before, ...ORR_PATTERN.slice(0, 4).map(([time, ...prices]) => [ist(`${time}:00`), ...prices])];
+    dhan.prices.IDX_I[25] = 25035;
+    const setups = async (underlying: string, expiry: string | null) => {
+      await Promise.all([trades.deleteMany({}), deployments.deleteMany({})]);
+      (engine as unknown as { candleRetryAt: Map<string, number> }).candleRetryAt.clear();
+      if (expiry) atmOption.mockResolvedValue({ expiry } as never);
+      else atmOption.mockRejectedValue(new Error('no contracts'));
+      const created = await call('POST', '/india/deployments', { strategyId: 'OPENING_RANGE_PREVIOUS_DAY', underlying, timeframe: 5, lots: 1, slBufferPoints: 0 });
+      expect(created.status).toBe(201);
+      await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: 0 } });
+      await run(ist('09:35:03'));
+      return trades.countDocuments();
+    };
+    try {
+      expect(await setups('BANKNIFTY', '2026-12-29')).toBe(0);
+      expect((await deployments.findOne().lean())!.lastBarTime).toBe(ist('09:30:00'));
+      expect(await setups('BANKNIFTY', '2026-12-16')).toBe(1);
+      expect(await setups('NIFTY', '2026-12-22')).toBe(1);
+      // Expiry day not known yet: nothing is opened, and the same candle is tried again.
+      expect(await setups('BANKNIFTY', null)).toBe(0);
+      expect((await deployments.findOne().lean())!.lastBarTime).toBe(0);
+      atmOption.mockResolvedValue({ expiry: '2026-12-16' } as never);
+      await run(ist('09:35:09'));
+      expect(await trades.countDocuments()).toBe(1);
+    } finally {
+      atmOption.mockRestore();
+    }
+  });
+
+  describe('live and backtest', () => {
+    /** One price for each minute, so the order of prices inside a minute cannot make a difference. */
+    const walk = (day: string, seed: number, from: number) => {
+      let state = seed;
+      let price = from;
+      return Array.from({ length: 375 }, (_, i) => {
+        state = (state * 48271) % 2147483647;
+        price = Math.round((price + (state / 2147483647 - 0.5) * 24) * 20) / 20;
+        return { time: ist('09:15:00', day) + i * 60, open: price, high: price, low: price, close: price };
+      });
+    };
+
+    beforeAll(() => {
+      // Dhan's limit of one price request a second would make a whole day take minutes.
+      (worker.get(DhanAdapter) as unknown as { waitTurn(): Promise<void> }).waitTurn = async () => undefined;
+    });
+
+    it.each([
+      'OPENING_RANGE_PREVIOUS_DAY', 'OPENING_RANGE_MIDPOINT', 'OPENING_RANGE_RETEST',
+    ])('make the same trades on the same day: %s', async (strategyId) => {
+      // The day before is quiet, so that breakouts are beyond it.
+      const before = walk('2026-12-15', 7, 25000).map((bar) => ({ ...bar, open: 25000, high: 25005, low: 24995, close: 25000 }));
+      const days = Array.from({ length: 300 }, (_, i) => {
+        const today = walk('2026-12-16', 1_000_003 * (i + 1), 25000);
+        const candles = groupMinutes([...before, ...today], 5);
+        const expected = runDay(findStrategy(strategyId)!, { slBufferPoints: 0.1 }, candles, today, 5, '2026-12-16', 10);
+        const reasons = expected.flatMap(({ result }) => (result && result !== 'NO_DATA' ? [result.reason] : []));
+        return { today, candles, expected, reasons };
+      }).filter(({ reasons }) => reasons.length >= 2);
+      // One busy day in which the target was reached, and one in which a trade was held until the end of the day.
+      const chosen = ['TARGET', 'SQUARE_OFF'].map((reason) => days.find(({ reasons }) => reasons.includes(reason)));
+      expect(chosen).not.toContain(undefined);
+
+      for (const { today, candles, expected } of chosen.map((day) => day!)) {
+        await Promise.all([trades.deleteMany({}), deployments.deleteMany({})]);
+        const created = await call('POST', '/india/deployments', { strategyId, underlying: 'NIFTY', timeframe: 5, lots: 2, slBufferPoints: 0.1 });
+        expect(created.status).toBe(201);
+        await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: 0 } });
+        for (const bar of today) {
+          dhan.prices.IDX_I[13] = bar.open;
+          dhan.candles = candles.filter((row) => row.time <= bar.time).map((row) => [row.time, row.open, row.high, row.low, row.close]);
+          for (const now of [bar.time + 3, bar.time + 30]) {
+            await run(now);
+            // The database stamps a cancelled setup with the computer's clock; here the day runs on its own clock.
+            await trades.updateMany({ status: 'CANCELLED', lastPrice: null }, {
+              $set: { updatedAt: new Date(now * 1000), lastPrice: 0 },
+            }, { timestamps: false });
+          }
+        }
+        const minute = (at?: Date) => at && Math.floor(at.getTime() / 60_000) * 60;
+        const live = (await trades.find().sort({ barTime: 1 }).lean().exec()).map((row) => [
+          row.barTime, row.side, row.spotEntry, row.spotStop, row.spotTarget, minute(row.entryAt), row.spotAtEntry,
+          minute(row.target1At), minute(row.exitAt), row.entryAt && row.exitReason,
+        ]);
+        expect(live).toEqual(expected.map(({ setup, result }) => {
+          const trade = result && result !== 'NO_DATA' ? result : null;
+          return [
+            setup.barTime, setup.side, setup.entry, setup.stopLoss, setup.target, trade?.entry.bar.time, trade?.entry.spot,
+            trade?.partial?.bar.time, trade?.exit.bar.time, trade?.reason,
+          ];
+        }));
+      }
+    });
+  });
+
+  describe('backtest', () => {
+    const input = {
+      strategyId: 'BULLISH_ENGULFING', underlying: 'NIFTY', timeframe: 15, lots: 2, slBufferPoints: 5, from: '2026-06-01', to: '2026-06-30',
+    };
+    let backtests: Model<Backtest>;
+    let process_: INestApplicationContext;
+    const started: string[] = [];
+    const queue = (change: object = {}, user = OWNER, role = 'super_admin') =>
+      call('POST', '/india/backtests', { ...input, ...change }, user, role);
+    /** What the worker and the separate process do, without starting a real process. */
+    const work = async () => {
+      const dispatcher = worker.get(BacktestDispatcher) as unknown as { nextCheck: number; tick(): Promise<void> };
+      dispatcher.nextCheck = 0;
+      started.length = 0;
+      await dispatcher.tick();
+      for (const id of started) await process_.get(BacktestRunner).run(id);
+    };
+
+    beforeAll(async () => {
+      backtests = app.get(getModelToken(Backtest.name, INDIA_CONNECTION));
+      const { IndiaBacktestModule } = await import('./india-backtest.module');
+      process_ = await NestFactory.createApplicationContext(IndiaBacktestModule, { logger: false, abortOnError: false });
+      expect(process_.get<Connection>(getConnectionToken()).port).toBe(mongo.instanceInfo!.port);
+      process_.get(BacktestRunner).retryMs = 10;
+      (worker.get(BacktestDispatcher) as unknown as { start(id: string): void }).start = (id) => { started.push(id); };
+    });
+    afterAll(() => process_?.close());
+    beforeEach(async () => {
+      await backtests.deleteMany({});
+      dhan.rolling = [];
+      dhan.flaky = 0;
+      dhan.noOptions = false;
+    });
+
+    it('finds the same trade as the live engine and prices the strike it bought', async () => {
+      dhan.flaky = 2; // a busy moment at the broker must not end the backtest
+      const { status, body } = await queue();
+      expect(status).toBe(201);
+      await work();
+      const { body: done } = await call('GET', `/india/backtests/${body._id}`);
+      expect(done).toMatchObject({ status: 'DONE', progress: 100, lotSize: 65, summary: { setups: 1, trades: 1, noData: 0, wins: 1 } });
+      expect(done.trades[0]).toMatchObject({
+        spotEntry: 25030, spotStop: 24975, spotTarget: 25140, exitReason: 'TARGET', optionType: 'CE', strike: 25050, quantity: 130, entryPrice: 102,
+      });
+      expect(done.trades[0].stopPremium).toBeLessThan(102);
+      expect(done.trades[0].targetPremium).toBeGreaterThan(102);
+      // At the exit the 25050 strike is two steps below the money.
+      expect(dhan.rolling.map((row) => row.strike)).toEqual(['ATM', 'ATM-2']);
+      expect(dhan.rolling[0]).toMatchObject({ securityId: '13', expiryFlag: 'WEEK', drvOptionType: 'CALL', fromDate: BT_DAY, toDate: '2026-06-11' });
+      const { exitPrice, charges, net } = done.trades[0];
+      expect(exitPrice).toBeCloseTo(169.15, 2);
+      expect(net).toBeCloseTo((exitPrice - 102) * 130 - charges, 1);
+      expect(done.months).toEqual([{ month: '2026-06', trades: 1, net }]);
+      const { body: list } = await call('GET', '/india/backtests');
+      expect(list[0].summary.net).toBe(net);
+      expect(list[0].trades).toBeUndefined();
+      expect(await trades.countDocuments()).toBe(0);
+    });
+
+    it('sells half at the first target and counts both sales', async () => {
+      const { body } = await queue({
+        strategyId: 'OPENING_RANGE_RETEST', timeframe: 5, slBufferPoints: 0.1, from: '2026-07-01', to: '2026-07-31',
+      });
+      await work();
+      const { body: done } = await call('GET', `/india/backtests/${body._id}`);
+      expect(done).toMatchObject({ status: 'DONE', summary: { trades: 1, wins: 1, target1Hits: 1, exits: { TARGET: 1 } } });
+      const [trade] = done.trades;
+      expect(trade).toMatchObject({
+        spotEntry: 25020, spotTarget1: 25030.1, spotTarget: 25040.2, strike: 25000, quantity: 130, points: 15.15,
+        target1At: ist('09:41:00', ORR_DAY), exitAt: ist('09:42:00', ORR_DAY), exitReason: 'TARGET',
+      });
+      expect(trade.target1Price).toBeGreaterThan(106);
+      expect(trade.target1Price).toBeLessThan(110);
+      expect(trade.net).toBeCloseTo((trade.target1Price + trade.exitPrice) * 65 - trade.entryPrice * 130 - trade.charges, 1);
+    });
+
+    it('works without a broker on the server Upstox token, in index points', async () => {
+      const token = (value: string) => [app, process_].forEach((one) => one.get(ConfigService).set('UPSTOX_ANALYTICS_TOKEN', value));
+      const unit = async () => (await call('GET', '/india/backtests/unit')).body.unit;
+      expect(await unit()).toBe('RUPEES');
+      await accounts.deleteMany({});
+      expect(await unit()).toBeNull();
+      token('upstox-token');
+      try {
+        expect(await unit()).toBe('POINTS');
+        expect((await queue({ from: '2021-12-31', to: '2022-01-31' })).status).toBe(400);
+        const { _id: id } = (await queue()).body;
+        await work();
+        const { body } = await call('GET', `/india/backtests/${id}`);
+        expect(body).toMatchObject({ status: 'DONE', unit: 'POINTS', summary: { trades: 1, noData: 0, wins: 1, net: 110, charges: 0 } });
+        expect(body.trades[0]).toMatchObject({ points: 110, strike: 25050, exitReason: 'TARGET' });
+        expect(body.trades[0].net).toBeUndefined();
+        // Calculated prices of the 25050 call, six days before its expiry.
+        const [{ quantity, entryPrice, exitPrice, charges, estimate, stopPremium, targetPremium }] = body.trades;
+        expect(quantity).toBe(130);
+        expect(entryPrice).toBeGreaterThan(150);
+        expect(entryPrice).toBeLessThan(250);
+        expect(exitPrice - entryPrice).toBeGreaterThan(45);
+        expect(exitPrice - entryPrice).toBeLessThan(75);
+        expect(stopPremium).toBeLessThan(entryPrice);
+        expect(targetPremium).toBeCloseTo(exitPrice, -1);
+        expect(charges).toBeGreaterThan(60);
+        expect(estimate).toBeCloseTo((exitPrice - entryPrice) * 130 - charges, 1);
+        expect(body).toMatchObject({ lotSize: 65, summary: { estimate, estimateDrawdown: 0 }, months: [{ estimate }] });
+        expect(dhan.rolling).toEqual([]);
+        expect(dhan.upstox[0]).toContain('NSE_INDEX|Nifty 50/minutes/1/2026-06-18/2026-05-22');
+
+        token('wrong');
+        const failed = (await queue()).body._id;
+        await work();
+        expect((await call('GET', `/india/backtests/${failed}`)).body.error).toMatch(/Upstox.*Invalid token/);
+      } finally {
+        token('');
+      }
+    });
+
+    it('refuses wrong dates, users without the plan and a second one at the same time', async () => {
+      const message = async (change: object) => String((await queue(change)).body.message);
+      expect(await message({ from: '2026-07-01' })).toMatch(/after the end/);
+      expect(await message({ from: '2025-01-01' })).toMatch(/at most 1 year/);
+      expect(await message({ from: '2019-01-01', to: '2019-02-01' })).toMatch(/last 5 years/);
+      expect(await message({ from: '2099-01-01', to: '2099-01-02' })).toMatch(/before today/);
+      expect(await message({ from: 'x' })).toMatch(/YYYY-MM-DD/);
+      expect((await queue({}, CUSTOMER, 'admin')).body.code).toBe('PLAN_FEATURE_REQUIRED');
+      expect((await queue({}, CUSTOMER, 'user')).status).toBe(403);
+      expect((await queue()).status).toBe(201);
+      expect((await queue()).status).toBe(409);
+      await accounts.deleteMany({});
+      expect(await message({})).toMatch(/Connect your broker/);
+    });
+
+    it('can be cancelled, is private, and can be deleted', async () => {
+      const { _id: id } = (await queue()).body;
+      expect((await call('GET', `/india/backtests/${id}`, undefined, OTHER)).status).toBe(404);
+      expect((await call('DELETE', `/india/backtests/${id}`, undefined, OTHER)).status).toBe(404);
+      await backtests.updateOne({ _id: id }, { $set: { status: 'RUNNING' } });
+      const running = process_.get(BacktestRunner).run(id);
+      await call('DELETE', `/india/backtests/${id}`);
+      await running;
+      expect((await call('GET', `/india/backtests/${id}`)).body.status).toBe('CANCELLED');
+      expect((await queue()).status).toBe(201);
+      await call('DELETE', `/india/backtests/${id}`);
+      expect((await call('GET', `/india/backtests/${id}`)).status).toBe(404);
+    });
+
+    it('says why it failed, and runs again once when its process died', async () => {
+      const { _id: id } = (await queue()).body;
+      dhan.reject = '808';
+      await work();
+      expect((await call('GET', `/india/backtests/${id}`)).body).toMatchObject({ status: 'FAILED', error: expect.stringMatching(/808/) });
+
+      dhan.reject = false;
+      const next = (await queue()).body._id;
+      const die = () => backtests.updateOne({ _id: next }, { $set: { status: 'RUNNING', heartbeatAt: new Date(Date.now() - 120_000) }, $max: { attempts: 1 } });
+      await die();
+      await work();
+      expect(await backtests.findById(next).lean()).toMatchObject({ status: 'DONE', attempts: 2 });
+      await backtests.updateOne({ _id: next }, { $set: { active: true } });
+      await die();
+      await work();
+      expect(await backtests.findById(next).lean()).toMatchObject({ status: 'FAILED', active: false });
+    });
+
+    it('shows trades without an option price apart from the totals', async () => {
+      dhan.noOptions = true;
+      const { _id: id } = (await queue()).body;
+      await work();
+      const { body } = await call('GET', `/india/backtests/${id}`);
+      expect(body).toMatchObject({ status: 'DONE', summary: { setups: 1, trades: 0, noData: 1, net: 0 }, months: [] });
+      expect(body.trades[0].net).toBeUndefined();
+    });
+  });
+
+  describe('broker login reminders', () => {
+    const logs = () => app.get<Connection>(getConnectionToken()).collection('push_notification_logs');
+    const ms = (time: string, day?: string) => ist(time, day) * 1000;
+    const endsAt = (time: string) => accounts.updateMany({}, { $set: { tokenExpiresAt: new Date(ms(time)) } });
+    /** Sending is not awaited by the service, so give it a moment to be written. */
+    const sent = async (...times: number[]) => {
+      for (const time of times) await app.get(TokenReminderService).check(time);
+      await new Promise((done) => setTimeout(done, 300));
+      return (await logs().find().sort({ _id: 1 }).toArray()).map((row) => row.title as string);
+    };
+
+    beforeEach(async () => {
+      await logs().deleteMany({});
+      await app.get<Connection>(getConnectionToken()).collection('push_notification_dedup').deleteMany({});
+    });
+
+    it('come once before and once after the end, and again for the next login', async () => {
+      await endsAt('10:40:00');
+      expect(await sent(ms('08:30:00'))).toEqual([]);
+      expect(await sent(ms('08:45:00'), ms('09:00:00'))).toEqual(['Dhan login ends at 10:40 am']);
+      const both = ['Dhan login ends at 10:40 am', 'Dhan login has ended'];
+      expect(await sent(ms('10:41:00'), ms('11:00:00'))).toEqual(both);
+      expect((await logs().findOne({ kind: 'error' }))).toMatchObject({ href: '/india-auto-trade', source: 'broker' });
+      await endsAt('12:00:00');
+      expect(await sent(ms('11:00:00'))).toEqual([...both, 'Dhan login ends at 12:00 pm']);
+    });
+
+    it('wait for the morning of a weekday', async () => {
+      await endsAt('03:00:00');
+      expect(await sent(ms('02:00:00'), ms('03:05:00'), ms('09:00:00', '2026-12-19'))).toEqual([]);
+      expect(await sent(ms('08:00:00'))).toEqual(['Dhan login has ended']);
+    });
+
+    it('come only while a strategy that may trade is running, or a trade is open', async () => {
+      await open();
+      await deployments.updateMany({}, { $set: { enabled: false } });
+      await endsAt('10:40:00');
+      expect(await sent(ms('09:00:00'))).toHaveLength(1);
+      await trades.deleteMany({});
+      expect(await sent(ms('10:41:00'))).toHaveLength(1);
+      // Running, but the plan does not include India.
+      await Promise.all([deployments, accounts].map((model) =>
+        (model as Model<unknown>).updateMany({}, { $set: { ownerId: CUSTOMER, enabled: true } }, { strict: false })));
+      expect(await sent(ms('10:42:00'))).toHaveLength(1);
+    });
+  });
+
   it('refuses a broker login that does not work', async () => {
     dhan.reject = true;
     const result = await call('POST', '/india/account', { brokerId: 'dhan', clientId: '1', accessToken: 'bad' });
     expect(result.status).toBe(400);
     expect(result.body.message).toMatch(/Invalid token/);
+    const email = await call('POST', '/india/account', { brokerId: 'dhan', clientId: 'me@example.com', accessToken: 'x' });
+    expect(email.body.message).toMatch(/only digits/);
+    dhan.reject = '808';
+    const mismatch = await call('POST', '/india/account', { brokerId: 'dhan', clientId: '1', accessToken: 'bad' });
+    expect(mismatch.body.message).toMatch(/do not match.*808/);
+  });
+
+  describe('Login with Dhan', () => {
+    const keys = (values: Record<string, string>) => {
+      const config = app.get(ConfigService);
+      for (const key of ['DHAN_API_KEY', 'DHAN_API_SECRET', 'DHAN_PARTNER_ID', 'DHAN_PARTNER_SECRET']) {
+        config.set(key, values[key] ?? '');
+      }
+    };
+    const begin = (clientId?: string) => call('POST', '/india/account/login', { brokerId: 'dhan', clientId });
+    const finish = (user = OWNER) => call('POST', '/india/account/login/finish', { tokenId: 't 1' }, user);
+    const login = async () => (await call('GET', '/india/overview')).body.options.brokers[0].login;
+
+    beforeEach(async () => {
+      dhan.logins = [];
+      dhan.loginClient = '1000';
+      await accounts.deleteMany({});
+    });
+    afterAll(() => keys({}));
+
+    it('is off until keys are set', async () => {
+      keys({});
+      expect(await login()).toBeNull();
+      expect((await call('GET', '/india/overview')).body.options.brokers[0].tokenSteps[0]).toContain('web.dhan.co');
+      expect((await begin('1000')).status).toBe(400);
+      expect(dhan.logins).toEqual([]);
+    });
+
+    it('connects the key owner, once, and only for the user who started it', async () => {
+      keys({ DHAN_API_KEY: 'ak', DHAN_API_SECRET: 'as' });
+      expect(await login()).toBe('client');
+      expect((await begin()).body.message).toMatch(/client ID first/);
+      expect((await begin('1000')).body).toEqual({ url: 'https://auth.dhan.co/login/consentApp-login?consentAppId=a-1' });
+      expect((await finish(OTHER)).status).toBe(400);
+      expect(dhan.logins).toHaveLength(1);
+      const done = await finish();
+      expect(done.body).toMatchObject({ brokerId: 'dhan', clientId: '1000' });
+      expect(JSON.stringify(done.body)).not.toContain('otp-token');
+      expect(dhan.logins[1]).toBe('https://auth.dhan.co/app/consumeApp-consent?tokenId=t%201');
+      expect((await finish()).status).toBe(400);
+    });
+
+    it('refuses another Dhan account than the one entered', async () => {
+      keys({ DHAN_API_KEY: 'ak', DHAN_API_SECRET: 'as' });
+      await begin('1000');
+      dhan.loginClient = '2000';
+      expect((await finish()).body.message).toMatch(/different client ID/);
+      expect(await accounts.countDocuments()).toBe(0);
+    });
+
+    it('uses partner keys for any customer', async () => {
+      keys({ DHAN_API_KEY: 'ak', DHAN_API_SECRET: 'as', DHAN_PARTNER_ID: 'pi', DHAN_PARTNER_SECRET: 'ps' });
+      expect(await login()).toBe('direct');
+      expect((await begin()).body).toEqual({ url: 'https://auth.dhan.co/consent-login?consentId=c-1' });
+      dhan.loginClient = '3000';
+      expect((await finish()).body).toMatchObject({ clientId: '3000' });
+      expect(dhan.logins[1]).toContain('/partner/consume-consent?tokenId=');
+    });
   });
 });

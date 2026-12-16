@@ -118,6 +118,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     marketDaysInPeriod: 0,
     sortOrder: 4,
     features: [
+      'Paper trading only: no real orders are placed',
       'Index setups → ATM options (NIFTY, BANKNIFTY, SENSEX)',
       'India only, no forex. With a forex plan, buy the India add-on instead',
       '1 calendar month',
@@ -135,6 +136,10 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     periodType: 'calendar_month',
     marketDaysInPeriod: 0,
     sortOrder: 11,
-    features: ['Index setups → ATM options, on top of your current plan', '1 calendar month'],
+    features: [
+      'Paper trading only: no real orders are placed',
+      'Index setups → ATM options, on top of your current plan',
+      '1 calendar month',
+    ],
   },
 ];

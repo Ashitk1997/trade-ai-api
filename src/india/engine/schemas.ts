@@ -14,6 +14,19 @@ export class BrokerAccount {
 export const BrokerAccountSchema = SchemaFactory.createForClass(BrokerAccount);
 BrokerAccountSchema.index({ ownerId: 1 }, { unique: true });
 
+/** A login started on the broker's page and not finished yet. Only the user who started it can finish it. */
+@Schema({ collection: 'broker_logins' })
+export class BrokerLogin {
+  @Prop({ required: true }) ownerId!: string;
+  @Prop({ required: true }) brokerId!: string;
+  /** Empty when the broker does not ask for it first. */
+  @Prop({ default: '' }) clientId!: string;
+  @Prop({ required: true }) expiresAt!: Date;
+}
+export const BrokerLoginSchema = SchemaFactory.createForClass(BrokerLogin);
+BrokerLoginSchema.index({ ownerId: 1 }, { unique: true });
+BrokerLoginSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
 @Schema({ collection: 'deployments', timestamps: true })
 export class Deployment {
   @Prop({ required: true, index: true }) ownerId!: string;
@@ -32,7 +45,7 @@ DeploymentSchema.index({ ownerId: 1, strategyId: 1, underlying: 1, timeframe: 1 
 
 export type TradeStatus = 'WAITING' | 'OPEN' | 'CLOSED' | 'CANCELLED';
 export type ExitReason =
-  | 'TARGET' | 'STOP_LOSS' | 'SQUARE_OFF' | 'MANUAL' | 'LATE_SQUARE_OFF' | 'EXPIRED_NO_PRICE'
+  | 'TARGET' | 'STOP_LOSS' | 'BREAKEVEN' | 'SQUARE_OFF' | 'MANUAL' | 'LATE_SQUARE_OFF' | 'EXPIRED_NO_PRICE'
   | 'INVALIDATED' | 'MISSED' | 'SESSION_END' | 'STOPPED' | 'PLAN_ENDED';
 
 /** One setup and, when the index triggers it, the option bought for it. */
@@ -50,9 +63,13 @@ export class Trade {
   @Prop({ required: true }) barTime!: number;
   @Prop({ type: String, required: true, enum: ['WAITING', 'OPEN', 'CLOSED', 'CANCELLED'] }) status!: TradeStatus;
 
+  /** STOP: enter when the index breaks through the entry. LIMIT: when it comes back to it. */
+  @Prop({ type: String, default: 'STOP', enum: ['STOP', 'LIMIT'] }) entryType!: 'STOP' | 'LIMIT';
   /** Index levels. */
   @Prop({ required: true }) spotEntry!: number;
   @Prop({ required: true }) spotStop!: number;
+  /** Only for strategies that sell half first; the stop is then moved to the entry. */
+  @Prop() spotTarget1?: number;
   @Prop({ required: true }) spotTarget!: number;
 
   /** The option, set when the index reaches the entry. */
@@ -68,6 +85,11 @@ export class Trade {
   @Prop() entryPrice?: number;
   @Prop() entryAt?: Date;
   @Prop() lastPrice?: number;
+  @Prop({ default: false }) target1Done!: boolean;
+  @Prop() target1At?: Date;
+  /** Sold at the first target. `quantity` stays the bought total. */
+  @Prop() target1Quantity?: number;
+  @Prop() target1Price?: number;
   @Prop() spotAtExit?: number;
   @Prop() exitPrice?: number;
   @Prop() exitAt?: Date;

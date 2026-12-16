@@ -11,7 +11,12 @@ export class BrokerRegistry {
   }
 
   list() {
-    return [...this.adapters.values()].map(({ id, name }) => ({ id, name }));
+    return [...this.adapters.values()].map((adapter) => ({
+      id: adapter.id,
+      name: adapter.name,
+      tokenSteps: adapter.tokenSteps,
+      login: adapter.loginMode?.() ?? null,
+    }));
   }
 
   get(id: string): BrokerAdapter {

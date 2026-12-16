@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Lease, LeaseLockService } from '../modules/platform/lease-lock.service';
+import { BacktestDispatcher } from './backtest/backtest-dispatcher.service';
 import { indiaEncryptionKey } from './common/encryption';
 import { INDIA_ENGINE_LEASE } from './common/engine-lease';
 import { EngineService } from './engine/engine.service';
@@ -20,6 +21,7 @@ export class IndiaWorkerService implements OnApplicationBootstrap, OnApplication
 
   constructor(
     private readonly engine: EngineService,
+    private readonly backtests: BacktestDispatcher,
     private readonly leases: LeaseLockService,
     private readonly config: ConfigService,
   ) {}
@@ -39,7 +41,10 @@ export class IndiaWorkerService implements OnApplicationBootstrap, OnApplication
     if (this.ticking) return;
     this.ticking = true;
     try {
-      if (await this.holdLease()) await this.engine.tick();
+      if (await this.holdLease()) {
+        await this.engine.tick();
+        void this.backtests.tick().catch((error) => this.logger.warn(`Backtests: ${String(error)}`));
+      }
     } catch (error) {
       this.logger.error(`Tick failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {

@@ -13,7 +13,7 @@ import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../
 import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, Timeframe } from '../strategy/strategy.types';
 import { tokenExpiry } from './accounts.service';
-import { decideExit, decideWaiting } from './rules';
+import { decideExit, decideWaiting, firstTargetReached } from './rules';
 import { BrokerAccount, BrokerAccountDocument, Deployment, DeploymentDocument, Trade, TradeDocument } from './schemas';
 
 const RENEW_BEFORE_MS = 6 * 3_600_000;
@@ -207,11 +207,20 @@ export class EngineService {
     }
     if (price === undefined) return;
     const reason = decideExit(trade, spot, now);
+    if (!reason && firstTargetReached(trade, spot)) {
+      await this.trades.updateOne({ ...open, target1Done: false }, {
+        $set: { target1Done: true, target1At: exitAt, target1Quantity: trade.quantity! / 2, target1Price: price, lastPrice: price },
+      }).exec();
+      return;
+    }
     if (!reason) {
       if (price !== trade.lastPrice) await this.trades.updateOne(open, { $set: { lastPrice: price } }).exec();
       return;
     }
-    const pnl = Math.round((price - trade.entryPrice!) * trade.quantity! * 100) / 100;
+    const sold = trade.target1Quantity ?? 0;
+    const gain = (price - trade.entryPrice!) * (trade.quantity! - sold)
+      + (sold ? (trade.target1Price! - trade.entryPrice!) * sold : 0);
+    const pnl = Math.round(gain * 100) / 100;
     await this.trades.updateOne(open, {
       $set: { status: 'CLOSED', exitReason: reason, exitPrice: price, lastPrice: price, spotAtExit: spot, exitAt, pnl },
     }).exec();
@@ -233,12 +242,21 @@ export class EngineService {
           await broker.candles(credentials, row.underlying as Underlying, row.timeframe as Timeframe, now),
         );
       }
-      await this.evaluate(account, row, fetched.get(key)!.filter((bar) => bar.time <= due), due, now, key);
+      await this.evaluate(account, broker, row, fetched.get(key)!.filter((bar) => bar.time <= due), due, now, key);
     }
   }
 
+  /** When the strategy's last trade of today ended (epoch seconds), 0 without one, null while one is waiting or open. */
+  private async freeFrom(deploymentId: string, now: number): Promise<number | null> {
+    const today = await this.trades
+      .find({ deploymentId, $or: [{ tradingDay: istClock(now).day }, { status: { $in: ['WAITING', 'OPEN'] } }] })
+      .lean<Array<Trade & { updatedAt: Date }>>().exec();
+    if (today.some((trade) => trade.status === 'WAITING' || trade.status === 'OPEN')) return null;
+    return Math.max(0, ...today.map((trade) => (trade.exitAt ?? trade.updatedAt).getTime() / 1000));
+  }
+
   private async evaluate(
-    account: BrokerAccountDocument, row: DeploymentDocument, bars: Bar[], due: number, now: number, retryKey: string,
+    account: BrokerAccountDocument, broker: BrokerAdapter, row: DeploymentDocument, bars: Bar[], due: number, now: number, retryKey: string,
   ) {
     if (bars[bars.length - 1]?.time !== due) {
       // Old candles must never create a trade. Ask again soon, then once a minute (exchange holiday).
@@ -254,9 +272,25 @@ export class EngineService {
     }
     // A candle that arrived more than one candle late is marked as seen but not traded.
     const fresh = now - due < row.timeframe * 120;
-    const setup = fresh
-      ? findStrategy(row.strategyId)?.evaluate(bars, { slBufferPoints: row.slBufferPoints }) ?? null
+    const strategy = findStrategy(row.strategyId);
+    const freeFrom = strategy?.oneAtATime ? await this.freeFrom(String(row._id), now) : 0;
+    let setup = fresh && freeFrom !== null
+      ? strategy?.evaluate(bars, { slBufferPoints: row.slBufferPoints }, freeFrom) ?? null
       : null;
+    if (setup && strategy?.expiryDayOnly?.some((one) => one === row.underlying)) {
+      const today = istClock(now).day;
+      try {
+        const { expiry } = await broker.atmOption(
+          row.underlying as Underlying, setup.entry, setup.side === 'BUY' ? 'CE' : 'PE', today,
+        );
+        if (expiry !== today) setup = null;
+      } catch (error) {
+        // Not known whether today is expiry day: the candle is not marked as seen, so it is asked again.
+        this.logger.warn(`No option for ${row.underlying}: ${String(error)}`);
+        this.candleRetryAt.set(retryKey, now + 5);
+        return;
+      }
+    }
     if (setup) {
       // Upsert on (deployment, candle): a restart in the middle cannot create the setup twice.
       await this.trades.updateOne({ deploymentId: String(row._id), barTime: setup.barTime }, {
@@ -270,8 +304,10 @@ export class EngineService {
           side: setup.side,
           tradingDay: istClock(now).day,
           status: 'WAITING',
+          entryType: setup.entryType ?? 'STOP',
           spotEntry: setup.entry,
           spotStop: setup.stopLoss,
+          ...(setup.target1 === undefined ? {} : { spotTarget1: setup.target1 }),
           spotTarget: setup.target,
           lots: row.lots,
           exitRequested: false,

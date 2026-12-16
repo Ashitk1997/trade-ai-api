@@ -1,3 +1,5 @@
+import type { Underlying } from '../broker/broker.types';
+
 export interface Bar {
   /** Candle start, epoch seconds. */
   time: number;
@@ -19,8 +21,12 @@ export interface StrategyParams {
 /** A setup on the index chart. BUY becomes a call (CE), SELL becomes a put (PE). All levels are index prices. */
 export interface Setup {
   side: Side;
+  /** STOP (default): enter when the index breaks through the entry. LIMIT: enter when it comes back to the entry. */
+  entryType?: 'STOP' | 'LIMIT';
   entry: number;
   stopLoss: number;
+  /** Optional: half is sold here, then the stop moves to the entry. Needs `evenLots`. */
+  target1?: number;
   target: number;
   /** Start of the candle that completed the setup. */
   barTime: number;
@@ -34,5 +40,16 @@ export interface Strategy {
   readonly id: string;
   readonly name: string;
   readonly side: Side | 'BOTH';
-  evaluate(closedBars: Bar[], params: StrategyParams): Setup | null;
+  /** Only these timeframes; all when missing. */
+  readonly timeframes?: readonly Timeframe[];
+  /** Lots must be 2, 4, 6…, because half is sold at the first target. */
+  readonly evenLots?: boolean;
+  /** Suggested SL buffer in index points. */
+  readonly defaultSlBuffer?: number;
+  /** No new setup while the last one is waiting or open. */
+  readonly oneAtATime?: boolean;
+  /** On these indices it trades only on the day their nearest options expire. */
+  readonly expiryDayOnly?: readonly Underlying[];
+  /** `freeFrom`: with oneAtATime, when the last trade of the day ended (epoch seconds), else 0. */
+  evaluate(closedBars: Bar[], params: StrategyParams, freeFrom?: number): Setup | null;
 }

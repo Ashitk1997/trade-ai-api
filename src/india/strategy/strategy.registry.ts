@@ -1,7 +1,21 @@
 import { CANDLESTICK_STRATEGIES } from './candlestick';
+import { OPENING_RANGE_MIDPOINT, OPENING_RANGE_PREVIOUS_DAY } from './opening-range-midpoint';
+import { OPENING_RANGE_RETEST } from './opening-range-retest';
 import { Strategy } from './strategy.types';
 
 /** Add new strategies to this list. */
-export const STRATEGIES: Strategy[] = [...CANDLESTICK_STRATEGIES];
+export const STRATEGIES: Strategy[] = [...CANDLESTICK_STRATEGIES, OPENING_RANGE_RETEST, OPENING_RANGE_MIDPOINT, OPENING_RANGE_PREVIOUS_DAY];
 
 export const findStrategy = (id: string) => STRATEGIES.find((strategy) => strategy.id === id);
+
+/** Why a strategy cannot run with these settings, or null. */
+export function settingsProblem(strategyId: string, timeframe: number, lots: number): string | null {
+  const strategy = findStrategy(strategyId);
+  if (strategy?.timeframes && !strategy.timeframes.some((allowed) => allowed === timeframe)) {
+    return `${strategy.name} works only on ${strategy.timeframes.join(', ')} min.`;
+  }
+  if (strategy?.evenLots && lots % 2 !== 0) {
+    return `${strategy.name} sells half at the first target, so use 2, 4, 6… lots.`;
+  }
+  return null;
+}

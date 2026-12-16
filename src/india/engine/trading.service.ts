@@ -1,4 +1,4 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
 import { BrokerRegistry } from '../broker/broker.registry';
@@ -8,7 +8,7 @@ import { INDIA_ENGINE_LEASE } from '../common/engine-lease';
 import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { lastClosedBarStart } from '../market/session';
-import { STRATEGIES } from '../strategy/strategy.registry';
+import { settingsProblem, STRATEGIES } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
 import { CreateDeploymentDto, UpdateDeploymentDto } from './dto';
@@ -54,7 +54,9 @@ export class TradingService {
       engineRunning: engineLeases.some((lease) => lease.expiresAt.getTime() > Date.now()),
       options: {
         brokers: this.brokers.list(),
-        strategies: STRATEGIES.map(({ id, name, side }) => ({ id, name, side })),
+        strategies: STRATEGIES.map(({ id, name, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly }) => (
+          { id, name, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly }
+        )),
         underlyings: UNDERLYINGS,
         timeframes: TIMEFRAMES,
       },
@@ -73,6 +75,8 @@ export class TradingService {
   }
 
   async create(ownerId: string, input: CreateDeploymentDto) {
+    const problem = settingsProblem(input.strategyId, input.timeframe, input.lots);
+    if (problem) throw new BadRequestException(problem);
     try {
       return await this.deployments.create({ ...input, ownerId, enabled: false });
     } catch (error) {
@@ -85,14 +89,9 @@ export class TradingService {
 
   async update(ownerId: string, id: string, input: UpdateDeploymentDto) {
     const row = await this.findDeployment(ownerId, id);
-    if (input.enabled && (await this.access.check(ownerId)) === false) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        code: 'PLAN_FEATURE_REQUIRED',
-        feature: 'india_auto_trade',
-        message: 'Your plan does not include India auto trade. Buy the India plan or add-on under Billing.',
-      });
-    }
+    const problem = input.lots === undefined ? null : settingsProblem(row.strategyId, row.timeframe, input.lots);
+    if (problem) throw new BadRequestException(problem);
+    if (input.enabled) await this.access.assertAllowed(ownerId);
     // Start from the next candle: one that closed before the user pressed start is not traded.
     if (input.enabled && !row.enabled) {
       row.lastBarTime = lastClosedBarStart(Date.now() / 1000, row.timeframe) ?? row.lastBarTime;

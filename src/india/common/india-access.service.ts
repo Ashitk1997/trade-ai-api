@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { BillingService } from '../../billing/billing.service';
 
 /** Does the customer's paid plan or add-on include India auto trade? The owner always has it. */
@@ -8,6 +8,17 @@ export class IndiaAccessService {
   private readonly cache = new Map<string, { at: number; allowed: boolean }>();
 
   constructor(private readonly billing: BillingService) {}
+
+  /** Throws when the plan has no India auto trade. */
+  async assertAllowed(ownerId: string): Promise<void> {
+    if ((await this.check(ownerId)) !== false) return;
+    throw new ForbiddenException({
+      statusCode: 403,
+      code: 'PLAN_FEATURE_REQUIRED',
+      feature: 'india_auto_trade',
+      message: 'Your plan does not include India auto trade. Buy the India plan or add-on under Billing.',
+    });
+  }
 
   /** null = billing could not be read and there is no earlier answer. */
   async check(ownerId: string, maxAgeMs = 0): Promise<boolean | null> {

@@ -1,0 +1,152 @@
+import { currentStop, decideExit, decideWaiting, entryReached, firstTargetReached } from '../engine/rules';
+import { isEntryAllowed, istClock, SESSION_OPEN } from '../market/session';
+import { Bar, Setup, Strategy, StrategyParams } from '../strategy/strategy.types';
+
+/** Where the index was: at the opening price of a one-minute candle, or at a level inside it. */
+export interface Fill {
+  bar: Bar;
+  spot: number;
+  atOpen: boolean;
+}
+export interface FollowedTrade {
+  entry: Fill;
+  /** Half was sold here, when the setup has a first target and it was reached. */
+  partial?: Fill;
+  exit: Fill;
+  reason: string;
+}
+export type Followed = FollowedTrade | 'NO_DATA' | null;
+
+/** Larger candles from one-minute candles, starting at 09:15 like the exchange's. */
+export function groupMinutes(minutes: Bar[], timeframe: number): Bar[] {
+  const size = timeframe * 60;
+  const out: Bar[] = [];
+  for (const bar of minutes) {
+    const open = istClock(bar.time).midnight + SESSION_OPEN;
+    const time = open + Math.floor((bar.time - open) / size) * size;
+    const last = out[out.length - 1];
+    if (last?.time === time) {
+      last.high = Math.max(last.high, bar.high);
+      last.low = Math.min(last.low, bar.low);
+      last.close = bar.close;
+    } else out.push({ ...bar, time });
+  }
+  return out;
+}
+
+/**
+ * Setups of one day and what became of them. The strategy sees what the live engine shows it: the closed
+ * candles of the last `lookbackDays` days. `minutes` are the day's one-minute candles.
+ */
+export function runDay(
+  strategy: Strategy, params: StrategyParams, candles: Bar[], minutes: Bar[], timeframe: number, day: string, lookbackDays: number,
+): Array<{ setup: Setup; result: Followed }> {
+  const size = timeframe * 60;
+  const out: Array<{ setup: Setup; result: Followed }> = [];
+  const dayStart = Date.parse(`${day}T00:00:00+05:30`) / 1000;
+  let start = 0;
+  let freeFrom = 0;
+  for (let i = 0; i < candles.length && candles[i].time < dayStart + 86_400; i += 1) {
+    if (candles[i].time < dayStart) continue;
+    const { seconds } = istClock(candles[i].time);
+    const knownAt = candles[i].time + size;
+    if (seconds < SESSION_OPEN || (seconds - SESSION_OPEN) % size !== 0 || !isEntryAllowed(knownAt)) continue;
+    if (knownAt <= freeFrom) continue;
+    while (candles[start].time < dayStart - lookbackDays * 86_400) start += 1;
+    const setup = strategy.evaluate(candles.slice(start, i + 1), params, freeFrom);
+    if (!setup) continue;
+    const result = followSetup(setup, knownAt, minutes);
+    out.push({ setup, result });
+    if (!strategy.oneAtATime) continue;
+    if (result === 'NO_DATA') break;
+    if (result) {
+      freeFrom = result.exit.bar.time;
+      continue;
+    }
+    // Never entered: a limit order waits until the end of the day, unless the index jumped past its stop.
+    const jumped = minutes.find((bar) => bar.time >= knownAt
+      && decideWaiting(asTrade(setup, day), bar.open, bar.time) === 'INVALIDATED');
+    if (!jumped) break;
+    freeFrom = jumped.time;
+  }
+  return out;
+}
+
+const asTrade = (setup: Setup, tradingDay: string) => ({
+  side: setup.side,
+  entryType: setup.entryType ?? ('STOP' as const),
+  spotEntry: setup.entry,
+  spotStop: setup.stopLoss,
+  spotTarget1: setup.target1,
+  spotTarget: setup.target,
+  target1Done: false,
+  tradingDay,
+  exitRequested: false,
+});
+
+/**
+ * Follows one setup over the day's one-minute index candles with the live engine's own rules.
+ * The order of prices inside a minute is unknown, so when the stop and another level are both touched,
+ * the stop counts. Returns null when it was never entered, and 'NO_DATA' when the candles end before the trade does.
+ */
+export function followSetup(setup: Setup, knownAt: number, minutes: Bar[]): Followed {
+  const trade = asTrade(setup, istClock(knownAt).day);
+  let entry: Fill | null = null;
+  let partial: Fill | undefined;
+  for (const bar of minutes) {
+    if (bar.time < knownAt) continue;
+    const worst = setup.side === 'BUY' ? bar.low : bar.high;
+    let best = setup.side === 'BUY' ? bar.high : bar.low;
+    let enteredInside = false;
+    if (entry) {
+      const reason = decideExit(trade, bar.open, bar.time);
+      if (reason) return { entry, partial, exit: { bar, spot: bar.open, atOpen: true }, reason };
+      if (firstTargetReached(trade, bar.open)) {
+        partial = { bar, spot: bar.open, atOpen: true };
+        trade.target1Done = true;
+      }
+    } else {
+      const decision = decideWaiting(trade, bar.open, bar.time);
+      if (decision !== 'ENTER' && decision !== 'WAIT') return null;
+      if (decision === 'ENTER') entry = { bar, spot: bar.open, atOpen: true };
+      else if (entryReached(trade, trade.entryType === 'LIMIT' ? worst : best)) {
+        entry = { bar, spot: setup.entry, atOpen: false };
+        enteredInside = true;
+        // The index moved towards a limit order first, so its best price may be from before the entry. The close is not.
+        if (trade.entryType === 'LIMIT') best = bar.close;
+      } else if (decideWaiting(trade, worst, bar.time) !== 'WAIT') return null;
+      else continue;
+    }
+    const held = entry;
+    const exitAtStop = (): FollowedTrade | null => {
+      const reason = decideExit(trade, worst, bar.time);
+      return reason === 'STOP_LOSS' || reason === 'BREAKEVEN'
+        ? { entry: held, partial, exit: { bar, spot: currentStop(trade), atOpen: false }, reason } : null;
+    };
+    const stop = exitAtStop();
+    if (stop) return stop;
+    if (firstTargetReached(trade, best)) {
+      partial = { bar, spot: setup.target1!, atOpen: false };
+      trade.target1Done = true;
+      // In the minute of the entry the index was at the entry anyway, so that says nothing about a return to it.
+      const breakeven = enteredInside ? null : exitAtStop();
+      if (breakeven) return breakeven;
+    }
+    if (decideExit(trade, best, bar.time) === 'TARGET') {
+      return { entry, partial, exit: { bar, spot: setup.target, atOpen: false }, reason: 'TARGET' };
+    }
+  }
+  return entry ? 'NO_DATA' : null;
+}
+
+/**
+ * The option's price when the index was at `fill`. Inside a minute it is placed in the option's real
+ * high-low range where the index was in its own range (reversed for a put).
+ */
+export function optionPrice(option: Bar, fill: Fill, type: 'CE' | 'PE'): number {
+  if (fill.atOpen) return option.open;
+  const range = fill.bar.high - fill.bar.low;
+  const up = range > 0 ? Math.min(1, Math.max(0, (fill.spot - fill.bar.low) / range)) : 0.5;
+  const price = option.low + (option.high - option.low) * (type === 'CE' ? up : 1 - up);
+  return Math.round(Math.round(price / 0.05) * 5) / 100;
+}
