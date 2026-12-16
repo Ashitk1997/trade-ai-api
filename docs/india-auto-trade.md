@@ -32,7 +32,7 @@ Prices are checked about once a second (Dhan's quote limit). Paper fills use the
 ## Set up
 
 1. In `.env` set `INDIA_ENCRYPTION_KEY` (see `.env.example`). Without it the forex API works as before, India login is refused and the worker does not start.
-2. Local: `npm run build`, then `npm run start:india-worker` next to the API. Server: `ecosystem.config.cjs` starts both.
+2. Local: `npm run dev:all` runs the API and the worker together and restarts both when code changes (`npm run start:dev` runs only the API). Server: `bash deploy.sh` in `release-api/` starts both.
 3. Keep `INDIA_ACCESS=admin` until it is opened to customers, then set `all` and restart the API.
 
 Tests: `npm test -- src/india/`.
