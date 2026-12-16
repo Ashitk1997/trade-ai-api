@@ -174,6 +174,33 @@ export class TelegramParserTemplateService {
     return builtIn;
   }
 
+  /**
+   * Why a message must not be auto-traded because of a template that is switched off, or null when it may be.
+   * In a group that has an OFF template, only messages read by an ON template are traded: the built-in parser
+   * would otherwise trade the very format the user switched off. An OFF template for "all groups" blocks only
+   * the messages it can read itself, so it never stops unrelated groups.
+   * Read from the database each time, so a switch works on the next message.
+   */
+  async autoTradeBlockReason(ownerId: string, groupId: string, text: string): Promise<string | null> {
+    const docs = await this.templates
+      .find({ ownerId: new Types.ObjectId(ownerId) })
+      .select('name enabled groupIds defaultSymbol rules')
+      .lean()
+      .exec();
+    const covering = docs.filter(
+      (t) => !t.groupIds?.length || t.groupIds.some((g) => telegramChatIdsMatch(g, groupId)),
+    );
+    const reads = (t: (typeof docs)[number]) =>
+      applyParserTemplate(
+        { defaultSymbol: t.defaultSymbol, rules: (t.rules ?? []).map((r) => ({ role: r.role, label: r.label ?? [] })) },
+        text,
+      ).ok;
+    const off = covering.filter((t) => !t.enabled);
+    if (off.length === 0 || covering.some((t) => t.enabled && reads(t))) return null;
+    const blocking = off.find(reads) ?? off.find((t) => t.groupIds?.length);
+    return blocking ? `Auto-trade skipped: template "${blocking.name}" is OFF.` : null;
+  }
+
   private async enabledTemplates(ownerId: string): Promise<CachedTemplate[]> {
     const hit = this.cache.get(ownerId);
     if (hit && hit.expires > Date.now()) return [...hit.rows];

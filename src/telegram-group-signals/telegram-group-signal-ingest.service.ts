@@ -79,10 +79,11 @@ export class TelegramGroupSignalIngestService {
       ? await this.parserTemplates.parseSignal(input.ownerId, parseInput)
       : parseTelegramGroupSignal(parseInput);
 
-    const resolved =
+    const followUp =
       'rejected' in parsed
         ? await this.tryFollowUpFromReply(ownerOid, input)
         : undefined;
+    const resolved = followUp?.signal;
 
     if ('rejected' in parsed && !resolved) {
       const followUpHint =
@@ -157,10 +158,20 @@ export class TelegramGroupSignalIngestService {
     });
 
     if (input.ingestKind === 'live') {
-      await this.execution.maybeExecuteLive(input.ownerId, signal, {
-        groupId: input.groupId,
-        messageId: input.messageId,
-      });
+      // A follow-up reply carries no levels: the template switch is checked on the signal it replies to.
+      const templateOff = await this.parserTemplates?.autoTradeBlockReason(
+        input.ownerId,
+        input.groupId,
+        followUp?.parentText ?? input.text,
+      );
+      if (templateOff) {
+        this.logger.log(`${templateOff} ${signal.symbol} ${signal.direction} · ${input.groupName} · msg ${input.messageId}`);
+      } else {
+        await this.execution.maybeExecuteLive(input.ownerId, signal, {
+          groupId: input.groupId,
+          messageId: input.messageId,
+        });
+      }
       saved.status = 'NOTIFIED';
       saved.payload = { ...telegramSignalPayloadForDb(signal), status: 'NOTIFIED' };
       await saved.save();
@@ -186,7 +197,7 @@ export class TelegramGroupSignalIngestService {
       } else if (!hadOrders) {
         this.pushNotify.notifyOwner(input.ownerId, {
           title: `TG signal · ${signal.symbol}`,
-          body: `${signal.direction} · ${input.groupName}`,
+          body: `${signal.direction} · ${input.groupName}${templateOff ? ` · ${templateOff}` : ''}`,
           kind: 'success',
           source: 'telegram-signal',
           href: '/telegram-group-signals',
@@ -214,7 +225,7 @@ export class TelegramGroupSignalIngestService {
   private async tryFollowUpFromReply(
     ownerOid: Types.ObjectId,
     input: IngestMessageInput,
-  ): Promise<StandardizedTelegramSignal | undefined> {
+  ): Promise<{ signal: StandardizedTelegramSignal; parentText: string } | undefined> {
     if (!input.replyToMessageId || !isSignalFollowUpMessage(input.text)) return undefined;
 
     const groupKeys = telegramChatIdAliases(input.groupId);
@@ -256,6 +267,6 @@ export class TelegramGroupSignalIngestService {
     this.logger.log(
       `Telegram follow-up ${signal.symbol} ${signal.direction} (parent msg ${input.replyToMessageId}) · ${input.messageId}`,
     );
-    return signal;
+    return { signal, parentText: parent?.rawMessage ?? '' };
   }
 }
