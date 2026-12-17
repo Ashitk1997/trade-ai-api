@@ -13,7 +13,7 @@ import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../
 import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, Timeframe } from '../strategy/strategy.types';
 import { tokenExpiry } from './accounts.service';
-import { decideExit, decideWaiting, firstTargetReached } from './rules';
+import { decideExit, decideWaiting, firstTargetReached, nextTrailStop } from './rules';
 import { BrokerAccount, BrokerAccountDocument, Deployment, DeploymentDocument, Trade, TradeDocument } from './schemas';
 
 const RENEW_BEFORE_MS = 6 * 3_600_000;
@@ -214,7 +214,10 @@ export class EngineService {
       return;
     }
     if (!reason) {
-      if (price !== trade.lastPrice) await this.trades.updateOne(open, { $set: { lastPrice: price } }).exec();
+      const trailStop = nextTrailStop(trade, spot);
+      if (price !== trade.lastPrice || trailStop !== undefined) {
+        await this.trades.updateOne(open, { $set: { lastPrice: price, ...(trailStop === undefined ? {} : { trailStop }) } }).exec();
+      }
       return;
     }
     const sold = trade.target1Quantity ?? 0;
@@ -309,6 +312,9 @@ export class EngineService {
           spotStop: setup.stopLoss,
           ...(setup.target1 === undefined ? {} : { spotTarget1: setup.target1 }),
           spotTarget: setup.target,
+          ...(row.trailDistanceR === undefined ? {} : {
+            trailStartR: row.trailStartR, trailDistanceR: row.trailDistanceR, trailRemoveTarget: row.trailRemoveTarget,
+          }),
           lots: row.lots,
           exitRequested: false,
         },

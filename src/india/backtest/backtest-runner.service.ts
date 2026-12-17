@@ -12,7 +12,7 @@ import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock } from '../market/session';
 import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, Setup } from '../strategy/strategy.types';
-import { Backtest, BacktestDocument, ended } from './backtest.schema';
+import { Backtest, BacktestDocument, BacktestTrades, ended, itemsOf } from './backtest.schema';
 import { optionCharges } from './charges';
 import { impliedVolatility, nearestExpiry, OptionAt, optionPremium, tradesOn, volatilityFromVix } from './premium';
 import { BacktestTrade, round, summarize } from './report';
@@ -24,6 +24,8 @@ const CHUNK_DAYS = 28;
 const HEARTBEAT_MS = 10_000;
 const TRIES = 4;
 
+/** Option prices of one index on one day, by series and minute. */
+type DayPrices = Map<string, Map<number, OptionBar>>;
 type Entered = FollowedTrade & { setup: Setup };
 type Call = <T>(work: (credentials: BrokerCredentials, broker: BrokerAdapter) => Promise<T>) => Promise<T>;
 
@@ -77,6 +79,7 @@ export class BacktestRunner {
 
   constructor(
     @InjectModel(Backtest.name, INDIA_CONNECTION) private readonly backtests: Model<Backtest>,
+    @InjectModel(BacktestTrades.name, INDIA_CONNECTION) private readonly tradeRows: Model<BacktestTrades>,
     @InjectModel(BrokerAccount.name, INDIA_CONNECTION) private readonly accounts: Model<BrokerAccount>,
     private readonly brokers: BrokerRegistry,
     private readonly upstox: UpstoxIndex,
@@ -91,8 +94,12 @@ export class BacktestRunner {
       void this.backtests.updateOne(running, { $set: { heartbeatAt: new Date() } }).exec().catch(() => undefined);
     }, HEARTBEAT_MS);
     try {
-      const result = await this.calculate(job);
-      await this.backtests.updateOne(running, ended('DONE', { ...result, progress: 100 })).exec();
+      const { trades, ...result } = await this.calculate(job);
+      // An earlier try may have stopped after this step.
+      await this.tradeRows.deleteMany({ backtestId: id }).exec();
+      for (const [item, list] of trades.entries()) await this.tradeRows.create({ backtestId: id, item, trades: list });
+      const { matchedCount } = await this.backtests.updateOne(running, ended('DONE', { ...result, progress: 100 })).exec();
+      if (!matchedCount) await this.tradeRows.deleteMany({ backtestId: id }).exec(); // cancelled in the last moment
     } catch (error) {
       if (error instanceof CancelledError) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -103,67 +110,88 @@ export class BacktestRunner {
     }
   }
 
+  /** The indices one after another. Strategies on the same index share its candles and option prices. */
   private async calculate(job: BacktestDocument) {
-    const underlying = job.underlying as Underlying;
-    const strategy = findStrategy(job.strategyId);
-    if (!strategy) throw new Error('This strategy no longer exists.');
+    const items = itemsOf(job);
+    const strategies = items.map(({ strategyId }) => {
+      const strategy = findStrategy(strategyId);
+      if (!strategy) throw new Error('A strategy of this backtest no longer exists.');
+      return strategy;
+    });
     const call = this.caller(job.ownerId);
-
-    const minutes = await this.minutes(job, call);
-    const candles = groupMinutes(minutes, job.timeframe);
-    const byDay = new Map<string, Bar[]>();
-    for (const bar of minutes) {
-      const { day } = istClock(bar.time);
-      if (day < job.from) continue;
-      if (!byDay.has(day)) byDay.set(day, []);
-      byDay.get(day)!.push(bar);
-    }
-    if (!byDay.size) throw new Error('There are no index candles for these dates.');
-
-    const last = minutes[minutes.length - 1].close;
-    const today = istClock(Date.now() / 1000).day;
-    const lotSize = job.unit === 'POINTS'
-      ? await this.publicLotSize(underlying, last, today) : (await call((_, broker) => broker.atmOption(underlying, last, 'CE', today))).lotSize;
-
-    const tradingDays = new Set(minutes.map((bar) => istClock(bar.time).day));
-    const ranges = dayRanges(minutes);
     const vix = job.unit === 'POINTS' ? await this.vix(job) : null;
+    const results = items.map(() => ({ setups: 0, unfinished: 0, trades: [] as BacktestTrade[], lotSize: undefined as number | undefined }));
+    const underlyings = [...new Set(items.map((item) => item.underlying as Underlying))];
 
-    let setups = 0;
-    let unfinished = 0;
-    const trades: BacktestTrade[] = [];
-    const days = [...byDay.keys()].sort();
-    for (const [index, day] of days.entries()) {
-      const entered: Entered[] = [];
-      const found = tradesOn(strategy, underlying, day, tradingDays) ? runDay(
-        strategy, { slBufferPoints: job.slBufferPoints }, candles, byDay.get(day)!, job.timeframe, day, LOOKBACK_DAYS,
-      ) : [];
-      for (const { setup, result } of found) {
-        setups += 1;
-        if (result === 'NO_DATA') unfinished += 1;
-        else if (result) entered.push({ setup, ...result });
+    for (const [position, underlying] of underlyings.entries()) {
+      /** `part`: how much of this index is done, 0 to 1. */
+      const progress = (part: number) => this.progress(job, (100 * (position + part)) / underlyings.length);
+      const minutes = await this.minutes(job, underlying, call, progress);
+      const byDay = new Map<string, Bar[]>();
+      for (const bar of minutes) {
+        const { day } = istClock(bar.time);
+        if (day < job.from) continue;
+        if (!byDay.has(day)) byDay.set(day, []);
+        byDay.get(day)!.push(bar);
       }
-      const before = ranges.get([...tradingDays].filter((one) => one < day).at(-1) ?? '');
-      const rows = entered.map((trade) => ({
-        ...describe(trade, underlying), ...(before ? { previousHigh: before.high, previousLow: before.low } : {}),
-      }));
+      if (!byDay.size) throw new Error('There are no index candles for these dates.');
+
+      const last = minutes[minutes.length - 1].close;
+      const today = istClock(Date.now() / 1000).day;
+      const lotSize = job.unit === 'POINTS'
+        ? await this.publicLotSize(underlying, last, today) : (await call((_, broker) => broker.atmOption(underlying, last, 'CE', today))).lotSize;
       const quantity = job.lots * (lotSize ?? 0);
-      if (job.unit === 'RUPEES') {
-        if (rows.length) await this.price(entered, rows, day, underlying, quantity, call);
-      } else for (const [i, row] of rows.entries()) this.estimate(entered[i], row, underlying, quantity, vix!, tradingDays);
-      for (const row of rows) {
-        if (row.entryPrice === undefined) continue;
-        const option = optionOf(row, nearestExpiry(underlying, day, tradingDays));
-        const volatility = impliedVolatility(option, row.spotAtEntry, row.entryPrice);
-        const at = (level: number) => optionPremium(option, level, volatility);
-        row.stopPremium = at(row.spotStop);
-        row.targetPremium = at(row.spotTarget);
-        if (row.spotTarget1 !== undefined) row.target1Premium = at(row.spotTarget1);
+
+      const own = items.flatMap((item, i) => (item.underlying === underlying ? [{ item, strategy: strategies[i], result: results[i] }] : []));
+      const candles = new Map(own.map(({ item }) => [item.timeframe, [] as Bar[]]));
+      for (const timeframe of candles.keys()) candles.set(timeframe, groupMinutes(minutes, timeframe));
+      const tradingDays = new Set(minutes.map((bar) => istClock(bar.time).day));
+      const ranges = dayRanges(minutes);
+
+      const days = [...byDay.keys()].sort();
+      for (const [index, day] of days.entries()) {
+        const before = ranges.get([...tradingDays].filter((one) => one < day).at(-1) ?? '');
+        const prices: DayPrices = new Map();
+        for (const { item, strategy, result } of own) {
+          const entered: Entered[] = [];
+          const found = tradesOn(strategy, underlying, day, tradingDays) ? runDay(
+            strategy, { slBufferPoints: item.slBufferPoints }, candles.get(item.timeframe)!, byDay.get(day)!, item.timeframe, day, LOOKBACK_DAYS, item,
+          ) : [];
+          for (const { setup, result: followed } of found) {
+            result.setups += 1;
+            if (followed === 'NO_DATA') result.unfinished += 1;
+            else if (followed) entered.push({ setup, ...followed });
+          }
+          const rows = entered.map((trade) => ({
+            ...describe(trade, underlying), ...(before ? { previousHigh: before.high, previousLow: before.low } : {}),
+          }));
+          if (job.unit === 'RUPEES') {
+            if (rows.length) await this.price(entered, rows, day, underlying, quantity, call, prices);
+          } else for (const [i, row] of rows.entries()) this.estimate(entered[i], row, underlying, quantity, vix!, tradingDays);
+          for (const row of rows) {
+            if (row.entryPrice === undefined) continue;
+            const option = optionOf(row, nearestExpiry(underlying, day, tradingDays));
+            const volatility = impliedVolatility(option, row.spotAtEntry, row.entryPrice);
+            const at = (level: number) => optionPremium(option, level, volatility);
+            row.stopPremium = at(row.spotStop);
+            row.targetPremium = at(row.spotTarget);
+            if (row.spotTarget1 !== undefined) row.target1Premium = at(row.spotTarget1);
+          }
+          result.trades.push(...rows);
+          result.lotSize = lotSize;
+        }
+        await progress(0.2 + (0.8 * (index + 1)) / days.length);
       }
-      trades.push(...rows);
-      await this.progress(job, 20 + (80 * (index + 1)) / days.length);
     }
-    return { lotSize, trades, ...summarize(setups, trades, unfinished, job.unit) };
+    const sum = (key: 'setups' | 'unfinished') => results.reduce((total, result) => total + result[key], 0);
+    return {
+      items: items.map((item, i) => {
+        const { setups, unfinished, trades, lotSize } = results[i];
+        return { ...item, lotSize, ...summarize(setups, trades, unfinished, job.unit) };
+      }),
+      ...summarize(sum('setups'), results.flatMap(({ trades }) => trades), sum('unfinished'), job.unit),
+      trades: results.map(({ trades }) => trades),
+    };
   }
 
   /** India VIX for any minute: the last one known then. */
@@ -218,12 +246,12 @@ export class BacktestRunner {
     }
   }
 
-  /** Adds what the option really cost to `rows`. Each rolling series is fetched at most once for a day. */
+  /** Adds what the option really cost to `rows`. Each rolling series is fetched at most once for a day: `series` keeps it. */
   private async price(
     entered: Entered[], rows: BacktestTrade[], day: string, underlying: Underlying, quantity: number, call: Call,
+    series: DayPrices,
   ): Promise<void> {
     const step = STRIKE_STEP[underlying];
-    const series = new Map<string, Map<number, OptionBar>>();
     const load = async (type: OptionType, offset: number) => {
       const key = `${type}${offset}`;
       let bars = series.get(key);
@@ -263,8 +291,9 @@ export class BacktestRunner {
   }
 
   /** One-minute index candles, with the days before the start that a strategy needs to look back on. */
-  private async minutes(job: BacktestDocument, call: Call): Promise<Bar[]> {
-    const underlying = job.underlying as Underlying;
+  private async minutes(
+    job: BacktestDocument, underlying: Underlying, call: Call, progress: (part: number) => Promise<void>,
+  ): Promise<Bar[]> {
     const from = shiftDay(job.from, -LOOKBACK_DAYS);
     const out: Bar[] = [];
     let done = 0;
@@ -275,7 +304,7 @@ export class BacktestRunner {
         ? this.retry(() => this.upstox.minutes(underlying, start, to))
         : call((credentials, broker) => broker.indexHistory!(credentials, underlying, 1, start, to))));
       done += 1;
-      await this.progress(job, Math.min(20, done));
+      await progress(Math.min(0.2, done / 100));
     }
     return out;
   }

@@ -9,6 +9,8 @@ export class BrokerAccount {
   @Prop({ required: true }) clientId!: string;
   @Prop({ required: true }) tokenCipher!: string;
   @Prop({ required: true }) tokenExpiresAt!: Date;
+  /** The login also gives old option prices, for backtests in rupees. Checked when connecting. */
+  @Prop({ default: false }) optionHistory!: boolean;
   @Prop({ default: '' }) lastError!: string;
 }
 export const BrokerAccountSchema = SchemaFactory.createForClass(BrokerAccount);
@@ -39,13 +41,17 @@ export class Deployment {
   /** Start of the newest candle already checked, so a candle is never evaluated twice. */
   @Prop({ default: 0 }) lastBarTime!: number;
   @Prop({ default: '' }) lastError!: string;
+  /** Trailing stop, off when `trailDistanceR` is missing. See nextTrailStop in rules.ts. */
+  @Prop() trailStartR?: number;
+  @Prop() trailDistanceR?: number;
+  @Prop({ default: false }) trailRemoveTarget!: boolean;
 }
 export const DeploymentSchema = SchemaFactory.createForClass(Deployment);
 DeploymentSchema.index({ ownerId: 1, strategyId: 1, underlying: 1, timeframe: 1 }, { unique: true });
 
 export type TradeStatus = 'WAITING' | 'OPEN' | 'CLOSED' | 'CANCELLED';
 export type ExitReason =
-  | 'TARGET' | 'STOP_LOSS' | 'BREAKEVEN' | 'SQUARE_OFF' | 'MANUAL' | 'LATE_SQUARE_OFF' | 'EXPIRED_NO_PRICE'
+  | 'TARGET' | 'STOP_LOSS' | 'BREAKEVEN' | 'TRAILING_STOP' | 'SQUARE_OFF' | 'MANUAL' | 'LATE_SQUARE_OFF' | 'EXPIRED_NO_PRICE'
   | 'INVALIDATED' | 'MISSED' | 'SESSION_END' | 'STOPPED' | 'PLAN_ENDED';
 
 /** One setup and, when the index triggers it, the option bought for it. */
@@ -97,6 +103,11 @@ export class Trade {
   /** Rupees, before brokerage and taxes. */
   @Prop() pnl?: number;
   @Prop({ default: false }) exitRequested!: boolean;
+  /** The strategy's trailing settings when the setup was made, and the trailing stop as it moved (index level). */
+  @Prop() trailStartR?: number;
+  @Prop() trailDistanceR?: number;
+  @Prop() trailRemoveTarget?: boolean;
+  @Prop() trailStop?: number;
 }
 export const TradeSchema = SchemaFactory.createForClass(Trade);
 TradeSchema.index({ deploymentId: 1, barTime: 1 }, { unique: true });

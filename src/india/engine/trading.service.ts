@@ -75,7 +75,7 @@ export class TradingService {
   }
 
   async create(ownerId: string, input: CreateDeploymentDto) {
-    const problem = settingsProblem(input.strategyId, input.timeframe, input.lots);
+    const problem = settingsProblem(input.strategyId, input.timeframe, input.lots, input);
     if (problem) throw new BadRequestException(problem);
     try {
       return await this.deployments.create({ ...input, ownerId, enabled: false });

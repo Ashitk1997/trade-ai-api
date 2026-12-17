@@ -60,17 +60,24 @@ It was chosen on index data of 2022 to 2024 and checked on 2025 and 2026. The ad
 
 The backtest report shows the previous day's high and low for every trade of every strategy. They affect only the trades of the last strategy.
 
+## Trailing stop
+
+Optional for every strategy, off by default, set when adding it (and for each strategy of a backtest). R is the distance from the entry to the strategy's stop. Once the index is `trailStartR` R in profit, the stop follows the best index price at `trailDistanceR` R behind and never moves back. `trailRemoveTarget` drops the target, so only the stop or 15:15 ends the trade. With TP1 (Opening Range Retest) half is still sold at TP1; the stop is then the entry or the trailing stop, whichever is further. The exit reason is `TRAILING_STOP` once the trailing stop is beyond the strategy's stop (or the entry after TP1).
+
+Code: `nextTrailStop` in `engine/rules.ts`, used by the engine on every price and by the backtest at the end of each minute (the order of prices inside a minute is unknown). A trade keeps the settings it was made with. In a test on 2 years of index data (Dec 2024 to Dec 2026, all strategies and indices, calculated premiums) no trailing setting beat no trailing stop in both years; a stop close behind (0.5R) lost most. Check with a backtest before using it.
+
 ## Backtest
 
 On the same page, for everyone who may use India auto trade. Code: `src/india/backtest/`.
 
 - The worker starts each backtest as a process of its own, so live trades are not delayed. At most 2 run at a time, and 1 for each user. Nothing extra has to be deployed.
+- One run can have several strategies and several indices over the same dates. The report compares them, best first, with a total (as if all had traded at the same time) and results by month. Points are never added over different indices. A strategy with fixed timeframes uses its own; each has its own SL buffer. The trades are in the collection `backtest_trades`, apart from the run. In rupees (Dhan) a run with many strategies and a long period can take long, because more option series are read.
 - Setups, entry, exit and the 15:15 close use the live code (`strategy/`, `engine/rules.ts`), on one-minute index candles. A new strategy works in the backtest by itself.
 - The option is the strike nearest to the index at the entry, priced with Dhan's one-minute expired option data. Inside a minute, its price is taken at the same point of its high-low range as the index in its own range.
 - If stop loss and another level are touched in the same minute, the stop loss counts. Slippage is not included.
 - Today's lot size and today's charges (`charges.ts`, rates of April 2026) are used for every date. Check the rates after each budget.
 - A trade without a price at Dhan is listed as "No data" and is in no total.
-- Index candles come from Upstox when `UPSTOX_ANALYTICS_TOKEN` is set (from January 2022), else from the user's broker. Option prices always come from the user's broker. A user without a connected broker gets the result in index points, plus an estimated P&L in rupees for the chosen lots after charges. The option prices for it are calculated (`premium.ts`, Black-Scholes) from the index, India VIX and the days left to the nearest expiry. On at-the-money options of November and December 2026 they were usually within 10 to 15 percent of the real prices. The result of a trade is less certain than one price: for 22 BANKNIFTY trades of November and December 2026 the real premiums lost 857 points and the calculated ones 464. Expiry days could not be checked. Expiry weekdays are in the same file: change them when an exchange does. The lot size is read from Dhan's public instrument file. In both cases the report also shows about what the option costs at the stop and the targets.
+- Index candles come from Upstox when `UPSTOX_ANALYTICS_TOKEN` is set (from January 2022), else from the user's broker. Option prices always come from the user's broker. A user without a connected broker, or with one that gives no old option prices, gets the result in index points, plus an estimated P&L in rupees for the chosen lots after charges. The option prices for it are calculated (`premium.ts`, Black-Scholes) from the index, India VIX and the days left to the nearest expiry. On at-the-money options of November and December 2026 they were usually within 10 to 15 percent of the real prices. The result of a trade is less certain than one price: for 22 BANKNIFTY trades of November and December 2026 the real premiums lost 857 points and the calculated ones 464. Expiry days could not be checked. Expiry weekdays are in the same file: change them when an exchange does. The lot size is read from Dhan's public instrument file. In both cases the report also shows about what the option costs at the stop and the targets.
 - Upstox allows 2,000 requests in 30 minutes for the token, shared with the India candlestick page. One year needs about 28 (index and India VIX). Before customers use it, check with Upstox that results for other people may be made with this token.
 - Limits: 1 year for each run, 5 years back. The last 20 runs of a user are kept.
 - Speed: in points a few seconds. In rupees one Dhan request a second, so live trading keeps the rest of Dhan's limit. One day with trades needs one to a few requests.
@@ -103,9 +110,13 @@ Implement `Strategy` (`src/india/strategy/strategy.types.ts`) and add it to `src
 
 ## Dhan
 
-- Needs a client id, an access token (valid 24 hours) and the paid Data API plan.
+- Needs a client id and an access token (valid 24 hours). The paid Data API plan is needed only when `UPSTOX_ANALYTICS_TOKEN` is not set.
+- With `UPSTOX_ANALYTICS_TOKEN` (free, read-only, valid 1 year) live index prices, option prices and candles come from Upstox (`backtest/upstox-index.ts`) for every account. Paper trading then goes on after the Dhan login has ended, and no login reminders are sent. Live candles are built from one-minute candles like in a backtest. All accounts share one price request every 2 seconds at most, about 900 of the 2,000 Upstox allows in 30 minutes. When the token ends or Upstox is down, nobody's trades are checked. Upstox says the token must not be shared with anyone; ask Upstox before customers trade on its prices.
+- Upstox publishes a day's candles some hours after it ended. When the previous trading day is still missing in the session, no new trade is looked for until it arrives, and the India page says so.
+- Dhan's option ids are the exchange's, so the same contract has the same id at Upstox.
+- Old option prices still need the Data API plan. Connecting checks for it; without it a backtest uses calculated prices.
 - The worker renews a token that is still valid, starting 6 hours before it expires. After it has expired, the user must connect again. Dhan documents renewal only for tokens created in Dhan Web, so after "Login with Dhan" expect to log in once a day.
-- The user gets a notification (phone push and the in-app list) up to 2 hours before the login ends when it was not renewed, and one after it has ended. They are sent by the API on weekdays from 08:00 to 15:30 IST, and only while a strategy is running or a trade is open. A login that Dhan ends early (a newer token was created) is shown only on the India page.
+- When live prices come from the Dhan login, the user gets a notification (phone push and the in-app list) up to 2 hours before the login ends when it was not renewed, and one after it has ended. They are sent by the API on weekdays from 08:00 to 15:30 IST, and only while a strategy is running or a trade is open. A login that Dhan ends early (a newer token was created) is shown only on the India page.
 - Dhan keeps one token active at a time: creating or logging in to a new one ends the old one.
 
 ### Login with Dhan

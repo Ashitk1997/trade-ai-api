@@ -16,6 +16,7 @@ export class BrokerRegistry {
       name: adapter.name,
       tokenSteps: adapter.tokenSteps,
       login: adapter.loginMode?.() ?? null,
+      needsLogin: adapter.needsLogin?.() ?? true,
     }));
   }
 

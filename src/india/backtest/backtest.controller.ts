@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Req, UseGuards } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { AuthenticatedRequest } from '../../auth/auth.guard';
 import { IndiaGuard } from '../common/india.guard';
@@ -26,6 +26,12 @@ export class BacktestController {
   @Get(':id')
   get(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
     return this.backtests.get(req.user.id, id);
+  }
+
+  /** Trades of one strategy on one index; `item` is its position in the backtest's items. */
+  @Get(':id/trades/:item')
+  trades(@Req() req: AuthenticatedRequest, @Param('id') id: string, @Param('item', ParseIntPipe) item: number) {
+    return this.backtests.trades(req.user.id, id, item);
   }
 
   @Post()

@@ -9,7 +9,10 @@ export const STRATEGIES: Strategy[] = [...CANDLESTICK_STRATEGIES, OPENING_RANGE_
 export const findStrategy = (id: string) => STRATEGIES.find((strategy) => strategy.id === id);
 
 /** Why a strategy cannot run with these settings, or null. */
-export function settingsProblem(strategyId: string, timeframe: number, lots: number): string | null {
+export function settingsProblem(
+  strategyId: string, timeframe: number, lots: number, trail: { trailDistanceR?: number; trailRemoveTarget?: boolean } = {},
+): string | null {
+  if (trail.trailRemoveTarget && trail.trailDistanceR === undefined) return 'A target can only be removed with a trailing stop.';
   const strategy = findStrategy(strategyId);
   if (strategy?.timeframes && !strategy.timeframes.some((allowed) => allowed === timeframe)) {
     return `${strategy.name} works only on ${strategy.timeframes.join(', ')} min.`;

@@ -15,6 +15,7 @@ const flat = (time: string, price = 100) => bar(time, price, price, price, price
 const BUY: Setup = { side: 'BUY', entry: 110, stopLoss: 90, target: 150, barTime: at('10:00') };
 const SELL: Setup = { side: 'SELL', entry: 90, stopLoss: 110, target: 50, barTime: at('10:00') };
 const follow = (setup: Setup, ...bars: Bar[]) => followSetup(setup, at('10:15'), bars);
+const trail = (settings: object, setup: Setup, ...bars: Bar[]) => followSetup(setup, at('10:15'), bars, settings);
 
 describe('following a setup', () => {
   it('enters at the level and leaves at the target', () => {
@@ -50,6 +51,37 @@ describe('following a setup', () => {
       reason: 'SQUARE_OFF', exit: { spot: 116, atOpen: true },
     });
     expect(follow(BUY, entry, flat('12:00', 111))).toBe('NO_DATA');
+  });
+});
+
+describe('a trailing stop', () => {
+  const ONE_R = { trailStartR: 1, trailDistanceR: 1 }; // R is 20 points for BUY and SELL
+
+  it('starts at the set profit, follows the best price from the next minute, and never moves back', () => {
+    // 131 is 21 points beyond the entry 110: the stop moves to 111, but only after this minute.
+    expect(trail(ONE_R, BUY, bar('10:15', 111, 131, 105, 125), bar('10:16', 125, 126, 110, 112))).toMatchObject({
+      reason: 'TRAILING_STOP', entry: { spot: 111 }, exit: { spot: 111, bar: { time: at('10:16') } },
+    });
+    expect(trail(ONE_R, BUY, bar('10:15', 111, 129, 105, 125), bar('10:16', 125, 126, 89, 112))).toMatchObject({ reason: 'STOP_LOSS', exit: { spot: 90 } });
+    expect(trail(ONE_R, BUY, bar('10:15', 111, 140, 111, 125), bar('10:16', 125, 126, 121, 122), bar('10:17', 122, 123, 119, 120)))
+      .toMatchObject({ reason: 'TRAILING_STOP', exit: { spot: 120, bar: { time: at('10:17') } } });
+    expect(trail({ trailStartR: 0.5, trailDistanceR: 0.5 }, SELL, bar('10:15', 89, 95, 79, 85), bar('10:16', 85, 100, 84, 99)))
+      .toMatchObject({ reason: 'TRAILING_STOP', exit: { spot: 89 } });
+  });
+
+  it('keeps the target, or without it holds until the stop or 15:15', () => {
+    expect(trail(ONE_R, BUY, bar('10:15', 111, 155, 111, 150))).toMatchObject({ reason: 'TARGET', exit: { spot: 150 } });
+    const noTarget = { ...ONE_R, trailRemoveTarget: true };
+    expect(trail(noTarget, BUY, bar('10:15', 111, 155, 111, 150), bar('10:16', 150, 160, 141, 150), bar('10:17', 150, 151, 139, 140))).toMatchObject({ reason: 'TRAILING_STOP', exit: { spot: 140 } });
+    expect(trail(noTarget, BUY, bar('10:15', 111, 155, 111, 150), bar('15:15', 152, 152, 152, 152))).toMatchObject({ reason: 'SQUARE_OFF', exit: { spot: 152 } });
+  });
+
+  it('works with TP1: half is sold there, and the rest is stopped at the entry or the trailing stop', () => {
+    const LIMIT: Setup = { side: 'BUY', entryType: 'LIMIT', entry: 100, stopLoss: 90, target1: 110, target: 120, barTime: at('10:00') };
+    expect(trail({ trailStartR: 1.5, trailDistanceR: 1 }, LIMIT, bar('10:15', 101, 102, 99, 101), bar('10:16', 101, 116, 101, 112), bar('10:17', 112, 113, 105, 106)))
+      .toMatchObject({ partial: { spot: 110 }, reason: 'TRAILING_STOP', exit: { spot: 106 } });
+    expect(trail({ trailStartR: 1.5, trailDistanceR: 1 }, LIMIT, bar('10:15', 101, 102, 99, 101), bar('10:16', 101, 112, 101, 112), bar('10:17', 112, 113, 99, 106)))
+      .toMatchObject({ partial: { spot: 110 }, reason: 'BREAKEVEN', exit: { spot: 100 } });
   });
 });
 

@@ -58,8 +58,10 @@ export interface BrokerAdapter {
   startLogin?(clientId: string): Promise<string>;
   /** Exchanges the one-time id from the broker's redirect for a token. */
   finishLogin?(tokenId: string): Promise<BrokerCredentials>;
-  /** Throws BrokerAuthError when the login or its data plan does not work. */
-  verify(credentials: BrokerCredentials): Promise<void>;
+  /** Throws BrokerAuthError when the login does not work. Says whether it also gives old option prices. */
+  verify(credentials: BrokerCredentials): Promise<{ optionHistory: boolean }>;
+  /** false: live prices do not come from this login, so paper trading goes on after it has ended. Default true. */
+  needsLogin?(): boolean;
   /** A fresh token before the current one expires, when the broker supports it. */
   renewToken?(credentials: BrokerCredentials): Promise<string>;
   indexRef(underlying: Underlying): InstrumentRef;

@@ -36,8 +36,8 @@ export class AccountsService {
   async view(ownerId: string) {
     const row = await this.accounts.findOne({ ownerId }).lean().exec();
     if (!row) return null;
-    const { brokerId, clientId, tokenExpiresAt, lastError } = row;
-    return { brokerId, clientId, tokenExpiresAt, lastError };
+    const { brokerId, clientId, tokenExpiresAt, optionHistory, lastError } = row;
+    return { brokerId, clientId, tokenExpiresAt, optionHistory, lastError };
   }
 
   connect(ownerId: string, input: ConnectAccountDto) {
@@ -86,13 +86,14 @@ export class AccountsService {
     const current = await this.accounts.findOne({ ownerId }).lean().exec();
     // Open options are priced with the ids of the broker that opened them.
     if (current && current.brokerId !== brokerId) await this.assertNothingOpen(ownerId);
-    await this.brokerCall(() => broker.verify(credentials));
+    const { optionHistory } = await this.brokerCall(() => broker.verify(credentials));
     await this.accounts.updateOne({ ownerId }, {
       $set: {
         brokerId,
         clientId: credentials.clientId,
         tokenCipher: encrypt(credentials.accessToken, indiaEncryptionKey(this.config)),
         tokenExpiresAt: tokenExpiry(credentials.accessToken),
+        optionHistory,
         lastError: '',
       },
     }, { upsert: true }).exec();

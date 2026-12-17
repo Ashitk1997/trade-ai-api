@@ -94,6 +94,8 @@ export function summarize(
   let estimatePeak = 0;
   let estimateDrawdown = 0;
   const exits: Record<string, number> = {};
+  // Without the lot size of one index its trades have no estimate, and a sum of the others would be misleading.
+  const estimated = priced.every((trade) => trade.estimate !== undefined);
   for (const trade of priced) {
     const value = result(trade)!;
     net += value;
@@ -109,10 +111,10 @@ export function summarize(
     const row = months.get(month) ?? { month, trades: 0, net: 0 };
     months.set(month, {
       month, trades: row.trades + 1, net: round(row.net + value),
-      ...(trade.estimate === undefined ? {} : { estimate: round((row.estimate ?? 0) + trade.estimate) }),
+      ...(estimated ? { estimate: round((row.estimate ?? 0) + trade.estimate!) } : {}),
     });
-    if (trade.estimate !== undefined) {
-      estimate = (estimate ?? 0) + trade.estimate;
+    if (estimated) {
+      estimate = (estimate ?? 0) + trade.estimate!;
       estimatePeak = Math.max(estimatePeak, estimate);
       estimateDrawdown = Math.max(estimateDrawdown, estimatePeak - estimate);
     }

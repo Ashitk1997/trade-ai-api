@@ -17,7 +17,7 @@ const FIRST_REMINDER = 8 * 3_600; // 08:00 IST, before the market opens
 
 /**
  * Tells the user once before and once after the broker login ends, while it still matters: a strategy is running or a
- * trade is open. Runs in the API, which owns push notifications. Several API processes are fine: each
+ * trade is open, and live prices come from that login. Runs in the API, which owns push notifications. Several API processes are fine: each
  * reminder has a unique key in the database.
  */
 @Injectable()
@@ -56,7 +56,7 @@ export class TokenReminderService implements OnApplicationBootstrap, OnApplicati
       .exec();
     for (const row of rows) {
       try {
-        if (await this.matters(row.ownerId)) this.remind(row, now);
+        if ((this.brokers.get(row.brokerId).needsLogin?.() ?? true) && await this.matters(row.ownerId)) this.remind(row, now);
       } catch (error) {
         this.logger.warn(`Token reminder for ${row.ownerId} failed: ${String(error)}`);
       }

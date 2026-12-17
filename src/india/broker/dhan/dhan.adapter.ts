@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { UpstoxIndex } from '../../backtest/upstox-index';
 import { istClock } from '../../market/session';
 import { Bar, Timeframe } from '../../strategy/strategy.types';
 import {
@@ -19,6 +20,8 @@ const HINTS: Record<string, string> = {
   810: 'The client ID is not valid. It is shown in Dhan Web under Profile.',
 };
 const INDEX_ID: Record<Underlying, string> = { NIFTY: '13', BANKNIFTY: '25', SENSEX: '51' };
+/** Dhan's option ids are the exchange's own, and so are Upstox's. Only the names of the segments differ. */
+const UPSTOX_SEGMENT: Record<string, string> = { NSE_FNO: 'NSE_FO', BSE_FNO: 'BSE_FO' };
 /**
  * Dhan allows 1 quote request and 5 data requests per second for each login. A backtest is another process on
  * the same login, so live data gets 4 of the 5 and 'history' gets 1.
@@ -31,22 +34,34 @@ type Lane = keyof typeof GAP_MS;
 class NoDataError extends Error {}
 const nextDay = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 
+/**
+ * Dhan sells its live and old prices as a separate plan (Data API). With UPSTOX_ANALYTICS_TOKEN set, live prices and
+ * candles come from Upstox instead and a free Dhan account is enough. Without it the customer needs that plan.
+ */
 @Injectable()
 export class DhanAdapter implements BrokerAdapter {
   readonly id = 'dhan';
   readonly name = 'Dhan';
-  readonly tokenSteps = [
-    'Log in at web.dhan.co and open Profile, then Trading & Data APIs. The paid Data API plan must be active.',
-    'Create an access token and copy it. It is valid for 24 hours.',
-    'Enter your Dhan client ID (digits only, shown in your Dhan profile) and paste the token here.',
-    'Do not create another token later the same day: Dhan then ends this one.',
-  ];
   private readonly nextSlot = new Map<string, number>();
 
   constructor(
     private readonly instruments: DhanInstruments,
     private readonly config: ConfigService,
+    private readonly upstox: UpstoxIndex,
   ) {}
+
+  get tokenSteps(): string[] {
+    return [
+      `Log in at web.dhan.co and open Profile, then Trading & Data APIs.${this.needsLogin() ? ' The paid Data API plan must be active.' : ' The paid Data API plan is not needed.'}`,
+      'Create an access token and copy it. It is valid for 24 hours.',
+      'Enter your Dhan client ID (digits only, shown in your Dhan profile) and paste the token here.',
+      'Do not create another token later the same day: Dhan then ends this one.',
+    ];
+  }
+
+  needsLogin(): boolean {
+    return !this.upstox.configured();
+  }
 
   /** Partner keys log in any Dhan customer. A personal API key logs in only the account that created it. */
   private loginApp() {
@@ -97,16 +112,25 @@ export class DhanAdapter implements BrokerAdapter {
     throw new Error(`Dhan login failed (HTTP ${response.status}) ${detail}`.trim());
   }
 
-  /** A live quote proves the token, the client id and the Data API plan in one call. */
-  async verify(credentials: BrokerCredentials): Promise<void> {
+  async verify(credentials: BrokerCredentials): Promise<{ optionHistory: boolean }> {
     if (!/^\d+$/.test(credentials.clientId)) {
       throw new BrokerAuthError('The Dhan client ID has only digits. It is shown in Dhan Web under Profile. It is not an email or a mobile number.');
     }
-    const ref = this.indexRef('NIFTY');
-    const prices = await this.prices(credentials, [ref]);
-    if (!prices.has(priceKey(ref))) {
-      throw new BrokerAuthError('Dhan accepted the login but sent no NIFTY price. Check that the Data API plan is active.');
+    if (this.needsLogin()) {
+      // A live quote proves the token, the client id and the Data API plan in one call.
+      if (!(await this.sendsPrices(credentials))) {
+        throw new BrokerAuthError('Dhan accepted the login but sent no NIFTY price. Check that the Data API plan is active.');
+      }
+      return { optionHistory: true };
     }
+    const { dhanClientId } = await this.request<{ dhanClientId?: string }>(credentials, 'data', '/profile');
+    if (dhanClientId && String(dhanClientId) !== credentials.clientId) throw new BrokerAuthError(`${HINTS[808]} (Dhan error 808)`);
+    return { optionHistory: await this.sendsPrices(credentials).catch(() => false) };
+  }
+
+  private async sendsPrices(credentials: BrokerCredentials): Promise<boolean> {
+    const ref = this.indexRef('NIFTY');
+    return (await this.dhanPrices(credentials, [ref])).has(priceKey(ref));
   }
 
   async renewToken(credentials: BrokerCredentials): Promise<string> {
@@ -121,6 +145,7 @@ export class DhanAdapter implements BrokerAdapter {
   }
 
   candles(credentials: BrokerCredentials, underlying: Underlying, timeframe: Timeframe, now: number): Promise<Bar[]> {
+    if (!this.needsLogin()) return this.upstox.liveCandles(underlying, timeframe, now);
     return this.indexBars(
       credentials, 'data', underlying, timeframe, istClock(now - LOOKBACK_DAYS * 86_400).day, istClock(now).day,
     );
@@ -198,6 +223,22 @@ export class DhanAdapter implements BrokerAdapter {
   }
 
   async prices(credentials: BrokerCredentials, refs: InstrumentRef[]): Promise<Map<string, number>> {
+    if (this.needsLogin()) return this.dhanPrices(credentials, refs);
+    if (!refs.length) return new Map();
+    const keys = new Map(refs.map((ref) => [priceKey(ref), this.upstoxKey(ref)]));
+    const prices = await this.upstox.prices([...new Set(keys.values())]);
+    return new Map([...keys].flatMap(([key, upstoxKey]) => {
+      const price = prices.get(upstoxKey);
+      return price === undefined ? [] : [[key, price] as const];
+    }));
+  }
+
+  private upstoxKey({ segment, id }: InstrumentRef): string {
+    const index = (Object.keys(INDEX_ID) as Underlying[]).find((one) => segment === 'IDX_I' && INDEX_ID[one] === id);
+    return index ? this.upstox.indexKey(index) : `${UPSTOX_SEGMENT[segment]}|${id}`;
+  }
+
+  private async dhanPrices(credentials: BrokerCredentials, refs: InstrumentRef[]): Promise<Map<string, number>> {
     const bySegment: Record<string, number[]> = {};
     for (const ref of refs) {
       const ids = (bySegment[ref.segment] ??= []);

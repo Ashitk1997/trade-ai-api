@@ -8,7 +8,7 @@ import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock } from '../market/session';
 import { settingsProblem } from '../strategy/strategy.registry';
 import { CreateBacktestDto } from './backtest.dto';
-import { Backtest, ended } from './backtest.schema';
+import { Backtest, BacktestTrades, ended, itemsOf } from './backtest.schema';
 import type { BacktestUnit } from './report';
 import { UPSTOX_FIRST_DAY, UpstoxIndex } from './upstox-index';
 
@@ -21,6 +21,7 @@ const KEEP = 20;
 export class BacktestService {
   constructor(
     @InjectModel(Backtest.name, INDIA_CONNECTION) private readonly backtests: Model<Backtest>,
+    @InjectModel(BacktestTrades.name, INDIA_CONNECTION) private readonly tradeRows: Model<BacktestTrades>,
     private readonly accounts: AccountsService,
     private readonly brokers: BrokerRegistry,
     private readonly access: IndiaAccessService,
@@ -30,35 +31,54 @@ export class BacktestService {
   /** What a new backtest would be measured in now, or null when there is no source of prices. */
   async unit(ownerId: string): Promise<BacktestUnit | null> {
     const account = await this.accounts.view(ownerId);
-    if (account && account.tokenExpiresAt.getTime() > Date.now()) {
+    if (account?.optionHistory && account.tokenExpiresAt.getTime() > Date.now()) {
       const broker = this.brokers.get(account.brokerId);
       if (broker.optionHistory && (broker.indexHistory || this.upstox.configured())) return 'RUPEES';
     }
     return this.upstox.configured() ? 'POINTS' : null;
   }
 
-  list(ownerId: string) {
-    return this.backtests.find({ ownerId }).select('-trades -months').sort({ createdAt: -1 }).limit(KEEP).lean().exec();
+  async list(ownerId: string) {
+    const rows = await this.backtests.find({ ownerId }).select('-trades -months -items.months')
+      .sort({ createdAt: -1 }).limit(KEEP).lean().exec();
+    return rows.map((row) => ({ ...row, items: itemsOf(row) }));
   }
 
   async get(ownerId: string, id: string) {
-    const row = isValidObjectId(id) ? await this.backtests.findOne({ _id: id, ownerId }).lean().exec() : null;
+    const row = isValidObjectId(id) ? await this.backtests.findOne({ _id: id, ownerId }).select('-trades').lean().exec() : null;
     if (!row) throw new NotFoundException('Backtest not found.');
-    return row;
+    return { ...row, items: itemsOf(row) };
+  }
+
+  async trades(ownerId: string, id: string, item: number) {
+    const { items } = await this.get(ownerId, id);
+    if (!items[item]) throw new NotFoundException('Backtest not found.');
+    const stored = await this.tradeRows.findOne({ backtestId: id, item }).lean().exec();
+    // A backtest from before a run could have several items keeps its trades itself.
+    const old = stored ? null : await this.backtests.findById(id).select('trades').lean().exec();
+    return { trades: stored?.trades ?? old?.trades ?? [] };
   }
 
   async create(ownerId: string, input: CreateBacktestDto) {
     this.checkDates(input.from, input.to);
-    const problem = settingsProblem(input.strategyId, input.timeframe, input.lots);
-    if (problem) throw new BadRequestException(problem);
+    for (const strategy of input.strategies) {
+      const problem = settingsProblem(strategy.strategyId, strategy.timeframe, input.lots, strategy);
+      if (problem) throw new BadRequestException(problem);
+    }
     await this.access.assertAllowed(ownerId);
     const unit = await this.unit(ownerId);
     if (!unit) throw new BadRequestException('Connect your broker first. Backtest prices come from your own broker login.');
     if (this.upstox.configured() && input.from < UPSTOX_FIRST_DAY) {
       throw new BadRequestException('Prices are available from 1 January 2022.');
     }
+    const { strategies, underlyings, lots, from, to } = input;
+    const items = strategies.flatMap(({ strategyId, timeframe, slBufferPoints, trailStartR, trailDistanceR, trailRemoveTarget }) =>
+      underlyings.map((underlying) => ({
+        strategyId, underlying, timeframe, slBufferPoints,
+        ...(trailDistanceR === undefined ? {} : { trailStartR, trailDistanceR, trailRemoveTarget: Boolean(trailRemoveTarget) }),
+      })));
     try {
-      const { _id, status } = await this.backtests.create({ ...input, unit, ownerId });
+      const { _id, status } = await this.backtests.create({ items, lots, from, to, unit, ownerId });
       await this.dropOld(ownerId);
       return { _id, status };
     } catch (error) {
@@ -73,7 +93,7 @@ export class BacktestService {
   async remove(ownerId: string, id: string) {
     await this.get(ownerId, id);
     const { matchedCount } = await this.backtests.updateOne({ _id: id, ownerId, active: true }, ended('CANCELLED')).exec();
-    if (!matchedCount) await this.backtests.deleteOne({ _id: id, ownerId }).exec();
+    if (!matchedCount) await this.drop([id]);
     return { ok: true };
   }
 
@@ -89,6 +109,11 @@ export class BacktestService {
 
   private async dropOld(ownerId: string) {
     const old = await this.backtests.find({ ownerId }).sort({ createdAt: -1 }).skip(KEEP).select('_id').lean().exec();
-    if (old.length) await this.backtests.deleteMany({ _id: { $in: old.map((row) => row._id) } }).exec();
+    if (old.length) await this.drop(old.map((row) => String(row._id)));
+  }
+
+  private async drop(ids: string[]) {
+    await this.tradeRows.deleteMany({ backtestId: { $in: ids } }).exec();
+    await this.backtests.deleteMany({ _id: { $in: ids } }).exec();
   }
 }

@@ -1,7 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Underlying } from '../broker/broker.types';
-import { Bar } from '../strategy/strategy.types';
+import { LOOKBACK_DAYS, Underlying } from '../broker/broker.types';
+import { istClock } from '../market/session';
+import { Bar, Timeframe } from '../strategy/strategy.types';
+import { groupMinutes } from './simulate';
 
 const KEY: Record<Underlying, string> = {
   NIFTY: 'NSE_INDEX|Nifty 50', BANKNIFTY: 'NSE_INDEX|Nifty Bank', SENSEX: 'BSE_INDEX|SENSEX',
@@ -10,13 +12,35 @@ const KEY: Record<Underlying, string> = {
 /** Upstox has one-minute candles from January 2022. */
 export const UPSTOX_FIRST_DAY = '2022-01-01';
 
+const BASE = 'https://api.upstox.com/v3';
+const BASE_V2 = 'https://api.upstox.com/v2';
+/** Keys asked for in this time are fetched together, so all accounts share one request. */
+const WANTED_MS = 10_000;
+const PAUSE_MS = 5_000;
+
+interface Quote {
+  /** Missing when Upstox sent no price for this key. */
+  price?: number;
+  at: number;
+}
+
 /**
- * Past index candles from Upstox with the server's own read-only token (UPSTOX_ANALYTICS_TOKEN, also used by the
- * India candlestick page). Only for backtests: live trading uses the customer's broker. Old option prices
- * need the paid Upstox Plus plan and are not read here; premium.ts calculates them from India VIX.
+ * Prices from Upstox with the server's own read-only token (UPSTOX_ANALYTICS_TOKEN, free, also used by the India
+ * candlestick page): index candles for backtests, and live prices and candles for brokers that charge for them.
+ * It cannot place orders. Old option prices need the paid Upstox Plus plan and are not read here; premium.ts
+ * calculates them from India VIX.
  */
 @Injectable()
 export class UpstoxIndex {
+  /** Upstox allows 2,000 quote requests in 30 minutes; one every 2 seconds is 900. */
+  quoteAgeMs = 2_000;
+  private readonly quotes = new Map<string, Quote>();
+  private readonly wantedAt = new Map<string, number>();
+  private quoting?: Promise<void>;
+  private failure?: { error: unknown; until: number };
+  private readonly past = new Map<string, Promise<Bar[]>>();
+  private readonly current = new Map<string, { now: number; bars: Promise<Bar[]> }>();
+
   constructor(private readonly config: ConfigService) {}
 
   private token(): string {
@@ -37,24 +61,134 @@ export class UpstoxIndex {
     return this.candles('NSE_INDEX|India VIX', from, to);
   }
 
-  private async candles(key: string, from: string, to: string): Promise<Bar[]> {
-    const response = await fetch(
-      `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(key)}/minutes/1/${to}/${from}`,
-      {
-        headers: { Authorization: `Bearer ${this.token()}`, Accept: 'application/json' },
-        signal: AbortSignal.timeout(30_000),
-      },
-    );
+  indexKey(underlying: Underlying): string {
+    return KEY[underlying];
+  }
+
+  /** Last prices by Upstox instrument key, at most `quoteAgeMs` old; keys without a price are left out. */
+  async prices(keys: string[]): Promise<Map<string, number>> {
+    for (const key of keys) this.wantedAt.set(key, Date.now());
+    const old = () => keys.some((key) => Date.now() - (this.quotes.get(key)?.at ?? 0) >= this.quoteAgeMs);
+    if (this.quoting && old()) await this.quoting.catch(() => undefined);
+    if (old()) {
+      if (this.failure && Date.now() < this.failure.until) throw this.failure.error;
+      this.quoting ??= this.fetchQuotes().finally(() => { this.quoting = undefined; });
+      await this.quoting;
+    }
+    const out = new Map<string, number>();
+    for (const key of keys) {
+      const price = this.quotes.get(key)?.price;
+      if (price !== undefined) out.set(key, price);
+    }
+    return out;
+  }
+
+  private async fetchQuotes(): Promise<void> {
+    const now = Date.now();
+    for (const [key, at] of this.wantedAt) {
+      if (now - at <= WANTED_MS) continue;
+      this.wantedAt.delete(key);
+      this.quotes.delete(key);
+    }
+    const keys = [...this.wantedAt.keys()];
+    try {
+      // Upstox takes at most 500 keys at once.
+      for (let i = 0; i < keys.length; i += 500) {
+        const part = keys.slice(i, i + 500);
+        const data = await this.get<Record<string, { instrument_token?: string; last_price?: number }>>(
+          `${BASE}/market-quote/ltp?instrument_key=${encodeURIComponent(part.join(','))}`, 'prices', 10_000,
+        );
+        const found = new Map(Object.values(data ?? {}).map((row) => [row.instrument_token, Number(row.last_price)]));
+        for (const key of part) {
+          const price = found.get(key);
+          this.quotes.set(key, { at: Date.now(), ...(price !== undefined && price > 0 ? { price } : {}) });
+        }
+      }
+      this.failure = undefined;
+    } catch (error) {
+      this.failure = { error, until: Date.now() + PAUSE_MS };
+      throw error;
+    }
+  }
+
+  /**
+   * Finished index candles of the last `LOOKBACK_DAYS` days up to `now` (epoch seconds), built from one-minute candles
+   * exactly like a backtest does. A candle is left out until its last minute has arrived.
+   */
+  async liveCandles(underlying: Underlying, timeframe: Timeframe, now: number): Promise<Bar[]> {
+    const minutes = [...await this.pastMinutes(underlying, now), ...await this.todayMinutes(underlying, now)]
+      .filter((bar) => bar.time + 60 <= now);
+    const newest = minutes[minutes.length - 1];
+    return groupMinutes(minutes, timeframe).filter((bar) => bar.time + timeframe * 60 <= newest.time + 60);
+  }
+
+  /** The days before today do not change, so they are read once a day. */
+  private pastMinutes(underlying: Underlying, now: number): Promise<Bar[]> {
+    const key = `${underlying}:${istClock(now).day}`;
+    let bars = this.past.get(key);
+    if (!bars) {
+      for (const old of this.past.keys()) if (old.startsWith(`${underlying}:`)) this.past.delete(old);
+      bars = this.completePast(underlying, now);
+      this.past.set(key, bars);
+      bars.catch(() => this.past.delete(key));
+    }
+    return bars;
+  }
+
+  /**
+   * Upstox publishes a day's candles some hours after it ended. Without the last trading day a strategy would take the
+   * high and low of an older one, so this fails until they are there.
+   */
+  private async completePast(underlying: Underlying, now: number): Promise<Bar[]> {
+    const bars = await this.minutes(underlying, istClock(now - LOOKBACK_DAYS * 86_400).day, istClock(now - 86_400).day);
+    const newest = bars.length ? istClock(bars[bars.length - 1].time).day : '';
+    for (let back = 1; back <= LOOKBACK_DAYS; back += 1) {
+      const { day, weekday } = istClock(now - back * 86_400);
+      if (newest >= day) return bars;
+      if (weekday === 0 || weekday === 6 || await this.isHoliday(day)) continue;
+      throw new Error(`Upstox has no ${underlying} candles of ${day} yet. No new trade is looked for until they arrive.`);
+    }
+    throw new Error(`Upstox has no ${underlying} candles of the last ${LOOKBACK_DAYS} days.`);
+  }
+
+  /** NSE and BSE close on the same days. */
+  private async isHoliday(day: string): Promise<boolean> {
+    const rows = await this.get<Array<{ closed_exchanges?: string[] }>>(`${BASE_V2}/market/holidays/${day}`, 'holidays', 10_000);
+    return (rows ?? []).some((row) => row.closed_exchanges?.includes('NSE'));
+  }
+
+  /** Accounts that ask in the same moment share one request. */
+  private todayMinutes(underlying: Underlying, now: number): Promise<Bar[]> {
+    const last = this.current.get(underlying);
+    if (last && now >= last.now && now - last.now < 3 && Math.floor(now / 60) === Math.floor(last.now / 60)) return last.bars;
+    const bars = this.candleRows(`${BASE}/historical-candle/intraday/${encodeURIComponent(KEY[underlying])}/minutes/1`, 10_000);
+    this.current.set(underlying, { now, bars });
+    bars.catch(() => this.current.delete(underlying));
+    return bars;
+  }
+
+  private candles(key: string, from: string, to: string): Promise<Bar[]> {
+    return this.candleRows(`${BASE}/historical-candle/${encodeURIComponent(key)}/minutes/1/${to}/${from}`, 30_000);
+  }
+
+  private async get<T>(url: string, what: string, timeoutMs: number): Promise<T | undefined> {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${this.token()}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     const body = (await response.json().catch(() => null)) as {
-      status?: string;
-      data?: { candles?: Array<[string, number, number, number, number]> };
-      errors?: Array<{ message?: string }>;
+      status?: string; data?: T; errors?: Array<{ message?: string }>;
     } | null;
     if (!response.ok || body?.status !== 'success') {
       const detail = body?.errors?.[0]?.message?.slice(0, 200) ?? '';
-      throw new Error(`Upstox sent no index candles (HTTP ${response.status}) ${detail}`.trim());
+      throw new Error(`Upstox sent no ${what} (HTTP ${response.status}) ${detail}`.trim());
     }
-    return (body.data?.candles ?? [])
+    return body.data;
+  }
+
+  private async candleRows(url: string, timeoutMs: number): Promise<Bar[]> {
+    const data = await this.get<{ candles?: Array<[string, number, number, number, number]> }>(url, 'index candles', timeoutMs);
+    return (data?.candles ?? [])
       .map(([time, open, high, low, close]) => ({ time: Date.parse(time) / 1000, open, high, low, close }))
       .filter((bar) => Object.values(bar).every(Number.isFinite))
       .sort((a, b) => a.time - b.time);

@@ -1,4 +1,4 @@
-import { currentStop, decideExit, decideWaiting, entryReached, firstTargetReached } from '../engine/rules';
+import { currentStop, decideExit, decideWaiting, entryReached, firstTargetReached, nextTrailStop } from '../engine/rules';
 import { isEntryAllowed, istClock, SESSION_OPEN } from '../market/session';
 import { Bar, Setup, Strategy, StrategyParams } from '../strategy/strategy.types';
 
@@ -16,6 +16,12 @@ export interface FollowedTrade {
   reason: string;
 }
 export type Followed = FollowedTrade | 'NO_DATA' | null;
+/** A strategy's trailing stop, as set on it. */
+export interface Trail {
+  trailStartR?: number;
+  trailDistanceR?: number;
+  trailRemoveTarget?: boolean;
+}
 
 /** Larger candles from one-minute candles, starting at 09:15 like the exchange's. */
 export function groupMinutes(minutes: Bar[], timeframe: number): Bar[] {
@@ -40,6 +46,7 @@ export function groupMinutes(minutes: Bar[], timeframe: number): Bar[] {
  */
 export function runDay(
   strategy: Strategy, params: StrategyParams, candles: Bar[], minutes: Bar[], timeframe: number, day: string, lookbackDays: number,
+  trail: Trail = {},
 ): Array<{ setup: Setup; result: Followed }> {
   const size = timeframe * 60;
   const out: Array<{ setup: Setup; result: Followed }> = [];
@@ -55,7 +62,7 @@ export function runDay(
     while (candles[start].time < dayStart - lookbackDays * 86_400) start += 1;
     const setup = strategy.evaluate(candles.slice(start, i + 1), params, freeFrom);
     if (!setup) continue;
-    const result = followSetup(setup, knownAt, minutes);
+    const result = followSetup(setup, knownAt, minutes, trail);
     out.push({ setup, result });
     if (!strategy.oneAtATime) continue;
     if (result === 'NO_DATA') break;
@@ -72,7 +79,11 @@ export function runDay(
   return out;
 }
 
-const asTrade = (setup: Setup, tradingDay: string) => ({
+const asTrade = (setup: Setup, tradingDay: string, trail: Trail = {}) => ({
+  ...(trail.trailDistanceR === undefined ? {} : {
+    trailStartR: trail.trailStartR, trailDistanceR: trail.trailDistanceR, trailRemoveTarget: trail.trailRemoveTarget,
+  }),
+  trailStop: undefined as number | undefined,
   side: setup.side,
   entryType: setup.entryType ?? ('STOP' as const),
   spotEntry: setup.entry,
@@ -87,10 +98,10 @@ const asTrade = (setup: Setup, tradingDay: string) => ({
 /**
  * Follows one setup over the day's one-minute index candles with the live engine's own rules.
  * The order of prices inside a minute is unknown, so when the stop and another level are both touched,
- * the stop counts. Returns null when it was never entered, and 'NO_DATA' when the candles end before the trade does.
+ * the stop counts. A trailing stop moves at the end of each minute. Returns null when it was never entered, and 'NO_DATA' when the candles end before the trade does.
  */
-export function followSetup(setup: Setup, knownAt: number, minutes: Bar[]): Followed {
-  const trade = asTrade(setup, istClock(knownAt).day);
+export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail: Trail = {}): Followed {
+  const trade = asTrade(setup, istClock(knownAt).day, trail);
   let entry: Fill | null = null;
   let partial: Fill | undefined;
   for (const bar of minutes) {
@@ -120,7 +131,7 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[]): Foll
     const held = entry;
     const exitAtStop = (): FollowedTrade | null => {
       const reason = decideExit(trade, worst, bar.time);
-      return reason === 'STOP_LOSS' || reason === 'BREAKEVEN'
+      return reason === 'STOP_LOSS' || reason === 'BREAKEVEN' || reason === 'TRAILING_STOP'
         ? { entry: held, partial, exit: { bar, spot: currentStop(trade), atOpen: false }, reason } : null;
     };
     const stop = exitAtStop();
@@ -135,6 +146,8 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[]): Foll
     if (decideExit(trade, best, bar.time) === 'TARGET') {
       return { entry, partial, exit: { bar, spot: setup.target, atOpen: false }, reason: 'TARGET' };
     }
+    // From the next minute on: the order of prices inside this one is unknown.
+    trade.trailStop = nextTrailStop(trade, best) ?? trade.trailStop;
   }
   return entry ? 'NO_DATA' : null;
 }

@@ -1,6 +1,6 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
-import { Backtest, BacktestSchema } from './backtest/backtest.schema';
+import { Backtest, BacktestSchema, BacktestTrades, BacktestTradesSchema } from './backtest/backtest.schema';
 import { UpstoxIndex } from './backtest/upstox-index';
 import { BrokerRegistry } from './broker/broker.registry';
 import { DhanAdapter } from './broker/dhan/dhan.adapter';
@@ -20,6 +20,7 @@ import { INDIA_CONNECTION, IndiaDatabaseModule } from './india-database.module';
       { name: Deployment.name, schema: DeploymentSchema },
       { name: Trade.name, schema: TradeSchema },
       { name: Backtest.name, schema: BacktestSchema },
+      { name: BacktestTrades.name, schema: BacktestTradesSchema },
     ], INDIA_CONNECTION),
   ],
   providers: [DhanInstruments, DhanAdapter, BrokerRegistry, UpstoxIndex],
