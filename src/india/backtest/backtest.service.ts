@@ -65,7 +65,7 @@ export class BacktestService {
       const problem = settingsProblem(strategy.strategyId, strategy.timeframe, input.lots, strategy);
       if (problem) throw new BadRequestException(problem);
     }
-    await this.access.assertAllowed(ownerId);
+    // Free for every user who may open the India page, also without the plan: it shows what the plan would do.
     const unit = await this.unit(ownerId);
     if (!unit) throw new BadRequestException('Connect your broker first. Backtest prices come from your own broker login.');
     if (this.upstox.configured() && input.from < UPSTOX_FIRST_DAY) {

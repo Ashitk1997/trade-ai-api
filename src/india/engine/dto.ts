@@ -1,4 +1,4 @@
-import { IsBoolean, IsIn, ValidateIf, IsInt, IsNotEmpty, IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsIn, ValidateIf, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { UNDERLYINGS } from '../broker/broker.types';
 import { STRATEGIES } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
@@ -14,8 +14,19 @@ export class StartLoginDto {
   @IsOptional() @IsString() @MaxLength(40) clientId?: string;
 }
 
+/** What the broker's login page sent back (Dhan: tokenId, Zerodha: request_token, Angel One: auth_token...). */
 export class FinishLoginDto {
-  @IsString() @IsNotEmpty() @MaxLength(500) tokenId!: string;
+  @IsOptional() @IsString() @MaxLength(500) tokenId?: string;
+  @IsOptional() @IsString() @MaxLength(500) request_token?: string;
+  @IsOptional() @IsString() @MaxLength(4000) auth_token?: string;
+  @IsOptional() @IsString() @MaxLength(4000) refresh_token?: string;
+  @IsOptional() @IsString() @MaxLength(4000) feed_token?: string;
+}
+
+/** Owner console: a broker turned on or off, and its keys. A key left out keeps its value; '' removes it. */
+export class BrokerSettingsDto {
+  @IsOptional() @IsBoolean() enabled?: boolean;
+  @IsOptional() @IsObject() keys?: Record<string, string>;
 }
 
 export class CreateDeploymentDto {
@@ -36,6 +47,16 @@ export class CreateDeploymentDto {
 
 export class UpdateDeploymentDto {
   @IsOptional() @IsBoolean() enabled?: boolean;
+  /** LIVE places real orders. Switching to it needs `confirmLive: true`. */
+  @IsOptional() @IsIn(['PAPER', 'LIVE']) mode?: 'PAPER' | 'LIVE';
+  @IsOptional() @IsBoolean() confirmLive?: boolean;
   @IsOptional() @IsInt() @Min(1) @Max(1000) lots?: number;
   @IsOptional() @IsNumber() @Min(0) @Max(1000) slBufferPoints?: number;
+}
+
+/** Live trading limits. */
+export class LiveLimitsDto {
+  @IsOptional() @IsInt() @Min(1) @Max(50) maxLots?: number;
+  /** Rupees of loss in one day (booked and open) after which live trading stops until tomorrow. */
+  @IsOptional() @IsInt() @Min(500) @Max(1_000_000) maxDailyLoss?: number;
 }

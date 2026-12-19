@@ -39,6 +39,8 @@ export interface Setup {
 export interface Strategy {
   readonly id: string;
   readonly name: string;
+  /** One or two sentences for customers: what it looks for and how it exits. */
+  readonly summary?: string;
   readonly side: Side | 'BOTH';
   /** Only these timeframes; all when missing. */
   readonly timeframes?: readonly Timeframe[];

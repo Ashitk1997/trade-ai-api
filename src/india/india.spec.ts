@@ -17,6 +17,7 @@ import { BacktestRunner } from './backtest/backtest-runner.service';
 import { UpstoxIndex } from './backtest/upstox-index';
 import { groupMinutes, runDay } from './backtest/simulate';
 import { Backtest, BacktestTrades } from './backtest/backtest.schema';
+import { BrokerSettingsService } from './broker/broker-settings';
 import { DhanAdapter } from './broker/dhan/dhan.adapter';
 import { IndiaAccessService } from './common/india-access.service';
 import { EngineService } from './engine/engine.service';
@@ -79,6 +80,47 @@ const ORR_LATER = [
 const dhan = { upstox: [] as string[], rolling: [] as Array<Record<string, unknown>>, flaky: 0, noOptions: false, logins: [] as string[], loginClient: '1000', prices: {} as Record<string, Record<string, number>>, candles: [] as number[][], reject: false as boolean | '806' | '808', live: [] as number[][], upstoxPrices: {} as Record<string, number>, past: [] as number[][], holidays: [] as string[] };
 const realFetch = global.fetch;
 
+/** Dhan's order book for live trading. LIMIT orders fill at once at the last price unless `autoFill` is off. */
+type BookOrder = Record<string, unknown> & { orderId: string; correlationId: string; orderStatus: string; quantity: number; securityId: string; exchangeSegment: string; transactionType: string; orderType: string };
+const book = {
+  orders: [] as BookOrder[], autoFill: true, refuse: '', dropReply: false, positions: {} as Record<string, number>,
+  reset() { this.orders = []; this.autoFill = true; this.refuse = ''; this.dropReply = false; this.positions = {}; },
+  fill(order: BookOrder, price: number) {
+    Object.assign(order, { orderStatus: 'TRADED', filledQty: order.quantity, averageTradedPrice: price });
+    this.positions[order.securityId] = (this.positions[order.securityId] ?? 0) + (order.transactionType === 'BUY' ? 1 : -1) * order.quantity;
+  },
+  of(type: string) { return this.orders.filter((order: BookOrder) => order.orderType === type); },
+};
+
+function fakeOrders(url: string, init?: RequestInit): Response | null {
+  const path = url.replace('https://api.dhan.co/v2', '');
+  const method = init?.method ?? 'GET';
+  if (path === '/positions') {
+    return Response.json(Object.entries(book.positions).map(([securityId, netQty]) => ({ securityId, productType: 'INTRADAY', netQty })));
+  }
+  if (path === '/orders' && method === 'POST') {
+    if (book.refuse) return Response.json({ errorType: 'Order_Error', errorCode: 'DH-906', errorMessage: book.refuse }, { status: 400 });
+    const order = { ...JSON.parse(String(init!.body)), orderId: String(5000 + book.orders.length), orderStatus: 'PENDING', filledQty: 0, averageTradedPrice: 0 } as BookOrder;
+    book.orders.push(order);
+    if (book.autoFill && order.orderType === 'LIMIT') book.fill(order, dhan.prices[order.exchangeSegment][order.securityId]);
+    if (book.dropReply) {
+      book.dropReply = false;
+      return new Response('gateway timeout', { status: 504 });
+    }
+    return Response.json({ orderId: order.orderId, orderStatus: order.orderStatus });
+  }
+  const byTag = path.match(/^\/orders\/external\/(.+)$/);
+  const byId = path.match(/^\/orders\/(\d+)$/);
+  const order = byTag ? book.orders.find((one) => one.correlationId === byTag[1]) : byId ? book.orders.find((one) => one.orderId === byId[1]) : undefined;
+  if (!byTag && !byId) return null;
+  if (!order) return Response.json({ errorCode: 'DH-905', errorMessage: 'No order' }, { status: 404 });
+  if (method === 'DELETE') {
+    if (order.orderStatus === 'PENDING') order.orderStatus = 'CANCELLED';
+    return Response.json({ orderId: order.orderId, orderStatus: order.orderStatus }, { status: 202 });
+  }
+  return Response.json(order);
+}
+
 function fakeDhan(url: string, init?: RequestInit): Response {
   if (url.startsWith('https://api.upstox.com/v3/market-quote/ltp')) {
     dhan.upstox.push(decodeURIComponent(url));
@@ -127,6 +169,8 @@ function fakeDhan(url: string, init?: RequestInit): Response {
   if (url.endsWith('/profile') && dhan.reject !== true) return Response.json({ dhanClientId: '1000', dataPlan: 'Deactive' });
   if (dhan.reject === '806') return Response.json({ data: { 806: 'Data APIs not subscribed' }, status: 'failed' }, { status: 401 });
   if (dhan.reject) return Response.json({ errorCode: 'DH-901', errorMessage: 'Invalid token' }, { status: 401 });
+  const orders = fakeOrders(url, init);
+  if (orders) return orders;
   const body = JSON.parse(String(init?.body ?? '{}'));
   if (url.endsWith('/marketfeed/ltp')) {
     const data: Record<string, Record<string, { last_price: number }>> = {};
@@ -292,6 +336,155 @@ describe('India paper trading', () => {
     expect(() => app.get(EngineService, { strict: false })).toThrow();
   });
 
+  describe('live trading', () => {
+    const liveServer = (value: string) => [app, worker].forEach((one) => one.get(ConfigService).set('INDIA_LIVE', value));
+    const goLive = async () => {
+      const id = String((await deployments.findOne().lean())!._id);
+      return call('PATCH', `/india/deployments/${id}`, { mode: 'LIVE', confirmLive: true });
+    };
+    /** Engine passes one second apart, from `start` (IST time) on. */
+    const passes = async (start: string, count: number) => {
+      for (let i = 0; i < count; i += 1) await run(ist(start) + i);
+    };
+    /** Live setup found, then bought: entry 25030 is reached, the ATM call (102) costs 100. */
+    const holdLive = async () => {
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      expect(await only()).toMatchObject({ status: 'WAITING', mode: 'LIVE' });
+      dhan.prices.IDX_I[13] = 25031;
+      await passes('10:32:00', 3);
+      expect(await only()).toMatchObject({ status: 'OPEN', liveStep: 'HOLDING', entryPrice: 100, quantity: 130 });
+    };
+
+    beforeEach(() => {
+      book.reset();
+      liveServer('owner');
+    });
+    afterAll(() => liveServer('off'));
+
+    it('switches a strategy to live only when the server allows it, with a confirmation, within the lot limit', async () => {
+      liveServer('off');
+      expect((await goLive()).body.message).toMatch(/not open/);
+      expect((await call('GET', '/india/overview')).body.live).toMatchObject({ server: 'off', allowed: false });
+      liveServer('owner');
+      const id = String((await deployments.findOne().lean())!._id);
+      expect((await call('PATCH', `/india/deployments/${id}`, { mode: 'LIVE' })).body.message).toMatch(/Confirm/);
+      expect((await goLive()).status).toBe(200);
+      expect((await call('PATCH', `/india/deployments/${id}`, { lots: 4 })).body.message).toMatch(/live limit of 2 lots/);
+      expect((await call('PATCH', '/india/account/live', { maxLots: 4, maxDailyLoss: 8000 })).status).toBe(200);
+      expect((await call('PATCH', `/india/deployments/${id}`, { lots: 4 })).status).toBe(200);
+      expect((await call('GET', '/india/overview')).body.live).toMatchObject({ server: 'owner', allowed: true, maxLots: 4, maxDailyLoss: 8000 });
+      // In owner mode a customer cannot trade live.
+      expect((await call('GET', '/india/overview', undefined, CUSTOMER, 'admin')).body.live.allowed).toBe(false);
+    });
+
+    it('buys with a limit order, keeps a stop at the broker, and sells at the target with the real fills', async () => {
+      await holdLive();
+      const [entry] = book.of('LIMIT');
+      expect(entry).toMatchObject({ transactionType: 'BUY', exchangeSegment: 'NSE_FNO', securityId: '102', productType: 'INTRADAY', quantity: 130, price: 102 });
+      expect(String(entry.correlationId).length).toBeLessThanOrEqual(30);
+      // Safety stop: the option falling by the index risk (55): trigger 45, limit 36.
+      expect(book.of('STOP_LOSS')).toEqual([expect.objectContaining({ transactionType: 'SELL', quantity: 130, triggerPrice: 45, price: 36, orderStatus: 'PENDING' })]);
+
+      dhan.prices.IDX_I[13] = 25141;
+      dhan.prices.NSE_FNO[102] = 155.5;
+      await passes('11:00:05', 5);
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET', exitPrice: 155.5, pnl: 7215, openQuantity: 0 });
+      expect(book.of('STOP_LOSS')[0].orderStatus).toBe('CANCELLED'); // cancelled before selling
+      expect(book.orders.map((order) => `${order.transactionType} ${order.orderType} ${order.orderStatus}`)).toEqual([
+        'BUY LIMIT TRADED', 'SELL STOP_LOSS CANCELLED', 'SELL LIMIT TRADED',
+      ]);
+      expect(book.positions['102']).toBe(0);
+    });
+
+    it('closes the trade when the broker stop sells, without selling again', async () => {
+      await holdLive();
+      book.fill(book.of('STOP_LOSS')[0], 44);
+      await passes('10:33:00', 2); // the stop is checked every 30 seconds
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'BROKER_STOP', exitPrice: 44, pnl: -7280 });
+      expect(book.orders).toHaveLength(2);
+      expect(book.positions['102']).toBe(0);
+    });
+
+    it('never sells what the broker does not hold: a position closed in the broker app', async () => {
+      await holdLive();
+      book.positions['102'] = 0; // sold by hand in Dhan
+      dhan.prices.IDX_I[13] = 25141;
+      await passes('10:35:00', 4);
+      const trade = await only();
+      expect(trade).toMatchObject({ status: 'CLOSED', exitReason: 'NO_POSITION' });
+      expect(trade.pnl).toBeUndefined();
+      expect(book.orders.filter((order) => order.transactionType === 'SELL' && order.orderType === 'LIMIT')).toHaveLength(0);
+      expect(book.positions['102']).toBe(0);
+    });
+
+    it('cancels an entry that is not filled within 15 seconds', async () => {
+      book.autoFill = false;
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await run(ist('10:32:00'));
+      expect(await only()).toMatchObject({ status: 'WAITING', liveStep: 'ENTERING' });
+      await run(ist('10:32:10'));
+      expect(book.orders[0].orderStatus).toBe('PENDING');
+      await passes('10:32:16', 2);
+      expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'NOT_FILLED' });
+      expect(book.orders[0].orderStatus).toBe('CANCELLED');
+    });
+
+    it('shows the broker\'s reason when it refuses the order', async () => {
+      book.refuse = 'Static IP not whitelisted';
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await passes('10:32:00', 2);
+      expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'ORDER_REJECTED', liveError: expect.stringMatching(/Static IP/) });
+    });
+
+    it('finds an order by its tag when the broker\'s answer was lost, and never sends it twice', async () => {
+      book.dropReply = true;
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await run(ist('10:32:00'));
+      expect((await only()).orders![0]).toMatchObject({ status: 'SENDING' });
+      await passes('10:32:01', 2);
+      expect(await only()).toMatchObject({ status: 'OPEN', entryPrice: 100 });
+      expect(book.of('LIMIT')).toHaveLength(1);
+    });
+
+    it('sells live trades and buys no more when the daily loss limit is reached', async () => {
+      expect((await call('PATCH', '/india/account/live', { maxDailyLoss: 500 })).status).toBe(200);
+      await holdLive();
+      dhan.prices.NSE_FNO[102] = 95; // 130 x -5 = -650
+      await passes('10:40:00', 6);
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'DAILY_LOSS_LIMIT', pnl: -650 });
+      expect((await accounts.findOne().lean())!.liveHaltedDay).toBe('2026-12-16');
+      expect((await call('GET', '/india/overview')).body.live).toMatchObject({ haltedToday: false }); // the real day is another
+    });
+
+    it('stop all: a working live buy is cancelled at the broker, not just forgotten', async () => {
+      book.autoFill = false;
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await run(ist('10:32:00'));
+      expect((await call('POST', '/india/stop-all')).status).toBe(201);
+      expect(await only()).toMatchObject({ status: 'WAITING', liveStep: 'ENTERING', exitRequested: true });
+      await passes('10:32:01', 2);
+      expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'NOT_FILLED' });
+      expect(book.orders[0].orderStatus).toBe('CANCELLED');
+    });
+
+    it('a live strategy makes no setup when live trading is switched off on the server', async () => {
+      expect((await goLive()).status).toBe(200);
+      liveServer('off');
+      await run(ist('10:30:03'));
+      expect(await trades.countDocuments()).toBe(0);
+      expect((await deployments.findOne().lean())!.lastError).toMatch(/Live trading is not open/);
+    });
+  });
+
   describe('billing', () => {
     const start = async (id: string) =>
       call('PATCH', `/india/deployments/${id}`, { enabled: true }, CUSTOMER, 'admin');
@@ -327,6 +520,25 @@ describe('India paper trading', () => {
       expect((await billing.getSubscription(CUSTOMER)).features).toContain('fusion_agent');
       expect((await start(id)).status).toBe(403);
       await plans.updateOne({ planId: 'nexus' }, { $set: { featureAccess } });
+    });
+
+    it('shows users without the plan what they can buy, once it is priced', async () => {
+      const catalog = app.get(BillingPlanService);
+      const overview = async () => (await call('GET', '/india/overview', undefined, CUSTOMER, 'admin')).body;
+      expect((await overview()).offer).toEqual({ hasPaidPlan: false });
+      await catalog.updatePlan('india', { active: true, priceMonthlyInr: 1499 });
+      await catalog.updatePlan('india_addon', { active: true, priceMonthlyInr: 799 });
+      try {
+        const { planAllowed, offer, options } = await overview();
+        expect(planAllowed).toBe(false);
+        expect(offer).toMatchObject({
+          plan: { id: 'india', priceMonthlyInr: 1499 }, addon: { id: 'india_addon', priceMonthlyInr: 799 }, hasPaidPlan: false,
+        });
+        expect(options.strategies.every((s: { summary?: string }) => Boolean(s.summary))).toBe(true);
+      } finally {
+        await catalog.updatePlan('india', { active: false, priceMonthlyInr: 0 });
+        await catalog.updatePlan('india_addon', { active: false, priceMonthlyInr: 0 });
+      }
     });
 
     it('starts with the India plan, and with the add-on on a forex plan', async () => {
@@ -854,14 +1066,15 @@ describe('India paper trading', () => {
       }
     });
 
-    it('refuses wrong dates, users without the plan and a second one at the same time', async () => {
+    it('refuses wrong dates and a second one at the same time; free without the plan', async () => {
       const message = async (change: object) => String((await queue(change)).body.message);
       expect(await message({ from: '2026-07-01' })).toMatch(/after the end/);
       expect(await message({ from: '2025-01-01' })).toMatch(/at most 1 year/);
       expect(await message({ from: '2019-01-01', to: '2019-02-01' })).toMatch(/last 5 years/);
       expect(await message({ from: '2099-01-01', to: '2099-01-02' })).toMatch(/before today/);
       expect(await message({ from: 'x' })).toMatch(/YYYY-MM-DD/);
-      expect((await queue({}, CUSTOMER, 'admin')).body.code).toBe('PLAN_FEATURE_REQUIRED');
+      // No plan check: this customer is only stopped by the missing broker (the test has no Upstox token).
+      expect((await queue({}, CUSTOMER, 'admin')).body).toMatchObject({ statusCode: 400, message: expect.stringMatching(/Connect your broker/) });
       expect((await queue({}, CUSTOMER, 'user')).status).toBe(403);
       expect((await queue()).status).toBe(201);
       expect((await queue()).status).toBe(409);
@@ -1179,6 +1392,117 @@ describe('India paper trading', () => {
       dhan.loginClient = '3000';
       expect((await finish()).body).toMatchObject({ clientId: '3000' });
       expect(dhan.logins[1]).toContain('/partner/consume-consent?tokenId=');
+    });
+  });
+  describe('brokers set up in the owner console', () => {
+    const kite: { sessions: string[]; user: string } = { sessions: [], user: 'ZX1234' };
+    const fakeBrokers = (url: string, init?: RequestInit): Response | null => {
+      if (url === 'https://api.kite.trade/session/token') {
+        kite.sessions.push(String(init?.body));
+        return Response.json({ status: 'success', data: { user_id: kite.user, access_token: 'kite-token' } });
+      }
+      if (url === 'https://api.kite.trade/user/profile') {
+        const auth = new Headers(init?.headers).get('Authorization');
+        return auth === 'token kk:kite-token'
+          ? Response.json({ status: 'success', data: { user_id: kite.user } })
+          : Response.json({ status: 'error', error_type: 'TokenException', message: 'bad' }, { status: 403 });
+      }
+      if (url.endsWith('/rest/secure/angelbroking/user/v1/getProfile')) {
+        const headers = new Headers(init?.headers);
+        return headers.get('Authorization') === 'Bearer angel-jwt' && headers.get('X-PrivateKey') === 'angel-key'
+          ? Response.json({ status: true, message: 'SUCCESS', errorcode: '', data: { clientcode: 'A123' } })
+          : Response.json({ status: false, message: 'Invalid Token', errorcode: 'AG8001', data: null });
+      }
+      return null;
+    };
+    const settings = (id: string, body: object, role = 'super_admin') => call('PUT', `/india/admin/brokers/${id}`, body, OWNER, role);
+    const brokerIds = async () => ((await call('GET', '/india/overview')).body.options.brokers as Array<{ id: string }>).map((b) => b.id);
+    let settingsModel: Model<{ brokerId: string; keysCipher: string }>;
+
+    beforeAll(() => {
+      settingsModel = app.get(getModelToken('BrokerSetting', INDIA_CONNECTION));
+      global.fetch = (async (url: string, init?: RequestInit) => fakeBrokers(String(url), init) ?? fakeDhan(String(url), init)) as typeof fetch;
+      for (const one of [app, worker]) one.get(ConfigService).set('UPSTOX_ANALYTICS_TOKEN', 'upstox-test');
+    });
+    afterAll(async () => {
+      global.fetch = (async (url: string, init?: RequestInit) => fakeDhan(String(url), init)) as typeof fetch;
+      for (const one of [app, worker]) one.get(ConfigService).set('UPSTOX_ANALYTICS_TOKEN', '');
+      await settingsModel.deleteMany({});
+      await app.get(BrokerSettingsService).reload();
+    });
+    const clear = async () => {
+      await settingsModel.deleteMany({});
+      await Promise.all([app, worker].map((one) => one.get(BrokerSettingsService).reload()));
+    };
+    beforeEach(async () => {
+      kite.sessions = [];
+      await clear();
+    });
+    afterEach(clear);
+
+    it('is for the super admin only', async () => {
+      expect((await call('GET', '/india/admin/brokers', undefined, OWNER, 'admin')).status).toBe(403);
+      expect((await settings('zerodha', { enabled: true }, 'user')).status).toBe(403);
+      const list = (await call('GET', '/india/admin/brokers')).body.brokers;
+      expect(list.map((b: { id: string; enabled: boolean }) => [b.id, b.enabled])).toEqual([['dhan', true], ['zerodha', false], ['angelone', false]]);
+    });
+
+    it('shows customers only the brokers turned on', async () => {
+      expect(await brokerIds()).toEqual(['dhan']);
+      await settings('zerodha', { enabled: true });
+      await settings('dhan', { enabled: false });
+      // Dhan stays listed for the customer already connected to it, marked off.
+      const brokers = (await call('GET', '/india/overview')).body.options.brokers as Array<{ id: string; enabled: boolean }>;
+      expect(brokers.map((b) => [b.id, b.enabled])).toEqual([['dhan', false], ['zerodha', true]]);
+      await accounts.deleteMany({});
+      expect(await brokerIds()).toEqual(['zerodha']);
+      expect((await call('POST', '/india/account/login', { brokerId: 'dhan', clientId: '1000' })).body.message).toMatch(/not offered/);
+    });
+
+    it('keeps secrets encrypted and never sends them back', async () => {
+      const saved = await settings('zerodha', { enabled: true, keys: { apiKey: 'kk', apiSecret: 'very-secret' } });
+      const zerodha = saved.body.brokers.find((b: { id: string }) => b.id === 'zerodha');
+      expect(zerodha.loginReady).toBe(true);
+      expect(zerodha.fields).toEqual([
+        expect.objectContaining({ key: 'apiKey', saved: true, value: 'kk' }),
+        expect.objectContaining({ key: 'apiSecret', saved: true, value: '' }),
+      ]);
+      expect(JSON.stringify(saved.body)).not.toContain('very-secret');
+      expect(JSON.stringify(await settingsModel.find().lean())).not.toContain('very-secret');
+      // A key left out keeps its value.
+      await settings('zerodha', { keys: { apiKey: 'kk2' } });
+      expect(app.get(BrokerSettingsService).key('zerodha', 'apiSecret')).toBe('very-secret');
+      expect((await settings('zerodha', { keys: { nope: 'x' } })).status).toBe(400);
+    });
+
+    it('logs in with Zerodha, and the token ends at 6 AM', async () => {
+      await settings('zerodha', { enabled: true, keys: { apiKey: 'kk', apiSecret: 'ks' } });
+      const begin = await call('POST', '/india/account/login', { brokerId: 'zerodha' });
+      expect(begin.body).toEqual({ url: 'https://kite.zerodha.com/connect/login?v=3&api_key=kk' });
+      const done = await call('POST', '/india/account/login/finish', { request_token: 'rt1', status: 'success' });
+      expect(done.status).toBe(400); // only the known login fields are accepted
+      const finished = await call('POST', '/india/account/login/finish', { request_token: 'rt1' });
+      expect(finished.body).toMatchObject({ brokerId: 'zerodha', clientId: 'ZX1234' });
+      const checksum = require('node:crypto').createHash('sha256').update('kkrt1ks').digest('hex');
+      expect(kite.sessions).toEqual([`api_key=kk&request_token=rt1&checksum=${checksum}`]);
+      const account = (await accounts.findOne({ ownerId: OWNER }).lean())!;
+      expect(account.tokenExpiresAt.getUTCHours() * 60 + account.tokenExpiresAt.getUTCMinutes()).toBe(30);
+      expect(account.tokenCipher).not.toContain('kite-token');
+    });
+
+    it('logs in with Angel One from the token in the address', async () => {
+      await settings('angelone', { enabled: true, keys: { apiKey: 'angel-key' } });
+      expect((await call('POST', '/india/account/login', { brokerId: 'angelone' })).body)
+        .toEqual({ url: 'https://smartapi.angelone.in/publisher-login?api_key=angel-key' });
+      const finished = await call('POST', '/india/account/login/finish', { auth_token: 'angel-jwt', refresh_token: 'r', feed_token: 'f' });
+      expect(finished.body).toMatchObject({ brokerId: 'angelone', clientId: 'A123' });
+      expect((await call('POST', '/india/account/login/finish', { auth_token: 'angel-jwt' })).status).toBe(400); // used once
+    });
+
+    it('does not take a pasted token for a login-only broker', async () => {
+      await settings('zerodha', { enabled: true, keys: { apiKey: 'kk', apiSecret: 'ks' } });
+      const pasted = await call('POST', '/india/account', { brokerId: 'zerodha', clientId: 'ZX1234', accessToken: 'x' });
+      expect(pasted.body.message).toMatch(/only with its login page/);
     });
   });
 });

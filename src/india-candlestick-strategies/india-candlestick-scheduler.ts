@@ -10,6 +10,9 @@ export class IndiaCandlestickScheduler implements OnModuleInit, OnModuleDestroy 
   constructor(private readonly strategies: IndiaCandlestickStrategiesService) {}
 
   onModuleInit() {
+    // Replaced by India Index Strategies (src/india/alerts), which uses the India auto-trade strategies and runs in the
+    // India worker. Kept off so nobody gets the same setup twice; the old configs stay in the database.
+    if (process.env.INDIA_CANDLESTICK_LEGACY_SCAN !== 'true') return;
     // PROCESS_ROLES split: only the process carrying this role runs the loop (unset = all roles).
     if (!processHasRole('signal-worker')) return;
     this.timer = setInterval(() => void this.tick(), 60_000);

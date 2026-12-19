@@ -59,6 +59,7 @@ class Retest {
 export const OPENING_RANGE_RETEST: Strategy = {
   id: 'OPENING_RANGE_RETEST',
   name: 'Opening Range Retest',
+  summary: 'Waits for the opening range to break and be retested, then enters at the range edge. Half is booked at 1:1, the rest at 1:2.',
   side: 'BOTH',
   timeframes: [5],
   evenLots: true,

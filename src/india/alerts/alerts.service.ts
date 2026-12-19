@@ -1,0 +1,178 @@
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { isValidObjectId, Model } from 'mongoose';
+import { UpstoxIndex } from '../backtest/upstox-index';
+import { Underlying, UNDERLYINGS } from '../broker/broker.types';
+import { INDIA_CONNECTION } from '../india-database.module';
+import { findStrategy, STRATEGIES, strategyCode } from '../strategy/strategy.registry';
+import { TIMEFRAMES } from '../strategy/strategy.types';
+import { AlertAccessService } from './alert-access.service';
+import { istClock } from '../market/session';
+import { alertText, sampleAlerts } from './alert-messages';
+import { AlertSender } from './alert-sender.service';
+import { AlertChannel, AlertSetting, AlertSignal } from './alert.schemas';
+import { CreateAlertSettingDto, TestAlertDto, UpdateAlertSettingDto } from './alerts.dto';
+
+/** The India Index Strategies page: which strategy, index and timeframe send Telegram alerts, and where to. */
+@Injectable()
+export class AlertsService {
+  constructor(
+    @InjectModel(AlertChannel.name, INDIA_CONNECTION) private readonly channels: Model<AlertChannel>,
+    @InjectModel(AlertSetting.name, INDIA_CONNECTION) private readonly settings: Model<AlertSetting>,
+    @InjectModel(AlertSignal.name, INDIA_CONNECTION) private readonly signals: Model<AlertSignal>,
+    private readonly access: AlertAccessService,
+    private readonly sender: AlertSender,
+    private readonly upstox: UpstoxIndex,
+  ) {}
+
+  async overview(ownerId: string) {
+    const [planAllowed, channel, rows, recent, closed] = await Promise.all([
+      this.access.check(ownerId),
+      this.channels.findOne({ ownerId }).lean().exec(),
+      this.settings.find({ ownerId }).sort({ createdAt: 1 }).lean().exec(),
+      this.signals.find({ ownerId }).sort({ createdAt: -1 }).limit(50).lean().exec(),
+      this.signals.find({ ownerId, status: 'CLOSED' }).select('settingId points').lean().exec(),
+    ]);
+    const stats = new Map<string, { closed: number; wins: number; points: number }>();
+    for (const signal of closed) {
+      const row = stats.get(signal.settingId) ?? { closed: 0, wins: 0, points: 0 };
+      row.closed += 1;
+      if ((signal.points ?? 0) > 0) row.wins += 1;
+      row.points = Math.round((row.points + (signal.points ?? 0)) * 100) / 100;
+      stats.set(signal.settingId, row);
+    }
+    return {
+      planAllowed: planAllowed !== false,
+      upstoxConfigured: this.upstox.configured(),
+      telegramConfigured: this.sender.configured(),
+      channel: {
+        telegramChatId: channel?.telegramChatId ?? '', reportDay: channel?.reportDay ?? '', reportError: channel?.reportError ?? '',
+      },
+      options: {
+        strategies: STRATEGIES.map((strategy) => ({
+          id: strategy.id, name: strategy.name, code: strategyCode(strategy.id), side: strategy.side, summary: strategy.summary ?? '',
+          timeframes: [...(strategy.timeframes ?? TIMEFRAMES)], defaultSlBuffer: strategy.defaultSlBuffer ?? 0,
+          expiryDayOnly: [...(strategy.expiryDayOnly ?? [])], evenLots: Boolean(strategy.evenLots),
+        })),
+        underlyings: [...UNDERLYINGS],
+      },
+      settings: rows.map((row) => ({
+        id: String(row._id), strategyId: row.strategyId, strategyName: findStrategy(row.strategyId)?.name ?? row.strategyId,
+        underlying: row.underlying, timeframe: row.timeframe, slBufferPoints: row.slBufferPoints, lots: row.lots ?? 1, enabled: row.enabled,
+        telegramChatId: row.telegramChatId ?? '', lastError: row.lastError ?? '',
+        stats: stats.get(String(row._id)) ?? { closed: 0, wins: 0, points: 0 },
+      })),
+      signals: recent.map((signal) => ({
+        id: String(signal._id), settingId: signal.settingId, strategyId: signal.strategyId,
+        strategyName: findStrategy(signal.strategyId)?.name ?? signal.strategyId, underlying: signal.underlying,
+        timeframe: signal.timeframe, side: signal.side, status: signal.status, tradingDay: signal.tradingDay,
+        spotEntry: signal.spotEntry, spotStop: signal.spotStop, spotTarget1: signal.spotTarget1, spotTarget: signal.spotTarget,
+        target1Done: signal.target1Done, strike: signal.strike, optionType: signal.optionType, expiry: signal.expiry,
+        spotAtEntry: signal.spotAtEntry, spotAtExit: signal.spotAtExit, exitReason: signal.exitReason, points: signal.points,
+        createdAt: (signal as unknown as { createdAt?: Date }).createdAt, entryAt: signal.entryAt, exitAt: signal.exitAt,
+      })),
+    };
+  }
+
+  async setChannel(ownerId: string, telegramChatId: string) {
+    await this.channels.updateOne({ ownerId }, { $set: { telegramChatId: telegramChatId.trim() } }, { upsert: true }).exec();
+    return { telegramChatId: telegramChatId.trim() };
+  }
+
+  async create(ownerId: string, body: CreateAlertSettingDto) {
+    await this.access.assertAllowed(ownerId);
+    const strategy = findStrategy(body.strategyId)!;
+    if (strategy.timeframes && !strategy.timeframes.some((tf) => tf === body.timeframe)) {
+      throw new BadRequestException(`${strategy.name} works on ${strategy.timeframes.join(', ')} minute candles only.`);
+    }
+    const lots = body.lots ?? (strategy.evenLots ? 2 : 1);
+    if (strategy.evenLots && lots % 2 !== 0) throw new BadRequestException(`${strategy.name} sells half at TP1, so use 2, 4, 6… lots.`);
+    try {
+      const row = await this.settings.create({
+        ownerId, strategyId: body.strategyId, underlying: body.underlying, timeframe: body.timeframe,
+        slBufferPoints: body.slBufferPoints, lots, telegramChatId: body.telegramChatId?.trim() ?? '', enabled: true,
+        // The candle that is already closed was not watched: start with the next one.
+        lastBarTime: Math.floor(Date.now() / 1000),
+      });
+      return { id: String(row._id) };
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) {
+        throw new ConflictException('This strategy already has an alert for this index and timeframe.');
+      }
+      throw error;
+    }
+  }
+
+  async update(ownerId: string, id: string, body: UpdateAlertSettingDto) {
+    const row = await this.find(ownerId, id);
+    if (body.enabled === true && !row.enabled) await this.access.assertAllowed(ownerId);
+    const set: Partial<AlertSetting> = {};
+    if (body.enabled !== undefined) set.enabled = body.enabled;
+    if (body.slBufferPoints !== undefined) set.slBufferPoints = body.slBufferPoints;
+    if (body.lots !== undefined) {
+      if (findStrategy(row.strategyId)?.evenLots && body.lots % 2 !== 0) {
+        throw new BadRequestException('This strategy sells half at TP1, so use 2, 4, 6… lots.');
+      }
+      set.lots = body.lots;
+    }
+    if (body.telegramChatId !== undefined) set.telegramChatId = body.telegramChatId.trim();
+    // Switched on again: start with the next candle, not with what closed while it was off.
+    if (body.enabled === true && !row.enabled) Object.assign(set, { lastBarTime: Math.floor(Date.now() / 1000), lastError: '' });
+    await this.settings.updateOne({ _id: row._id }, { $set: set }).exec();
+    if (body.enabled === false) await this.stopWaiting(String(row._id));
+    return { ok: true };
+  }
+
+  async remove(ownerId: string, id: string) {
+    const row = await this.find(ownerId, id);
+    await this.stopWaiting(String(row._id));
+    // Deleted: nothing more is sent, so an open signal ends here without an exit message.
+    await this.signals.updateMany(
+      { settingId: String(row._id), status: 'OPEN' },
+      { $set: { status: 'CLOSED', exitReason: 'STOPPED', exitAt: new Date() } },
+    ).exec();
+    await this.settings.deleteOne({ _id: row._id }).exec();
+    return { ok: true };
+  }
+
+  async test(ownerId: string, body: TestAlertDto) {
+    if (!this.sender.configured()) throw new BadRequestException('Telegram is not set up on the server yet.');
+    const chat = body.telegramChatId?.trim() || (await this.channels.findOne({ ownerId }).lean().exec())?.telegramChatId || '';
+    if (!chat) throw new BadRequestException('Enter a Telegram chat ID first.');
+    const strategy = body.strategyId ? findStrategy(body.strategyId) : undefined;
+    const messages = strategy
+      ? sampleAlerts(
+        strategy.id,
+        (body.underlying ?? UNDERLYINGS[0]) as Underlying,
+        body.timeframe ?? strategy.timeframes?.[0] ?? 5,
+        istClock(Date.now() / 1000).day,
+        strategy.side === 'SELL' ? 'SELL' : 'BUY',
+        Boolean(strategy.evenLots),
+      )
+      : [alertText.test()];
+    for (const [index, text] of messages.entries()) {
+      // Telegram allows about one message a second in a group.
+      if (index > 0) await new Promise((resolve) => setTimeout(resolve, this.sampleGapMs));
+      if (!(await this.sender.send(chat, text))) {
+        throw new BadRequestException('Telegram did not accept the message. Check the chat ID and that the bot was added to the chat.');
+      }
+    }
+    return { ok: true, sent: messages.length };
+  }
+
+  /** A field so tests can make it 0. */
+  sampleGapMs = 1100;
+
+  private async stopWaiting(settingId: string) {
+    await this.signals.updateMany(
+      { settingId, status: 'WAITING' },
+      { $set: { status: 'CANCELLED', exitReason: 'STOPPED', exitAt: new Date() } },
+    ).exec();
+  }
+
+  private async find(ownerId: string, id: string) {
+    const row = isValidObjectId(id) ? await this.settings.findOne({ _id: id, ownerId }).exec() : null;
+    if (!row) throw new NotFoundException('Alert not found.');
+    return row;
+  }
+}

@@ -93,10 +93,11 @@ export function buildSetup(pattern: Pattern, side: Side, bars: Bar[], params: St
   return { side, entry, stopLoss, target: roundTick(entry + sign * reward), barTime: bars[bars.length - 1].time };
 }
 
-function make(id: string, name: string, side: Side, detect: (bars: Bar[], side: Side) => Pattern | null): Strategy {
+function make(id: string, name: string, side: Side, detect: (bars: Bar[], side: Side) => Pattern | null, summary: string): Strategy {
   return {
     id,
     name,
+    summary,
     side,
     evaluate(bars, params) {
       if (bars.length < 3) return null;
@@ -107,10 +108,12 @@ function make(id: string, name: string, side: Side, detect: (bars: Bar[], side: 
 }
 
 export const CANDLESTICK_STRATEGIES: Strategy[] = [
-  make('BULLISH_ENGULFING', 'Bullish Engulfing', 'BUY', engulfing),
-  make('MORNING_STAR', 'Morning Star', 'BUY', star),
-  make('HAMMER', 'Hammer', 'BUY', longWick),
-  make('BEARISH_ENGULFING', 'Bearish Engulfing', 'SELL', engulfing),
-  make('EVENING_STAR', 'Evening Star', 'SELL', star),
-  make('SHOOTING_STAR', 'Shooting Star', 'SELL', longWick),
+  make('BULLISH_ENGULFING', 'Bullish Engulfing', 'BUY', engulfing,
+    'A green candle swallows the red one before it. Buys a call when the index breaks the pattern high.'),
+  make('MORNING_STAR', 'Morning Star', 'BUY', star, 'Three-candle bottom: a fall, a pause, then a strong rise. Buys a call on the breakout.'),
+  make('HAMMER', 'Hammer', 'BUY', longWick, 'A long lower wick after a fall shows buyers stepping in. Buys a call on the breakout.'),
+  make('BEARISH_ENGULFING', 'Bearish Engulfing', 'SELL', engulfing,
+    'A red candle swallows the green one before it. Buys a put when the index breaks the pattern low.'),
+  make('EVENING_STAR', 'Evening Star', 'SELL', star, 'Three-candle top: a rise, a pause, then a strong fall. Buys a put on the breakdown.'),
+  make('SHOOTING_STAR', 'Shooting Star', 'SELL', longWick, 'A long upper wick after a rise shows sellers stepping in. Buys a put on the breakdown.'),
 ];

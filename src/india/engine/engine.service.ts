@@ -13,6 +13,7 @@ import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../
 import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, Timeframe } from '../strategy/strategy.types';
 import { tokenExpiry } from './accounts.service';
+import { heldByOrders, LiveContext, LiveOrdersService } from './live-orders.service';
 import { decideExit, decideWaiting, firstTargetReached, nextTrailStop } from './rules';
 import { BrokerAccount, BrokerAccountDocument, Deployment, DeploymentDocument, Trade, TradeDocument } from './schemas';
 
@@ -27,6 +28,7 @@ const PLAN_CHECK_MS = 60_000;
  * 1. price the index and open options in one quote call, then enter or exit;
  * 2. when a candle has just closed, let each enabled strategy look for a setup.
  * When the plan has ended nothing new is opened; open trades are still managed to their exit.
+ * Live trades (mode LIVE) make the same decisions with real orders, in LiveOrdersService.
  */
 @Injectable()
 export class EngineService {
@@ -44,6 +46,7 @@ export class EngineService {
     private readonly brokers: BrokerRegistry,
     private readonly config: ConfigService,
     private readonly access: IndiaAccessService,
+    private readonly live: LiveOrdersService,
   ) {}
 
   /** The unique indexes prevent duplicate trades, so wait for them before trading. */
@@ -93,8 +96,9 @@ export class EngineService {
     await this.renewIfNeeded(account, broker, credentials);
     if (!isSessionOpen(now)) return;
     const planAllowed = await this.access.check(account.ownerId, PLAN_CHECK_MS);
-    await this.manageTrades(account, broker, credentials, now, planAllowed);
-    if (planAllowed && isEntryAllowed(now)) await this.scan(account, broker, credentials, now);
+    const liveAllowed = await this.access.liveAllowed(account.ownerId, PLAN_CHECK_MS);
+    await this.manageTrades(account, broker, credentials, now, planAllowed, liveAllowed);
+    if (planAllowed && isEntryAllowed(now)) await this.scan(account, broker, credentials, now, liveAllowed);
   }
 
   private async renewIfNeeded(account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials) {
@@ -121,7 +125,7 @@ export class EngineService {
 
   private async manageTrades(
     account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, now: number,
-    planAllowed: boolean | null,
+    planAllowed: boolean | null, liveAllowed = false,
   ) {
     const active = await this.trades.find({ ownerId: account.ownerId, status: { $in: ['WAITING', 'OPEN'] } }).exec();
     if (!active.length) return;
@@ -137,8 +141,17 @@ export class EngineService {
     ]);
 
     const entering: Array<{ trade: TradeDocument; option: OptionContract; spot: number }> = [];
+    const liveTrades = active.filter((trade) => trade.mode === 'LIVE');
+    const ctx: LiveContext | null = liveTrades.length ? {
+      account, broker, credentials, now, planAllowed, enabled, liveAllowed,
+      halted: await this.dailyLossReached(account, liveTrades, prices, now),
+    } : null;
     for (const trade of active) {
       const spot = prices.get(priceKey(indexOf(trade)));
+      if (trade.mode === 'LIVE') {
+        await this.live.manage(trade, spot, trade.status === 'OPEN' ? prices.get(priceKey(optionOf(trade))) : undefined, ctx!);
+        continue;
+      }
       if (trade.status === 'OPEN') {
         await this.manageOpen(trade, spot, prices.get(priceKey(optionOf(trade))), now);
         continue;
@@ -167,6 +180,32 @@ export class EngineService {
     if (entering.length) await this.enter(broker, credentials, entering, now);
   }
 
+  /**
+   * Live: true once today's live loss, booked plus open, reaches the user's limit. Then live trades are sold and none
+   * is bought until tomorrow. The day is saved, so a restart keeps it.
+   */
+  private async dailyLossReached(
+    account: BrokerAccountDocument, live: TradeDocument[], prices: Map<string, number>, now: number,
+  ): Promise<boolean> {
+    const today = istClock(now).day;
+    if (account.liveHaltedDay === today) return true;
+    const booked = await this.trades.aggregate<{ pnl: number }>([
+      { $match: { ownerId: account.ownerId, mode: 'LIVE', status: 'CLOSED', tradingDay: today, pnl: { $type: 'number' } } },
+      { $group: { _id: null, pnl: { $sum: '$pnl' } } },
+    ]).exec();
+    let total = booked[0]?.pnl ?? 0;
+    for (const trade of live) {
+      if (trade.status !== 'OPEN' || trade.entryPrice === undefined) continue;
+      const price = prices.get(priceKey({ segment: trade.optionSegment!, id: trade.optionId! }));
+      if (price !== undefined) total += (price - trade.entryPrice) * heldByOrders(trade);
+      if (trade.target1Price !== undefined) total += (trade.target1Price - trade.entryPrice) * (trade.target1Quantity ?? 0);
+    }
+    if (total > -account.liveMaxDailyLoss) return false;
+    await this.accounts.updateOne({ _id: account._id }, { $set: { liveHaltedDay: today } }).exec();
+    this.logger.warn(`Account ${String(account._id)}: daily live loss limit reached (₹${Math.round(total)}).`);
+    return true;
+  }
+
   /** Paper fill: buys at the option's last traded price. Without a price the setup keeps waiting. */
   private async enter(
     broker: BrokerAdapter,
@@ -189,6 +228,7 @@ export class EngineService {
           expiry: option.expiry,
           quantity: trade.lots * option.lotSize,
           spotAtEntry: spot,
+          lastSpot: spot,
           entryPrice: price,
           lastPrice: price,
           entryAt: new Date(now * 1000),
@@ -215,8 +255,11 @@ export class EngineService {
     }
     if (!reason) {
       const trailStop = nextTrailStop(trade, spot);
-      if (price !== trade.lastPrice || trailStop !== undefined) {
-        await this.trades.updateOne(open, { $set: { lastPrice: price, ...(trailStop === undefined ? {} : { trailStop }) } }).exec();
+      const spotMoved = spot !== undefined && spot !== trade.lastSpot;
+      if (price !== trade.lastPrice || trailStop !== undefined || spotMoved) {
+        await this.trades.updateOne(open, {
+          $set: { lastPrice: price, ...(spotMoved ? { lastSpot: spot } : {}), ...(trailStop === undefined ? {} : { trailStop }) },
+        }).exec();
       }
       return;
     }
@@ -230,7 +273,7 @@ export class EngineService {
   }
 
   private async scan(
-    account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, now: number,
+    account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, now: number, liveAllowed = false,
   ) {
     const rows = await this.deployments.find({ ownerId: account.ownerId, enabled: true }).exec();
     const fetched = new Map<string, Bar[]>();
@@ -245,7 +288,7 @@ export class EngineService {
           await broker.candles(credentials, row.underlying as Underlying, row.timeframe as Timeframe, now),
         );
       }
-      await this.evaluate(account, broker, row, fetched.get(key)!.filter((bar) => bar.time <= due), due, now, key);
+      await this.evaluate(account, broker, row, fetched.get(key)!.filter((bar) => bar.time <= due), due, now, key, liveAllowed);
     }
   }
 
@@ -260,7 +303,15 @@ export class EngineService {
 
   private async evaluate(
     account: BrokerAccountDocument, broker: BrokerAdapter, row: DeploymentDocument, bars: Bar[], due: number, now: number, retryKey: string,
+    liveAllowed = false,
   ) {
+    // A live strategy that may not trade live now makes no setup at all, not a paper one in its place.
+    if (row.mode === 'LIVE' && !liveAllowed) {
+      await this.deployments.updateOne({ _id: row._id }, {
+        $set: { lastBarTime: due, lastError: 'Live trading is not open for this account. Switch the strategy to paper.' },
+      }).exec();
+      return;
+    }
     if (bars[bars.length - 1]?.time !== due) {
       // Old candles must never create a trade. Ask again soon, then once a minute (exchange holiday).
       const late = now - (due + row.timeframe * 60);
@@ -300,7 +351,7 @@ export class EngineService {
         $setOnInsert: {
           ownerId: account.ownerId,
           brokerId: account.brokerId,
-          mode: 'PAPER',
+          mode: row.mode === 'LIVE' ? 'LIVE' : 'PAPER',
           strategyId: row.strategyId,
           underlying: row.underlying,
           timeframe: row.timeframe,

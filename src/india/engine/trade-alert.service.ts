@@ -11,7 +11,7 @@ const CHECK_MS = 5_000;
 const RECENT_MS = 2 * 60_000;
 
 const EXIT_TITLE: Record<string, string> = {
-  TARGET: 'Target hit', STOP_LOSS: 'Stop loss hit', BREAKEVEN: 'Breakeven hit', SQUARE_OFF: 'Closed at 3:15', MANUAL: 'Closed by you',
+  TARGET: 'Target hit', STOP_LOSS: 'Stop loss hit', BREAKEVEN: 'Breakeven hit', TRAILING_STOP: 'Trailing SL hit', SQUARE_OFF: 'Closed at 3:15', MANUAL: 'Closed by you',
   LATE_SQUARE_OFF: 'Closed late', EXPIRED_NO_PRICE: 'Expired without a price',
 };
 const rupees = (value: number) => `${value < 0 ? '-' : '+'}₹${Math.abs(value).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;

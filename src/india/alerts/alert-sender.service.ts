@@ -1,0 +1,63 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { telegramBotCanonicalChatId } from '../../telegram-group-signals/telegram-chat-id.util';
+import { telegramFetch } from '../../telegram-group-signals/telegram-http.util';
+
+/** Sends a Telegram message (HTML, see alert-messages.ts) with the server's bot (TELEGRAM_BOT_TOKEN). */
+@Injectable()
+export class AlertSender {
+  private readonly logger = new Logger(AlertSender.name);
+
+  constructor(private readonly config: ConfigService) {}
+
+  configured(): boolean {
+    return this.token().length > 0;
+  }
+
+  private token(): string {
+    return (this.config.get<string>('TELEGRAM_BOT_TOKEN') ?? '').trim();
+  }
+
+  /** Sends a PNG with a caption (HTML). False when it could not be sent; the reason is logged, never the token. */
+  async sendPhoto(chatId: string, png: Buffer, caption: string, filename: string): Promise<boolean> {
+    const token = this.token();
+    const target = telegramBotCanonicalChatId(chatId);
+    if (!token || !target) return false;
+    const form = new FormData();
+    form.append('chat_id', target);
+    form.append('caption', caption.slice(0, 1024));
+    form.append('parse_mode', 'HTML');
+    form.append('photo', new Blob([new Uint8Array(png)], { type: 'image/png' }), filename);
+    try {
+      const response = await telegramFetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: form }, 'India daily report', 60_000);
+      if (!response) return false;
+      const body = (await response.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+      if (!body.ok) this.logger.warn(`Telegram refused an India report: ${body.description ?? response.status}`);
+      return Boolean(body.ok);
+    } catch (error) {
+      this.logger.warn(`Telegram error: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
+  /** False when it could not be sent; the reason is logged, never the token. */
+  async send(chatId: string, text: string): Promise<boolean> {
+    const token = this.token();
+    const target = telegramBotCanonicalChatId(chatId);
+    if (!token || !target) return false;
+    try {
+      const response = await telegramFetch(
+        `https://api.telegram.org/bot${token}/sendMessage`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: target, text, parse_mode: 'HTML', disable_web_page_preview: true }) },
+        'India strategy alert',
+      );
+      if (!response) return false;
+      const body = (await response.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+      if (!body.ok) this.logger.warn(`Telegram refused an India alert: ${body.description ?? response.status}`);
+      return Boolean(body.ok);
+    } catch (error) {
+      this.logger.warn(`Telegram error: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+}

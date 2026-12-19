@@ -13,9 +13,14 @@ import { validateEnvironment } from '../config/env.validation';
 import { PlatformModule } from '../modules/platform/platform.module';
 import { StrategyAssignment, StrategyAssignmentSchema } from '../strategies/strategy-assignment.schema';
 import { User, UserSchema } from '../users/user.schema';
+import { AlertAccessService } from './alerts/alert-access.service';
+import { AlertEngineService } from './alerts/alert-engine.service';
+import { AlertReportService } from './alerts/alert-report.service';
+import { AlertSender } from './alerts/alert-sender.service';
 import { BacktestDispatcher } from './backtest/backtest-dispatcher.service';
 import { IndiaAccessService } from './common/india-access.service';
 import { EngineService } from './engine/engine.service';
+import { LiveOrdersService } from './engine/live-orders.service';
 import { IndiaCoreModule } from './india-core.module';
 import { IndiaWorkerService } from './india-worker.service';
 
@@ -59,6 +64,11 @@ import { IndiaWorkerService } from './india-worker.service';
     },
     IndiaAccessService,
     EngineService,
+    LiveOrdersService,
+    AlertAccessService,
+    AlertSender,
+    AlertEngineService,
+    AlertReportService,
     BacktestDispatcher,
     IndiaWorkerService,
   ],

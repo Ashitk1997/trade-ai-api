@@ -1,11 +1,10 @@
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
-import { Injectable, Logger } from '@nestjs/common';
-import { istClock } from '../../market/session';
+import { Injectable } from '@nestjs/common';
 import { OptionContract, OptionType, Underlying, UNDERLYINGS } from '../broker.types';
+import { DailyContracts, pickAtm } from '../daily-contracts';
 
 const MASTER_URL = 'https://images.dhan.co/api-data/api-scrip-master-detailed.csv';
-const RETRY_MS = 60_000;
 
 /** Reads index option contracts from Dhan's instrument file (one row per instrument, ~40 MB). */
 export async function parseOptionContracts(lines: AsyncIterable<string> | Iterable<string>): Promise<OptionContract[]> {
@@ -45,59 +44,19 @@ export async function parseOptionContracts(lines: AsyncIterable<string> | Iterab
   return out;
 }
 
-export function pickAtm(
-  contracts: OptionContract[],
-  underlying: Underlying,
-  spot: number,
-  optionType: OptionType,
-  day: string,
-): OptionContract | null {
-  const live = contracts.filter((c) => c.underlying === underlying && c.optionType === optionType && c.expiry >= day);
-  if (!live.length) return null;
-  const expiry = live.reduce((min, c) => (c.expiry < min ? c.expiry : min), live[0].expiry);
-  return live
-    .filter((c) => c.expiry === expiry)
-    .reduce((best, c) => (Math.abs(c.strike - spot) < Math.abs(best.strike - spot) ? c : best));
+export { pickAtm };
+
+async function fetchDhanContracts(): Promise<OptionContract[]> {
+  const response = await fetch(MASTER_URL, { signal: AbortSignal.timeout(120_000) });
+  if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+  const lines = createInterface({ input: Readable.fromWeb(response.body as never), crlfDelay: Infinity });
+  return parseOptionContracts(lines);
 }
 
-/** Keeps today's contracts in memory. Lot sizes, strikes and expiries always come from this file. */
+/** Today's contracts from Dhan's file. */
 @Injectable()
-export class DhanInstruments {
-  private readonly logger = new Logger(DhanInstruments.name);
-  private contracts: OptionContract[] = [];
-  private loadedDay = '';
-  private failedAt = 0;
-  private loading?: Promise<void>;
-
-  async atm(underlying: Underlying, spot: number, optionType: OptionType, day: string): Promise<OptionContract> {
-    await this.ensure(day);
-    const found = pickAtm(this.contracts, underlying, spot, optionType, day);
-    if (!found) throw new Error(`No ${underlying} ${optionType} contract found for ${day}.`);
-    return found;
-  }
-
-  /** Loads once per day. If the daily refresh fails, yesterday's list stays in use. */
-  async ensure(day = istClock(Date.now() / 1000).day): Promise<void> {
-    if (this.loadedDay === day) return;
-    if (this.contracts.length && Date.now() - this.failedAt < RETRY_MS) return;
-    this.loading ??= this.load(day).finally(() => { this.loading = undefined; });
-    await this.loading;
-  }
-
-  private async load(day: string): Promise<void> {
-    try {
-      const response = await fetch(MASTER_URL, { signal: AbortSignal.timeout(120_000) });
-      if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
-      const lines = createInterface({ input: Readable.fromWeb(response.body as never), crlfDelay: Infinity });
-      const contracts = await parseOptionContracts(lines);
-      if (!contracts.length) throw new Error('file has no index options');
-      this.contracts = contracts;
-      this.loadedDay = day;
-      this.logger.log(`Loaded ${contracts.length} index option contracts for ${day}.`);
-    } catch (error) {
-      this.failedAt = Date.now();
-      this.logger.error(`Dhan instrument file failed: ${String(error)}`);
-      if (!this.contracts.length) throw new Error('Dhan instrument list is not available right now.');
-    }
+export class DhanInstruments extends DailyContracts {
+  constructor() {
+    super('Dhan', fetchDhanContracts);
   }
 }

@@ -8,6 +8,17 @@ export const STRATEGIES: Strategy[] = [...CANDLESTICK_STRATEGIES, OPENING_RANGE_
 
 export const findStrategy = (id: string) => STRATEGIES.find((strategy) => strategy.id === id);
 
+/** Short names after # in Telegram alerts, e.g. "#BE NIFTY 25100 PE BUY 120". */
+const CODES: Record<string, string> = {
+  BULLISH_ENGULFING: 'BUE', BEARISH_ENGULFING: 'BE', MORNING_STAR: 'MS', EVENING_STAR: 'ES', HAMMER: 'HM',
+  SHOOTING_STAR: 'SS', OPENING_RANGE_RETEST: 'ORR', OPENING_RANGE_MIDPOINT: 'RR50', OPENING_RANGE_PREVIOUS_DAY: 'RPD',
+};
+
+/** The strategy's short name; a new strategy without one gets the first letters of its id. */
+export function strategyCode(id: string): string {
+  return CODES[id] ?? id.split('_').map((word) => word[0]).join('').slice(0, 4);
+}
+
 /** Why a strategy cannot run with these settings, or null. */
 export function settingsProblem(
   strategyId: string, timeframe: number, lots: number, trail: { trailDistanceR?: number; trailRemoveTarget?: boolean } = {},

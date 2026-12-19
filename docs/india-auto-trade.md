@@ -84,11 +84,49 @@ On the same page, for everyone who may use India auto trade. Code: `src/india/ba
 
 Still to be checked with a real Dhan login: that BANKNIFTY and SENSEX history exists, and that `expiryCode` 1 with `WEEK` is the nearest expiry also in the week of a monthly expiry.
 
+## India Index Strategies (Telegram alerts)
+
+Page `/india-strategies` (web and app). Telegram alerts of the same strategies, alert-only: no order, no broker account, independent of auto trade. Code: `src/india/alerts/`.
+
+- A user adds one row per strategy + index + timeframe, with an SL buffer. Messages go to the row's chat ID, else to the user's default chat ID (`alert_channels`). Sent with the server bot (`TELEGRAM_BOT_TOKEN`), plain text.
+- The India worker runs it (`AlertEngineService`, each second next to the paper-trade engine): candles and index prices from the server's Upstox token (`UPSTOX_ANALYTICS_TOKEN`), setups from `strategy/` and entry, TP1 and exit from `engine/rules.ts`, so an alert matches a paper trade and a backtest. The ATM option in the entry message comes from Dhan's public instrument file.
+- Messages: setup, entry (with the ATM option), TP1, exit (with index points; with TP1 half counts at TP1), and a setup that ends without entry (stop or target first, not reached today, switched off). A restart cannot send one twice (unique setting + candle).
+- Plan: the paid feature `india_candlestick` (no trial). The page itself needs only a login, not `INDIA_ACCESS`. Without the plan a row cannot be added or switched on, and the worker sends nothing for it (shown on the row).
+- It replaces the India candlestick scanner: `IndiaCandlestickScheduler` no longer runs (set `INDIA_CANDLESTICK_LEGACY_SCAN=true` to run it again). Its old configs are not moved; users add their alerts again on the new page.
+- Collections: `alert_channels`, `alert_settings`, `alert_signals`.
+
+## Strategy results (dashboard and website)
+
+Code: `src/strategy-performance/`. Backtest results of every strategy, best first.
+
+- India: once a day the API (role `signal-worker`) queues one POINTS backtest of every strategy on every index over the last year (2 lots, default SL buffer, 15m or the strategy's own timeframe), owner `system:strategy-performance`. The India worker runs it like a customer's backtest, from the server's Upstox token. A failed run (for example stopped by a restart) is queued again the same day, at most 3 runs a day. The last 3 runs are kept.
+- Forex: once a day, the 6 candlestick strategies on XAUUSD, EURUSD, GBPUSD and USDJPY, on one year of hourly candles from the owner's (super_admin) connected MT5 account, a paper account first. Pips, before spread and commission. Collection `strategy_performance`, document `FOREX`.
+- Gold strategies: once a day, every backtest strategy in the Strategies list (not candlestick) on XAUUSD over the last 3 months, each on its own timeframe and default exit, through the same backtest as the Backtest page, on the owner's MT5 account (paper first, then the next account). A result made from public candles is dropped; a strategy that fails or takes more than 5 minutes is left out and named in `error`. Document `FOREX_ENGINE`. `PDH_PDL_BREAKOUT_FVG` (demo, not approved) and `SMC_GOLD_CHALLENGE` (lot size changes each day) are shown on the dashboard only.
+- Without a connected owner MT5 account the forex and gold results are not rebuilt: the last stored ones stay, and the API logs `Forex performance:` / `Forex strategy performance:` warnings.
+- When a calculation changes, raise `FOREX_VERSION` or `ENGINE_VERSION` so the stored results are rebuilt at once.
+- `GET /strategy-performance` (login): India, forex and gold, for the dashboard. `GET /strategy-performance/public`: forex and gold (without the dashboard-only ones), for the website. India results stay behind the login until the advertising rules for Indian market strategy results are checked.
+
+## Live trading
+
+Each strategy runs in `PAPER` (default) or `LIVE` mode. Live sends real orders to the broker (Dhan only for now).
+
+- `INDIA_LIVE` in the API `.env`: `off` (default), `owner` (only the owner account) or `all` (every customer with the plan; check the SEBI retail algo rules first).
+- Dhan accepts order place, modify and cancel only from a static IP whitelisted in the Dhan account (it can be changed once in 7 days). The India worker must run on that server.
+- A strategy goes live from the India page with a confirmation (`PATCH /india/deployments/:id {mode:'LIVE', confirmLive:true}`). Its lots must be within the account's live max lots.
+- Safety limits per account (`PATCH /india/account/live`): max lots a trade (default 2) and daily loss (default ₹5,000). At the daily loss limit open live trades are sold and no new live trade is bought that day.
+- Entry: a LIMIT buy about 2% above the last price, cancelled when not filled in 15 seconds.
+- Stop at the broker: once bought, a stop-loss order is kept at Dhan as a safety net (trigger one strategy-risk below the entry, about 2× the expected loss). The app still exits at its own stop.
+- Exit: the stop order is cancelled, then a LIMIT sell about 3% below the last price, re-priced every 8 seconds. Never more than the broker holds is sold.
+- Each order carries a tag (`correlationId`) of the trade id, so a lost reply is found again. A position closed in the Dhan app closes the trade as `NO_POSITION`.
+- Code: `src/india/engine/live-orders.service.ts`, `src/india/broker/dhan/dhan.adapter.ts`. Dhan's order field names were taken from its docs and are read in more than one spelling: check them with one lot first.
+
 ## Plans
 
 - Feature key `india_auto_trade`. It is sold separately: no forex plan and no free trial includes it, and it is checked even when `PLAN_FEATURE_ACCESS` is off.
 - Two catalog rows are added **hidden** at start, with price 0: `india` (plan, 0 MT5 accounts) and `india_addon` (add-on for customers with a paid plan). To sell them, set a price and make them active in the owner console.
 - A customer has one plan at a time, so a forex customer should buy the add-on: buying the India plan replaces the forex plan.
+- Users without the feature who never used India auto trade see a preview page (web and app): how it works, the strategies with a short description (`summary` in each strategy), the India plan and add-on with their prices (overview `offer`, only when active and priced; the add-on is recommended to customers with a running paid plan), and the backtest.
+- The backtest is free: it needs no plan, only access to the India page.
 - Without the feature a strategy cannot be started. When the plan ends, the worker opens nothing new and cancels waiting setups within about a minute. Open trades are still managed to their stop, target or 15:15.
 - The super admin always has access. Another admin needs the plan or an add-on granted in the owner console.
 
@@ -100,9 +138,31 @@ Still to be checked with a real Dhan login: that BANKNIFTY and SENSEX history ex
 
 Tests: `npm test -- src/india/`.
 
-## Add a broker
+## Brokers (owner console)
 
-Implement `BrokerAdapter` (`src/india/broker/broker.types.ts`), then register it in `src/india/broker/broker.registry.ts` and as a provider in `src/india/india-core.module.ts`. `indexHistory` and `optionHistory` are optional: without them the broker has no backtest. The engine, strategies and pages need no change if the broker logs in with a client id and access token.
+Dhan, Zerodha and Angel One are built in. The owner turns each on or off and enters its keys in the web owner console, **Owner console → India brokers** (`GET/PUT /india/admin/brokers`, super admin only). Nothing in `.env` and no restart is needed.
+
+- Keys are stored encrypted with `INDIA_ENCRYPTION_KEY` in the `broker_settings` collection (India database). Secrets are never sent back to the browser. If the encryption key changes, the keys must be entered again.
+- The API and the India worker read the settings from memory and reload them every 30 seconds.
+- Before the owner saves a broker: Dhan is on and others are off. Dhan's keys fall back to `DHAN_*` in `.env`.
+- A broker the owner turns off takes no new logins. A customer already connected to it keeps working until they disconnect.
+- Every broker sends the browser back to `<web address>/india-auto-trade`: register that redirect URL in each broker's app. The page passes on only the known login fields (`tokenId`, `request_token`, `auth_token`, `refresh_token`, `feed_token`); a login started in the mobile app is handed back to it.
+- Zerodha and Angel One take only their login page (no pasted token). Their live index and option prices come from the server's Upstox token, so `UPSTOX_ANALYTICS_TOKEN` must be set. The exchange's option ids are the same at all three brokers and at Upstox.
+
+| Broker | Owner enters | Login | Token ends | Live orders |
+|---|---|---|---|---|
+| Dhan | API key + secret, or partner ID + secret (optional) | Dhan's page (client ID first with a personal key), or a pasted token | 24 hours, renewed by the worker | Yes |
+| Zerodha | Kite Connect API key + secret | Kite's page; `request_token` is exchanged with the secret | 6 AM IST next day | Yes (`MIS`, LIMIT / SL) |
+| Angel One | SmartAPI API key, server static IP (optional) | Angel One's publisher login; the token comes back in the address | From the token (JWT) | Yes (`INTRADAY`, LIMIT / STOPLOSS_LIMIT) |
+
+- Instrument files are loaded once a day: Kite `https://api.kite.trade/instruments/NFO` and `/BFO` (public CSV), Angel One `OpenAPIScripMaster.json` (~40 MB, read as it arrives).
+- Order tags are at most 20 letters and digits (last 16 hex digits of the trade id, a role letter, a count), as Zerodha and Angel One allow.
+- Zerodha and Angel One order fields were taken from their documentation and SDK and have not been tried with a real order yet: test each broker with one lot first.
+- Every broker accepts orders only from a static IP registered in the customer's or owner's app at that broker.
+
+### Add a broker
+
+Implement `BrokerAdapter` (`src/india/broker/broker.types.ts`) with its `settingsFields` and `setupSteps`, then register it in `src/india/broker/broker.registry.ts` and as a provider in `src/india/india-core.module.ts`. A broker without its own prices can extend `UpstoxPriced` (`broker/upstox-priced.ts`) and load contracts with `DailyContracts`. `indexHistory` and `optionHistory` are optional: without them the broker has no backtest. The engine, strategies and pages need no change; the broker then appears in the owner console.
 
 ## Add a strategy
 

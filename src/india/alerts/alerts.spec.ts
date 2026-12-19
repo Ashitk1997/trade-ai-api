@@ -1,0 +1,434 @@
+import 'reflect-metadata';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import mongoose, { Connection, Model } from 'mongoose';
+import { UpstoxIndex } from '../backtest/upstox-index';
+import { BrokerRegistry } from '../broker/broker.registry';
+import { STRATEGIES, strategyCode } from '../strategy/strategy.registry';
+import { Bar, Setup, Strategy } from '../strategy/strategy.types';
+import { AlertAccessService } from './alert-access.service';
+import { AlertEngineService, points } from './alert-engine.service';
+import { ALERT_DISCLAIMER } from './alert-messages';
+import { buildReport } from './alert-report';
+import { AlertReportService } from './alert-report.service';
+import { AlertSender } from './alert-sender.service';
+import {
+  AlertChannel, AlertChannelSchema, AlertSetting, AlertSettingSchema, AlertSignal, AlertSignalSchema,
+} from './alert.schemas';
+import { AlertsService } from './alerts.service';
+
+jest.setTimeout(120_000);
+
+// Wednesday 2026-12-16, IST
+const ist = (time: string, day = '2026-12-16') => Date.parse(`${day}T${time}+05:30`) / 1000;
+
+/** BUY when the newest candle closes above 100: entry 101, stop 95, TP1 105, target 110. */
+const TEST_STRATEGY: Strategy = {
+  id: 'ALERT_TEST',
+  name: 'Alert test',
+  side: 'BUY',
+  oneAtATime: true,
+  evaluate(bars: Bar[]): Setup | null {
+    const last = bars[bars.length - 1];
+    return last && last.close > 100
+      ? { side: 'BUY', entry: 101, stopLoss: 95, target1: 105, target: 110, barTime: last.time }
+      : null;
+  },
+};
+
+/** Same setup without a TP1 of its own: entry 101, stop 95, target 113 (1:2), so the message's TP1 is 107 (1:1). */
+const ONE_TARGET: Strategy = {
+  ...TEST_STRATEGY,
+  id: 'ALERT_TEST_ONE',
+  evaluate(bars: Bar[]): Setup | null {
+    const last = bars[bars.length - 1];
+    return last && last.close > 100 ? { side: 'BUY', entry: 101, stopLoss: 95, target: 113, barTime: last.time } : null;
+  },
+};
+
+describe('India Index Strategies alerts', () => {
+  let mongo: MongoMemoryServer;
+  let connection: Connection;
+  let channels: Model<AlertChannel>;
+  let settings: Model<AlertSetting>;
+  let signals: Model<AlertSignal>;
+  let engine: AlertEngineService;
+  let service: AlertsService;
+
+  /** `text` is what Telegram shows (tags removed), `html` what was sent. */
+  const sent: Array<{ chat: string; text: string; html: string }> = [];
+  const shown = (html: string) => html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const market = {
+    bars: [] as Bar[], spot: undefined as number | undefined, premium: undefined as number | undefined,
+    allowed: true as boolean | null, sendOk: true,
+  };
+  const upstox = {
+    configured: () => true,
+    indexKey: (underlying: string) => `IDX|${underlying}`,
+    liveCandles: jest.fn(async () => market.bars),
+    // Index keys get the index price, option keys (NSE_FO|…) the option price.
+    prices: async (keys: string[]) => new Map(keys.flatMap((key) => {
+      const price = key.startsWith('IDX|') ? market.spot : market.premium;
+      return price === undefined ? [] : [[key, price] as const];
+    })),
+  };
+  const brokers = {
+    list: () => [{ id: 'dhan' }],
+    get: () => ({
+      atmOption: async (underlying: string, spot: number, optionType: string) => ({
+        segment: 'NSE_FNO', id: '58626', lotSize: 75, underlying, optionType, strike: Math.round(spot / 50) * 50, expiry: '2026-12-22',
+      }),
+    }),
+  };
+  const access = { check: async () => market.allowed, assertAllowed: async () => undefined };
+  const photos: Array<{ chat: string; caption: string; size: number }> = [];
+  const sender = {
+    configured: () => true,
+    sendPhoto: async (chat: string, png: Buffer, caption: string) => {
+      photos.push({ chat, caption, size: png.length });
+      return true;
+    },
+    send: async (chat: string, html: string) => {
+      sent.push({ chat, text: shown(html), html });
+      return market.sendOk;
+    },
+  };
+
+  const bar = (time: string, close: number): Bar => ({ time: ist(time), open: 99, high: close + 1, low: 98, close });
+
+  beforeAll(async () => {
+    STRATEGIES.push(TEST_STRATEGY, ONE_TARGET);
+    mongo = await MongoMemoryServer.create();
+    connection = await mongoose.createConnection(mongo.getUri()).asPromise();
+    channels = connection.model(AlertChannel.name, AlertChannelSchema);
+    settings = connection.model(AlertSetting.name, AlertSettingSchema);
+    signals = connection.model(AlertSignal.name, AlertSignalSchema);
+    service = new AlertsService(
+      channels, settings, signals, access as unknown as AlertAccessService, sender as unknown as AlertSender,
+      upstox as unknown as UpstoxIndex,
+    );
+    await Promise.all([channels.init(), settings.init(), signals.init()]);
+  });
+
+  afterAll(async () => {
+    STRATEGIES.splice(STRATEGIES.indexOf(TEST_STRATEGY), 2);
+    await connection?.close();
+    await mongo?.stop();
+  });
+
+  beforeEach(async () => {
+    await Promise.all([channels.deleteMany({}), settings.deleteMany({}), signals.deleteMany({})]);
+    sent.length = 0;
+    photos.length = 0;
+    Object.assign(market, { bars: [], spot: undefined, premium: undefined, allowed: true, sendOk: true });
+    upstox.liveCandles.mockClear();
+    engine = new AlertEngineService(
+      channels, settings, signals, upstox as unknown as UpstoxIndex, brokers as unknown as BrokerRegistry,
+      access as unknown as AlertAccessService, sender as unknown as AlertSender,
+    );
+  });
+
+  const addSetting = (extra: Partial<AlertSetting> = {}) => settings.create({
+    ownerId: 'u1', strategyId: TEST_STRATEGY.id, underlying: 'NIFTY', timeframe: 5, slBufferPoints: 0, enabled: true,
+    telegramChatId: '', lastBarTime: 0, ...extra,
+  });
+
+  it('sends setup, entry with the ATM option, TP1 and exit, each once', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    const row = await addSetting({ lots: 2 });
+    market.bars = [bar('09:50', 99), bar('09:55', 102)];
+
+    await engine.tick(ist('10:00:05'));
+    await engine.tick(ist('10:00:06'));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].chat).toBe('-100123');
+    expect(sent[0].text.startsWith('⏳ SETUP READY  ·  #AT\n')).toBe(true);
+    expect(sent[0].text).toContain('🟢 NIFTY 100 CE\nBUY when NIFTY breaks above 101\n');
+    expect(sent[0].html).toContain('<b>⏳ SETUP READY</b>');
+    expect((await settings.findById(row._id))!.lastBarTime).toBe(ist('09:55'));
+
+    market.spot = 100;
+    await engine.tick(ist('10:01'));
+    expect(sent).toHaveLength(1);
+
+    market.spot = 101.5;
+    market.premium = 3;
+    await engine.tick(ist('10:02'));
+    await engine.tick(ist('10:02:01'));
+    expect(sent).toHaveLength(2);
+    const open = (await signals.findOne({ settingId: String(row._id) }).lean())!;
+    expect(open).toMatchObject({
+      status: 'OPEN', strike: 100, optionType: 'CE', spotAtEntry: 101.5, optionKey: 'NSE_FO|58626', premiumEntry: 3,
+    });
+    // A call is worth less at the stop and more at the targets.
+    expect(open.premiumStop!).toBeLessThan(3);
+    expect(open.premiumTarget1!).toBeGreaterThan(3);
+    expect(open.premiumTarget!).toBeGreaterThan(open.premiumTarget1!);
+    const rs = (value: number) => `₹${Math.round(value)}`;
+    expect(sent[1].text.split('\n').slice(0, 9)).toEqual([
+      '🇮🇳 INDEX OPTION SIGNAL', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE  BUY ₹3', '',
+      `🎯 TP1   ${rs(open.premiumTarget1!)}   (1:0.7)`, `🎯 TP2   ${rs(open.premiumTarget!)}   (1:1.5)`, '', `🛑 SL     ${rs(open.premiumStop!)}`,
+    ]);
+    expect(sent[1].text).toContain('📅 22 Dec expiry  ·  🕐 10:02 AM IST');
+    expect(sent[1].text).toContain('📦 Qty    2 lots  (150 qty)');
+
+    market.spot = 106;
+    await engine.tick(ist('10:03'));
+    await engine.tick(ist('10:03:01'));
+    expect(sent).toHaveLength(3);
+    expect(sent[2].text).toContain('🎯 TP1 HIT  ·  #AT');
+    expect(sent[2].text).toContain(`₹3 → ${rs(open.premiumTarget1!)}   +${Math.round(open.premiumTarget1!) - 3} pts\n\n✅ Book half  ·  SL moved to cost ₹3`);
+
+    market.spot = 110.5;
+    market.premium = 11;
+    await engine.tick(ist('10:04'));
+    expect(sent).toHaveLength(4);
+    const closed = await signals.findOne({ settingId: String(row._id) }).lean();
+    // Half at TP1 (105), half at 110.5, entered at 101.5.
+    expect(closed).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET', points: 6.25, premiumAtExit: 11 });
+    expect(sent[3].text).toContain('🏆 TP2 HIT  ·  #AT');
+    expect(sent[3].text).toContain('₹3 → ₹11');
+    const both = (Math.round(open.premiumTarget1!) + 11) / 2 - 3;
+    expect(sent[3].text).toContain(`✅ +${Math.round(both)} points  (both halves)`);
+  });
+
+  it('a strategy without its own TP1 gets one in the message, with a TP1 HIT alert and no change to the stop', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    await addSetting({ strategyId: ONE_TARGET.id });
+    market.bars = [bar('09:55', 102)];
+    await engine.tick(ist('10:00:05'));
+    market.spot = 101;
+    await engine.tick(ist('10:01'));
+    expect(sent[1].text.split('\n').slice(3, 9)).toEqual([
+      '🟢 #ATO  NIFTY 100 CE  BUY at NIFTY 101', '', '🎯 TP1   NIFTY 107   (1:1)', '🎯 TP2   NIFTY 113   (1:2)', '', '🛑 SL     NIFTY 95',
+    ]);
+    market.spot = 107.5;
+    await engine.tick(ist('10:02'));
+    await engine.tick(ist('10:02:01'));
+    expect(sent).toHaveLength(3);
+    expect(sent[2].text).toContain('🎯 TP1 HIT  ·  #ATO');
+    expect(sent[2].text).toContain('➡️ Next TP2 NIFTY 113  ·  SL NIFTY 95');
+    // Back below the entry: the stop did not move, so it is still open.
+    market.spot = 100;
+    await engine.tick(ist('10:03'));
+    expect(sent).toHaveLength(3);
+    market.spot = 94;
+    await engine.tick(ist('10:04'));
+    expect(await signals.findOne().lean()).toMatchObject({
+      status: 'CLOSED', exitReason: 'STOP_LOSS', alertTarget1: 107, alertTarget1Done: true, target1Done: false, points: -7,
+    });
+    expect(sent[3].text).toContain('🛑 SL HIT  ·  #ATO');
+    expect(sent[3].text).toContain('❌ −7 index points');
+  });
+
+  it('shows index levels when the option has no price', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    await addSetting();
+    market.bars = [bar('09:55', 102)];
+    await engine.tick(ist('10:00:05'));
+    market.spot = 101.5;
+    await engine.tick(ist('10:01'));
+    expect(sent[1].text.split('\n').slice(3, 9)).toEqual([
+      '🟢 #AT  NIFTY 100 CE  BUY at NIFTY 101.5', '', '🎯 TP1   NIFTY 105   (1:0.7)', '🎯 TP2   NIFTY 110   (1:1.5)', '', '🛑 SL     NIFTY 95',
+    ]);
+    expect((await signals.findOne().lean())!.premiumEntry).toBeUndefined();
+  });
+
+  it('cancels a setup that hits the stop before the entry and tells the user', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    await addSetting();
+    market.bars = [bar('09:55', 102)];
+    await engine.tick(ist('10:00:05'));
+    market.spot = 94;
+    await engine.tick(ist('10:01'));
+    expect(sent).toHaveLength(2);
+    expect(sent[1].text).toContain('❎ SETUP CANCELLED  ·  #AT');
+    expect(sent[1].text).toContain('🟢 NIFTY 100 CE\nStop loss came before the entry');
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'CANCELLED', exitReason: 'INVALIDATED' });
+  });
+
+  it('uses the row chat first and shows a missing chat on the row', async () => {
+    const own = await addSetting({ telegramChatId: '@my_channel' });
+    const none = await addSetting({ underlying: 'BANKNIFTY' });
+    market.bars = [bar('09:55', 102)];
+    await engine.tick(ist('10:00:05'));
+    expect(sent.map((one) => one.chat)).toEqual(['@my_channel']);
+    expect((await settings.findById(own._id))!.lastError).toBe('');
+    expect((await settings.findById(none._id))!.lastError).toContain('Telegram chat ID');
+  });
+
+  it('asks for candles once per index and timeframe', async () => {
+    await addSetting({ telegramChatId: '1' });
+    await settings.create({
+      ownerId: 'u2', strategyId: TEST_STRATEGY.id, underlying: 'NIFTY', timeframe: 5, slBufferPoints: 0, enabled: true,
+      telegramChatId: '2', lastBarTime: 0,
+    });
+    market.bars = [bar('09:55', 102)];
+    await engine.tick(ist('10:00:05'));
+    expect(upstox.liveCandles).toHaveBeenCalledTimes(1);
+    expect(sent.map((one) => one.chat).sort()).toEqual(['1', '2']);
+  });
+
+  it('sends nothing without the plan, for an old candle, or when switched off', async () => {
+    const row = await addSetting({ telegramChatId: '1' });
+    market.bars = [bar('09:55', 102)];
+    market.allowed = false;
+    await engine.tick(ist('10:00:05'));
+    expect(sent).toHaveLength(0);
+    expect((await settings.findById(row._id))!.lastError).toContain('plan');
+
+    market.allowed = true;
+    market.bars = [bar('09:50', 102)];
+    await engine.tick(ist('10:05:05'));
+    expect(sent).toHaveLength(0);
+
+    await settings.updateOne({ _id: row._id }, { enabled: false });
+    market.bars = [bar('10:05', 102)];
+    await engine.tick(ist('10:10:05'));
+    expect(sent).toHaveLength(0);
+  });
+
+  it('keeps one setup at a time for a oneAtATime strategy', async () => {
+    await addSetting({ telegramChatId: '1' });
+    market.bars = [bar('09:55', 102)];
+    await engine.tick(ist('10:00:05'));
+    market.bars = [bar('09:55', 102), bar('10:00', 103)];
+    await engine.tick(ist('10:05:05'));
+    expect(await signals.countDocuments()).toBe(1);
+  });
+
+  it('settings: duplicate refused, wrong timeframe refused, switching off cancels the waiting setup', async () => {
+    const { id } = await service.create('u1', { strategyId: TEST_STRATEGY.id, underlying: 'NIFTY', timeframe: 5, slBufferPoints: 2 });
+    await expect(service.create('u1', { strategyId: TEST_STRATEGY.id, underlying: 'NIFTY', timeframe: 5, slBufferPoints: 2 }))
+      .rejects.toThrow('already has an alert');
+    const orr = STRATEGIES.find((one) => one.timeframes?.length && !one.timeframes.some((tf) => tf === 60));
+    if (orr) {
+      await expect(service.create('u1', { strategyId: orr.id, underlying: 'NIFTY', timeframe: 60, slBufferPoints: 0 }))
+        .rejects.toThrow('minute candles only');
+    }
+    await signals.create({
+      ownerId: 'u1', settingId: id, strategyId: TEST_STRATEGY.id, underlying: 'NIFTY', timeframe: 5, side: 'BUY',
+      tradingDay: '2026-12-16', barTime: 1, status: 'WAITING', entryType: 'STOP', spotEntry: 101, spotStop: 95, spotTarget: 110,
+      target1Done: false, exitRequested: false,
+    });
+    await service.update('u1', id, { enabled: false });
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'CANCELLED', exitReason: 'STOPPED' });
+
+    const overview = await service.overview('u1');
+    expect(overview.settings).toHaveLength(1);
+    expect(overview.settings[0]).toMatchObject({ enabled: false, slBufferPoints: 2, lots: 1 });
+    expect(overview.options.strategies.length).toBeGreaterThanOrEqual(9);
+
+    await expect(service.update('u2', id, { enabled: true })).rejects.toThrow('not found');
+    await service.remove('u1', id);
+    expect(await settings.countDocuments()).toBe(0);
+  });
+
+  it('every real message ends with the disclaimer', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    await addSetting();
+    market.bars = [bar('09:50', 99), bar('09:55', 102)];
+    await engine.tick(ist('10:00:05'));
+    market.spot = 101.5;
+    await engine.tick(ist('10:02'));
+    market.spot = 110;
+    await engine.tick(ist('10:03'));
+    expect(sent.length).toBeGreaterThanOrEqual(3);
+    for (const message of sent) expect(message.html.endsWith(ALERT_DISCLAIMER)).toBe(true);
+  });
+
+  it('sends every message format of each strategy as a sample, with the disclaimer', async () => {
+    service.sampleGapMs = 0;
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    for (const strategy of STRATEGIES) {
+      sent.length = 0;
+      const result = await service.test('u1', { strategyId: strategy.id, underlying: 'BANKNIFTY' });
+      const expected = 5;
+      expect(result).toEqual({ ok: true, sent: expected });
+      expect(sent).toHaveLength(expected);
+      for (const message of sent) {
+        expect(message.chat).toBe('-100123');
+        expect(message.text.startsWith('🧪 SAMPLE')).toBe(true);
+        expect(message.text).toContain(`#${strategyCode(strategy.id)}`);
+        expect(message.text).toContain(' BANKNIFTY ');
+        expect(message.html.endsWith(ALERT_DISCLAIMER)).toBe(true);
+      }
+      expect(sent.map((m) => m.text.split('\n')[2]).map((line) => line.replace(/^\S+ /, '').replace(/  ·  #\w+$/, '')))
+        .toEqual(['SETUP READY', 'INDEX OPTION SIGNAL', 'TP1 HIT', 'TP2 HIT', 'SETUP CANCELLED']);
+    }
+    sent.length = 0;
+    await service.test('u1', {});
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain('connected to this chat');
+  });
+
+  describe('daily report', () => {
+    const day = '2026-12-16';
+    const at = (time: string) => new Date(`${day}T${time}+05:30`);
+    const signal = (extra: Partial<AlertSignal>) => signals.create({
+      ownerId: 'u1', settingId: 's1', strategyId: TEST_STRATEGY.id, underlying: 'NIFTY', timeframe: 5, side: 'BUY',
+      tradingDay: day, barTime: Math.random(), status: 'CLOSED', entryType: 'STOP', spotEntry: 101, spotStop: 95, spotTarget: 110,
+      target1Done: false, exitRequested: false, ...extra,
+    });
+    const reports = () => new AlertReportService(channels, signals, sender as unknown as AlertSender);
+
+    it('adds up option points and rupees from entered trades; cancelled ones are only counted', async () => {
+      await signal({
+        strike: 100, optionType: 'CE', entryAt: at('10:00'), premiumEntry: 120, premiumTarget1: 135, premiumTarget: 150,
+        premiumStop: 107, premiumAtExit: 150, exitReason: 'TARGET', target1Done: true, lots: 2, lotSize: 65,
+      });
+      await signal({
+        strike: 100, optionType: 'CE', entryAt: at('09:30'), premiumEntry: 100, premiumTarget1: 110, premiumTarget: 120,
+        premiumStop: 90, exitReason: 'STOP_LOSS', lots: 1, lotSize: 65,
+      });
+      await signal({ entryAt: at('11:00'), exitReason: 'SQUARE_OFF' });
+      await signal({ status: 'CANCELLED', exitReason: 'INVALIDATED' });
+      const report = buildReport(day, await signals.find().lean());
+      // By entry time: the stop loss (planned 90) first, then TP2 with both halves ((135 + 150) / 2 - 120 = 22.5 → 23).
+      expect(report.rows.map((row) => [row.time, row.result, row.points, row.rupees])).toEqual([
+        ['9:30 AM', 'SL', -10, -650], ['10:00 AM', 'TP2 (TP1 ✓)', 23, 2990], ['11:00 AM', '3:15 exit', undefined, undefined],
+      ]);
+      expect(report).toMatchObject({ trades: 3, wins: 1, points: 13, rupees: 2340, cancelled: 1, unpriced: 1 });
+    });
+
+    it('goes to the default group once, after 3:16 PM and only when every trade is closed', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+      await channels.create({ ownerId: 'u2', telegramChatId: '-100999' });
+      const open = await signal({ status: 'OPEN', entryAt: at('14:00'), premiumEntry: 50, lotSize: 65 });
+      const service = reports();
+
+      await service.tick(ist('15:15:30'));
+      expect(photos).toHaveLength(0);
+      await service.tick(ist('15:16:05'));
+      expect(photos).toHaveLength(0);
+
+      await signals.updateOne({ _id: open._id }, { status: 'CLOSED', exitReason: 'SQUARE_OFF', premiumAtExit: 60 });
+      await service.tick(ist('15:16:20'));
+      expect(photos).toHaveLength(0);
+      await service.tick(ist('15:16:40'));
+      expect(photos).toHaveLength(1);
+      expect(photos[0].chat).toBe('-100123');
+      expect(photos[0].size).toBeGreaterThan(10_000);
+      expect(photos[0].caption).toContain('+₹650');
+      expect((await channels.findOne({ ownerId: 'u1' }).lean())!.reportDay).toBe(day);
+
+      await reports().tick(ist('15:30'));
+      await reports().tick(ist('16:00'));
+      // Sent once; u2 had no alert that day, so nothing.
+      expect(photos).toHaveLength(1);
+    });
+
+    it('sends nothing on a weekend or without a Telegram group', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '' });
+      await signal({ entryAt: at('10:00'), exitReason: 'TARGET' });
+      await reports().tick(ist('15:20'));
+      await reports().tick(ist('15:20', '2026-12-19'));
+      expect(photos).toHaveLength(0);
+    });
+  });
+
+  it('points: against the trade is negative', () => {
+    const base = { side: 'SELL', spotEntry: 100, target1Done: false } as AlertSignal;
+    expect(points(base, 104)).toBe(-4);
+    expect(points({ ...base, spotAtEntry: 99 } as AlertSignal, 90)).toBe(9);
+  });
+});

@@ -7,7 +7,7 @@ export const PLAN_FEATURES = [
   { key: 'telegram_signals', label: 'Telegram group signals (connect, view, alerts)' },
   { key: 'telegram_auto_trade', label: 'Telegram signal → auto-trade' },
   { key: 'candlestick', label: 'Candlestick strategies' },
-  { key: 'india_candlestick', label: 'India candlestick strategies' },
+  { key: 'india_candlestick', label: 'India Index Strategies alerts' },
   { key: 'india_auto_trade', label: 'India auto trade (index options)' },
   { key: 'fusion_agent', label: 'Fusion AI agent' },
   { key: 'multi_trade', label: 'Multi-account trade (bulk orders)' },

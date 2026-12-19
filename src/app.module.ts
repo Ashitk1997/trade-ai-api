@@ -23,6 +23,7 @@ import { FusionDirectionModule } from './fusion-agent/direction/fusion-direction
 import { CandlestickStrategiesModule } from './candlestick-strategies/candlestick-strategies.module';
 import { IndiaCandlestickStrategiesModule } from './india-candlestick-strategies/india-candlestick-strategies.module';
 import { IndiaModule } from './india/india.module';
+import { StrategyPerformanceModule } from './strategy-performance/strategy-performance.module';
 import { PositionModule } from './positions/position.module';
 import { PlatformModule } from './modules/platform/platform.module';
 import { TerminalsModule } from './modules/terminals/terminals.module';
@@ -75,6 +76,7 @@ import { HealthController } from './health/health.controller';
     CandlestickStrategiesModule,
     IndiaCandlestickStrategiesModule,
     IndiaModule,
+    StrategyPerformanceModule,
     PositionModule,
     TerminalsModule,
     CompanyBillingModule,

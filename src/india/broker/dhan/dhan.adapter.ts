@@ -1,12 +1,12 @@
 import { Injectable } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { UpstoxIndex } from '../../backtest/upstox-index';
 import { istClock } from '../../market/session';
 import { Bar, Timeframe } from '../../strategy/strategy.types';
 import {
-  BrokerAdapter, BrokerAuthError, BrokerCredentials, BrokerLoginMode, InstrumentRef, LOOKBACK_DAYS, OptionBar, OptionType,
-  priceKey, Underlying,
+  BrokerAdapter, BrokerAuthError, BrokerCredentials, BrokerLoginMode, BrokerSettingField, LoginReturn, InstrumentRef, LOOKBACK_DAYS, OptionBar, OptionType,
+  OrderRejectedError, OrderRequest, OrderState, OrderStatus, priceKey, Underlying,
 } from '../broker.types';
+import { BrokerSettingsService } from '../broker-settings';
 import { DhanInstruments } from './dhan-instruments';
 
 const BASE = 'https://api.dhan.co/v2';
@@ -26,12 +26,19 @@ const UPSTOX_SEGMENT: Record<string, string> = { NSE_FNO: 'NSE_FO', BSE_FNO: 'BS
  * Dhan allows 1 quote request and 5 data requests per second for each login. A backtest is another process on
  * the same login, so live data gets 4 of the 5 and 'history' gets 1.
  */
-const GAP_MS = { quote: 1_050, data: 250, history: 1_000 };
-const TIMEOUT_MS = { quote: 10_000, data: 10_000, history: 30_000 };
+const GAP_MS = { quote: 1_050, data: 250, history: 1_000, order: 120 };
+const TIMEOUT_MS = { quote: 10_000, data: 10_000, history: 30_000, order: 10_000 };
+/** Dhan's order states in our words. Anything not listed is still working at the exchange. */
+const ORDER_STATUS: Record<string, OrderStatus> = {
+  TRADED: 'FILLED', PART_TRADED: 'PARTIAL', CANCELLED: 'CANCELLED', EXPIRED: 'CANCELLED', CLOSED: 'CANCELLED', REJECTED: 'REJECTED',
+};
+/** Dhan's answers to a bad order (input or order error): the order was not placed. */
+const ORDER_REFUSED = new Set(['DH-905', 'DH-906']);
 
 type Lane = keyof typeof GAP_MS;
 
 class NoDataError extends Error {}
+class NotFoundError extends Error {}
 const nextDay = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 
 /**
@@ -42,12 +49,25 @@ const nextDay = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_40
 export class DhanAdapter implements BrokerAdapter {
   readonly id = 'dhan';
   readonly name = 'Dhan';
+  readonly enabledByDefault = true;
+  readonly settingsFields: BrokerSettingField[] = [
+    { key: 'apiKey', label: 'API key', secret: false, optional: true, hint: 'Personal key: logs in only the Dhan account that created it.' },
+    { key: 'apiSecret', label: 'API secret', secret: true, optional: true },
+    { key: 'partnerId', label: 'Partner ID', secret: false, optional: true, hint: 'Partner keys log in every customer. Used instead of the personal key.' },
+    { key: 'partnerSecret', label: 'Partner secret', secret: true, optional: true },
+  ];
+  readonly setupSteps = [
+    'Personal key: web.dhan.co, Profile, Trading & Data APIs, create an API key. Partner keys: ask Dhan for a partner account.',
+    'Redirect URL to enter at Dhan: <web address>/india-auto-trade',
+    'Without keys customers paste a 24-hour access token instead.',
+    'Live orders: the customer adds the server\'s static IP in Dhan (Profile, Trading & Data APIs).',
+  ];
   private readonly nextSlot = new Map<string, number>();
 
   constructor(
     private readonly instruments: DhanInstruments,
-    private readonly config: ConfigService,
     private readonly upstox: UpstoxIndex,
+    private readonly settings: BrokerSettingsService,
   ) {}
 
   get tokenSteps(): string[] {
@@ -65,10 +85,11 @@ export class DhanAdapter implements BrokerAdapter {
 
   /** Partner keys log in any Dhan customer. A personal API key logs in only the account that created it. */
   private loginApp() {
-    const read = (key: string) => this.config.get<string>(key)?.trim() ?? '';
-    const partner = { partner_id: read('DHAN_PARTNER_ID'), partner_secret: read('DHAN_PARTNER_SECRET') };
+    // Keys from the owner console; DHAN_* in .env still work when none are saved there.
+    const read = (key: string, env: string) => this.settings.key(this.id, key, env);
+    const partner = { partner_id: read('partnerId', 'DHAN_PARTNER_ID'), partner_secret: read('partnerSecret', 'DHAN_PARTNER_SECRET') };
     if (partner.partner_id && partner.partner_secret) return { mode: 'direct' as const, headers: partner };
-    const personal = { app_id: read('DHAN_API_KEY'), app_secret: read('DHAN_API_SECRET') };
+    const personal = { app_id: read('apiKey', 'DHAN_API_KEY'), app_secret: read('apiSecret', 'DHAN_API_SECRET') };
     if (personal.app_id && personal.app_secret) return { mode: 'client' as const, headers: personal };
     return null;
   }
@@ -89,7 +110,8 @@ export class DhanAdapter implements BrokerAdapter {
       : `${AUTH}/login/consentApp-login?consentAppId=${encodeURIComponent(id)}`;
   }
 
-  async finishLogin(tokenId: string): Promise<BrokerCredentials> {
+  async finishLogin({ tokenId }: LoginReturn): Promise<BrokerCredentials> {
+    if (!tokenId) throw new Error('Dhan did not send the login back. Log in again.');
     const path = this.loginMode() === 'direct' ? '/partner/consume-consent' : '/app/consumeApp-consent';
     const body = await this.auth<{ dhanClientId?: string; accessToken?: string }>(
       `${path}?tokenId=${encodeURIComponent(tokenId)}`,
@@ -261,10 +283,81 @@ export class DhanAdapter implements BrokerAdapter {
     return this.instruments.atm(underlying, spot, optionType, day);
   }
 
-  private async request<T>(credentials: BrokerCredentials, lane: Lane, path: string, body?: unknown): Promise<T> {
+  /**
+   * Live: intraday order on the option. Orders go out only from the server's static IP, which the customer must add in
+   * Dhan (Profile, Trading & Data APIs); Dhan refuses them from anywhere else.
+   */
+  async placeOrder(credentials: BrokerCredentials, order: OrderRequest): Promise<string> {
+    const body = await this.request<{ orderId?: string | number }>(credentials, 'order', '/orders', {
+      dhanClientId: credentials.clientId,
+      correlationId: order.tag,
+      transactionType: order.side,
+      exchangeSegment: order.ref.segment,
+      productType: 'INTRADAY',
+      orderType: order.type === 'LIMIT' ? 'LIMIT' : 'STOP_LOSS',
+      validity: 'DAY',
+      securityId: order.ref.id,
+      quantity: order.quantity,
+      disclosedQuantity: 0,
+      price: order.price,
+      triggerPrice: order.trigger ?? 0,
+      afterMarketOrder: false,
+    });
+    if (body.orderId === undefined || body.orderId === null || body.orderId === '') {
+      throw new Error('Dhan did not return an order id.');
+    }
+    return String(body.orderId);
+  }
+
+  async orderState(credentials: BrokerCredentials, find: { orderId?: string; tag: string }): Promise<OrderState | null> {
+    const path = find.orderId ? `/orders/${encodeURIComponent(find.orderId)}` : `/orders/external/${encodeURIComponent(find.tag)}`;
+    let body: unknown;
+    try {
+      body = await this.request<unknown>(credentials, 'order', path);
+    } catch (error) {
+      // Dhan may answer an unknown order with an input error instead of 404.
+      if (error instanceof NotFoundError || error instanceof OrderRejectedError) return null;
+      throw error;
+    }
+    const row = (Array.isArray(body) ? body[0] : body) as Record<string, unknown> | undefined;
+    if (!row || row.orderId === undefined) return null;
+    const num = (...keys: string[]) => {
+      for (const key of keys) if (row[key] !== undefined && row[key] !== null && Number.isFinite(Number(row[key]))) return Number(row[key]);
+      return undefined;
+    };
+    // The field names differ between Dhan's documents, so the known spellings are all read.
+    const quantity = num('quantity', 'Quantity') ?? 0;
+    const remaining = num('remainingQuantity', 'RemainingQuantity');
+    const filled = num('filledQty', 'tradedQty', 'TradedQty', 'filledQuantity')
+      ?? (remaining === undefined ? 0 : Math.max(0, quantity - remaining));
+    const raw = String(row.orderStatus ?? row.Status ?? '').toUpperCase();
+    return {
+      orderId: String(row.orderId),
+      status: ORDER_STATUS[raw] ?? 'OPEN',
+      filled,
+      averagePrice: num('averageTradedPrice', 'avgTradedPrice', 'AvgTradedPrice') ?? 0,
+      message: String(row.omsErrorDescription ?? row.ReasonDescription ?? '').slice(0, 300),
+    };
+  }
+
+  async cancelOrder(credentials: BrokerCredentials, orderId: string): Promise<void> {
+    await this.request(credentials, 'order', `/orders/${encodeURIComponent(orderId)}`, undefined, 'DELETE');
+  }
+
+  async heldQuantity(credentials: BrokerCredentials, ref: InstrumentRef): Promise<number> {
+    const body = await this.request<unknown>(credentials, 'order', '/positions');
+    const rows = (Array.isArray(body) ? body : ((body as { data?: unknown })?.data ?? [])) as Array<Record<string, unknown>>;
+    return rows
+      .filter((row) => String(row.securityId) === ref.id && String(row.productType ?? 'INTRADAY') === 'INTRADAY')
+      .reduce((sum, row) => sum + (Number(row.netQty) || 0), 0);
+  }
+
+  private async request<T>(
+    credentials: BrokerCredentials, lane: Lane, path: string, body?: unknown, method?: 'DELETE',
+  ): Promise<T> {
     await this.waitTurn(`${credentials.clientId}:${lane}`, GAP_MS[lane]);
     const response = await fetch(`${BASE}${path}`, {
-      method: body === undefined ? 'GET' : 'POST',
+      method: method ?? (body === undefined ? 'GET' : 'POST'),
       headers: {
         Accept: 'application/json',
         'access-token': credentials.accessToken,
@@ -276,6 +369,7 @@ export class DhanAdapter implements BrokerAdapter {
       signal: AbortSignal.timeout(TIMEOUT_MS[lane]),
     });
     const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    if (response.ok && method === 'DELETE') return (payload ?? {}) as T;
     if (response.ok && payload && payload.status !== 'failed') return payload as T;
     const detail = String(payload?.errorMessage ?? payload?.remarks ?? JSON.stringify(payload?.data ?? '')).slice(0, 200);
     const dataCode = Object.keys((payload?.data as object | undefined) ?? {}).find((key) => HINTS[key]);
@@ -286,6 +380,8 @@ export class DhanAdapter implements BrokerAdapter {
     if (response.status === 401 || response.status === 403 || code === 'DH-901' || code === 'DH-902') {
       throw new BrokerAuthError(message);
     }
+    if (lane === 'order' && response.status === 404) throw new NotFoundError(message);
+    if (lane === 'order' && ORDER_REFUSED.has(code)) throw new OrderRejectedError(message);
     throw code === 'DH-907' ? new NoDataError(message) : new Error(message);
   }
 

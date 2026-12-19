@@ -36,10 +36,12 @@ export class DynamicTakeProfitService {
   }): TakeProfitSelection {
     const { symbol, side, entry, stopLoss, bars, pivotIndex, config } = input;
     const rrTarget = this.rr.rrTarget(symbol, side, entry, stopLoss, 2);
-  const swingTarget =
+    const rawSwing =
       side === 'BUY'
         ? this.swings.nearestSwingHighAbove(bars, entry, pivotIndex + 1, config.swingLeftBars, config.swingRightBars)
         : this.swings.nearestSwingLowBelow(bars, entry, pivotIndex + 1, config.swingLeftBars, config.swingRightBars);
+    // Compared at price precision: a swing a fraction of a point past the entry rounds onto it and is no target.
+    const swingTarget = rawSwing === null ? null : this.pip.formatPrice(symbol, rawSwing);
 
     let finalTakeProfit: number | null = null;
     let selectedTpType: SelectedTpType = 'NONE';
@@ -71,9 +73,10 @@ export class DynamicTakeProfitService {
         ? this.rr.actualRiskReward(symbol, side, entry, stopLoss, finalTakeProfit)
         : null;
 
+    // No reward at all (null) is rejected too: a target on the entry closes every trade at 0.
     if (
-      actualRiskReward !== null
-      && actualRiskReward < config.minimumRiskReward
+      finalTakeProfit !== null
+      && (actualRiskReward === null || actualRiskReward < config.minimumRiskReward)
     ) {
       return {
         rrTarget,

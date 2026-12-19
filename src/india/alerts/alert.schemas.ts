@@ -1,0 +1,98 @@
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { HydratedDocument } from 'mongoose';
+import { ExitReason } from '../engine/schemas';
+
+/** Where a user's alerts go when a strategy row has no chat of its own. */
+@Schema({ collection: 'alert_channels', timestamps: true })
+export class AlertChannel {
+  @Prop({ required: true }) ownerId!: string;
+  @Prop({ default: '' }) telegramChatId!: string;
+  /** IST day (YYYY-MM-DD) whose daily report was sent, so it goes once. */
+  @Prop({ default: '' }) reportDay!: string;
+  @Prop({ default: '' }) reportError!: string;
+}
+export const AlertChannelSchema = SchemaFactory.createForClass(AlertChannel);
+AlertChannelSchema.index({ ownerId: 1 }, { unique: true });
+
+/** One strategy on one index and timeframe that sends Telegram alerts. It never trades. */
+@Schema({ collection: 'alert_settings', timestamps: true })
+export class AlertSetting {
+  @Prop({ required: true, index: true }) ownerId!: string;
+  @Prop({ required: true }) strategyId!: string;
+  @Prop({ required: true }) underlying!: string;
+  @Prop({ required: true }) timeframe!: number;
+  @Prop({ required: true }) slBufferPoints!: number;
+  /** Shown in the entry message (lots and quantity); alerts never trade. */
+  @Prop({ default: 1 }) lots!: number;
+  @Prop({ default: true }) enabled!: boolean;
+  /** Empty: the user's default chat. */
+  @Prop({ default: '' }) telegramChatId!: string;
+  /** Start of the newest candle already checked, so a candle is never evaluated twice. */
+  @Prop({ default: 0 }) lastBarTime!: number;
+  @Prop({ default: '' }) lastError!: string;
+}
+export const AlertSettingSchema = SchemaFactory.createForClass(AlertSetting);
+AlertSettingSchema.index({ ownerId: 1, strategyId: 1, underlying: 1, timeframe: 1 }, { unique: true });
+export type AlertSettingDocument = HydratedDocument<AlertSetting>;
+
+export type AlertStatus = 'WAITING' | 'OPEN' | 'CLOSED' | 'CANCELLED';
+
+/**
+ * A setup the alert engine found and follows with the same rules as a paper trade (engine/rules.ts), only without
+ * buying anything. The fields the rules read have the same names as on a Trade.
+ */
+@Schema({ collection: 'alert_signals', timestamps: true })
+export class AlertSignal {
+  @Prop({ required: true, index: true }) ownerId!: string;
+  @Prop({ required: true }) settingId!: string;
+  @Prop({ required: true }) strategyId!: string;
+  @Prop({ required: true }) underlying!: string;
+  @Prop({ required: true }) timeframe!: number;
+  @Prop({ type: String, required: true, enum: ['BUY', 'SELL'] }) side!: 'BUY' | 'SELL';
+  @Prop({ required: true }) tradingDay!: string;
+  /** Start of the candle that completed the setup. */
+  @Prop({ required: true }) barTime!: number;
+  @Prop({ type: String, required: true, enum: ['WAITING', 'OPEN', 'CLOSED', 'CANCELLED'] }) status!: AlertStatus;
+  @Prop({ type: String, default: 'STOP', enum: ['STOP', 'LIMIT'] }) entryType!: 'STOP' | 'LIMIT';
+  @Prop({ required: true }) spotEntry!: number;
+  @Prop({ required: true }) spotStop!: number;
+  @Prop() spotTarget1?: number;
+  @Prop({ required: true }) spotTarget!: number;
+  @Prop({ default: false }) target1Done!: boolean;
+  /** The setting's lots when the setup was found, and the option's lot size at the entry. */
+  @Prop() lots?: number;
+  @Prop() lotSize?: number;
+  /**
+   * TP1 of the message for strategies without their own: 1:1 (see messageTarget1). Only a message:
+   * nothing is booked and the stop loss stays, so alerts keep the same result as paper trades and backtests.
+   */
+  @Prop() alertTarget1?: number;
+  @Prop({ default: false }) alertTarget1Done!: boolean;
+  /** Never set: an alert has no manual close. Read by the shared rules. */
+  @Prop({ default: false }) exitRequested!: boolean;
+  /** The at-the-money option when the index reached the entry. */
+  @Prop() strike?: number;
+  @Prop() optionType?: string;
+  @Prop() expiry?: string;
+  /** Upstox key of that option, to read its price at the exit. */
+  @Prop() optionKey?: string;
+  /** Option prices: the real price at the entry, and the price at the index's stop loss and targets (alert-premium.ts). */
+  @Prop() premiumEntry?: number;
+  @Prop() premiumStop?: number;
+  @Prop() premiumTarget1?: number;
+  @Prop() premiumTarget?: number;
+  /** The option's real price when the signal closed. */
+  @Prop() premiumAtExit?: number;
+  @Prop() entryAt?: Date;
+  @Prop() spotAtEntry?: number;
+  @Prop() target1At?: Date;
+  @Prop() exitAt?: Date;
+  @Prop() spotAtExit?: number;
+  @Prop({ type: String }) exitReason?: ExitReason;
+  /** Index points for or against, both halves averaged when TP1 was reached. */
+  @Prop() points?: number;
+}
+export const AlertSignalSchema = SchemaFactory.createForClass(AlertSignal);
+AlertSignalSchema.index({ settingId: 1, barTime: 1 }, { unique: true });
+AlertSignalSchema.index({ status: 1 });
+export type AlertSignalDocument = HydratedDocument<AlertSignal>;

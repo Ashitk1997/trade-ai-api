@@ -2,12 +2,12 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
 import { BrokerRegistry } from '../broker/broker.registry';
-import { UNDERLYINGS } from '../broker/broker.types';
+import { canTradeLive, UNDERLYINGS } from '../broker/broker.types';
 import { LeaseLockService } from '../../modules/platform/lease-lock.service';
 import { INDIA_ENGINE_LEASE } from '../common/engine-lease';
 import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
-import { lastClosedBarStart } from '../market/session';
+import { istClock, lastClosedBarStart } from '../market/session';
 import { settingsProblem, STRATEGIES } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
@@ -27,9 +27,14 @@ export class TradingService {
   ) {}
 
   async overview(ownerId: string) {
-    const [account, planAllowed, engineLeases, deployments, active, history, stats] = await Promise.all([
+    const [account, planAllowed, liveAllowed, liveToday, engineLeases, deployments, active, history, stats] = await Promise.all([
       this.accounts.view(ownerId),
       this.access.check(ownerId, 15_000),
+      this.access.liveAllowed(ownerId, 15_000),
+      this.trades.aggregate<{ pnl: number; trades: number }>([
+        { $match: { ownerId, mode: 'LIVE', status: 'CLOSED', tradingDay: istClock(Date.now() / 1000).day, pnl: { $type: 'number' } } },
+        { $group: { _id: null, pnl: { $sum: '$pnl' }, trades: { $sum: 1 } } },
+      ]).exec(),
       this.leases.listByPrefix(INDIA_ENGINE_LEASE),
       this.deployments.find({ ownerId }).sort({ createdAt: 1 }).lean().exec(),
       this.trades.find({ ownerId, status: { $in: ['WAITING', 'OPEN'] } }).sort({ createdAt: -1 }).lean().exec(),
@@ -46,16 +51,32 @@ export class TradingService {
         },
       ]).exec(),
     ]);
+    const today = istClock(Date.now() / 1000).day;
     return {
       mode: 'PAPER',
+      /**
+       * Live trading: `allowed` = this user may switch a strategy to LIVE (INDIA_LIVE on the server, and the plan).
+       * `server` is the INDIA_LIVE value. The limits come from the broker account.
+       */
+      live: {
+        server: this.access.liveMode(),
+        allowed: liveAllowed && (account ? canTradeLive(this.brokers.get(account.brokerId)) : true),
+        maxLots: account?.liveMaxLots ?? 2,
+        maxDailyLoss: account?.liveMaxDailyLoss ?? 5_000,
+        haltedToday: account?.liveHaltedDay === today,
+        todayPnl: liveToday[0]?.pnl ?? 0,
+        todayTrades: liveToday[0]?.trades ?? 0,
+      },
       /** false = the plan has no India auto trade: nothing new can start, open trades are still managed. */
       planAllowed: planAllowed !== false,
+      /** Without the plan: what can be bought, for the preview page. */
+      ...(planAllowed === false ? { offer: await this.access.offer(ownerId) } : {}),
       /** false = the India worker process is not running, so nothing is traded or closed. */
       engineRunning: engineLeases.some((lease) => lease.expiresAt.getTime() > Date.now()),
       options: {
-        brokers: this.brokers.list(),
-        strategies: STRATEGIES.map(({ id, name, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly }) => (
-          { id, name, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly }
+        brokers: this.brokers.list(account?.brokerId),
+        strategies: STRATEGIES.map(({ id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly }) => (
+          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly }
         )),
         underlyings: UNDERLYINGS,
         timeframes: TIMEFRAMES,
@@ -91,6 +112,8 @@ export class TradingService {
     const row = await this.findDeployment(ownerId, id);
     const problem = input.lots === undefined ? null : settingsProblem(row.strategyId, row.timeframe, input.lots);
     if (problem) throw new BadRequestException(problem);
+    const mode = input.mode ?? row.mode ?? 'PAPER';
+    if (mode === 'LIVE') await this.assertLive(ownerId, input.lots ?? row.lots, row.mode !== 'LIVE' && !input.confirmLive);
     if (input.enabled) await this.access.assertAllowed(ownerId);
     // Start from the next candle: one that closed before the user pressed start is not traded.
     if (input.enabled && !row.enabled) {
@@ -98,6 +121,7 @@ export class TradingService {
       row.lastError = '';
     }
     if (input.enabled !== undefined) row.enabled = input.enabled;
+    if (input.mode !== undefined) row.mode = input.mode;
     if (input.lots !== undefined) row.lots = input.lots;
     if (input.slBufferPoints !== undefined) row.slBufferPoints = input.slBufferPoints;
     await row.save();
@@ -132,10 +156,28 @@ export class TradingService {
     return { ok: true, closing: matchedCount };
   }
 
-  private cancelWaiting(filter: { ownerId: string; deploymentId?: string }) {
-    return this.trades
-      .updateMany({ ...filter, status: 'WAITING' }, { $set: { status: 'CANCELLED', exitReason: 'STOPPED' } })
+  /** Checks before a strategy trades live. */
+  private async assertLive(ownerId: string, lots: number, unconfirmed: boolean) {
+    if (unconfirmed) throw new BadRequestException('Confirm that this strategy will place real orders with your broker.');
+    if (!(await this.access.liveAllowed(ownerId))) throw new BadRequestException('Live trading is not open for this account.');
+    const account = await this.accounts.view(ownerId);
+    if (!account) throw new BadRequestException('Connect a broker account first.');
+    const broker = this.brokers.get(account.brokerId);
+    if (!canTradeLive(broker)) throw new BadRequestException(`${broker.name} cannot place live orders here.`);
+    if (lots > account.liveMaxLots) {
+      throw new BadRequestException(`${lots} lots is above your live limit of ${account.liveMaxLots} lots. Raise the limit or use fewer lots.`);
+    }
+  }
+
+  /**
+   * Setups not bought yet are cancelled. A live buy order already working is left to finish: when it fills, the
+   * option is sold again at once (exitRequested), because cancelling the record alone would leave the order at the broker.
+   */
+  private async cancelWaiting(filter: { ownerId: string; deploymentId?: string }) {
+    await this.trades
+      .updateMany({ ...filter, status: 'WAITING', liveStep: { $exists: false } }, { $set: { status: 'CANCELLED', exitReason: 'STOPPED' } })
       .exec();
+    await this.trades.updateMany({ ...filter, status: 'WAITING', liveStep: 'ENTERING' }, { $set: { exitRequested: true } }).exec();
   }
 
   private async findDeployment(ownerId: string, id: string) {

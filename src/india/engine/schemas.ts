@@ -12,6 +12,12 @@ export class BrokerAccount {
   /** The login also gives old option prices, for backtests in rupees. Checked when connecting. */
   @Prop({ default: false }) optionHistory!: boolean;
   @Prop({ default: '' }) lastError!: string;
+  /** Live trading limits, set by the user. A live setup bigger than `liveMaxLots` is not bought. */
+  @Prop({ default: 2 }) liveMaxLots!: number;
+  /** Rupees. When today's live loss (booked and open) reaches it, live trades are sold and none is bought until tomorrow. */
+  @Prop({ default: 5_000 }) liveMaxDailyLoss!: number;
+  /** IST day on which the daily loss limit was reached. */
+  @Prop({ default: '' }) liveHaltedDay!: string;
 }
 export const BrokerAccountSchema = SchemaFactory.createForClass(BrokerAccount);
 BrokerAccountSchema.index({ ownerId: 1 }, { unique: true });
@@ -38,6 +44,8 @@ export class Deployment {
   @Prop({ required: true }) lots!: number;
   @Prop({ required: true }) slBufferPoints!: number;
   @Prop({ default: false }) enabled!: boolean;
+  /** LIVE: setups place real orders with the broker. Only when live trading is open to this user. */
+  @Prop({ type: String, default: 'PAPER', enum: ['PAPER', 'LIVE'] }) mode!: TradeMode;
   /** Start of the newest candle already checked, so a candle is never evaluated twice. */
   @Prop({ default: 0 }) lastBarTime!: number;
   @Prop({ default: '' }) lastError!: string;
@@ -49,17 +57,49 @@ export class Deployment {
 export const DeploymentSchema = SchemaFactory.createForClass(Deployment);
 DeploymentSchema.index({ ownerId: 1, strategyId: 1, underlying: 1, timeframe: 1 }, { unique: true });
 
+export type TradeMode = 'PAPER' | 'LIVE';
 export type TradeStatus = 'WAITING' | 'OPEN' | 'CLOSED' | 'CANCELLED';
 export type ExitReason =
   | 'TARGET' | 'STOP_LOSS' | 'BREAKEVEN' | 'TRAILING_STOP' | 'SQUARE_OFF' | 'MANUAL' | 'LATE_SQUARE_OFF' | 'EXPIRED_NO_PRICE'
-  | 'INVALIDATED' | 'MISSED' | 'SESSION_END' | 'STOPPED' | 'PLAN_ENDED';
+  | 'INVALIDATED' | 'MISSED' | 'SESSION_END' | 'STOPPED' | 'PLAN_ENDED'
+  // Live only
+  | 'DAILY_LOSS_LIMIT' | 'BROKER_STOP' | 'ORDER_REJECTED' | 'NOT_FILLED' | 'LIVE_BLOCKED' | 'NO_POSITION';
+
+/** What a live order is for. STOP: the protective stop kept at the broker while the option is held. */
+export type LiveOrderRole = 'ENTRY' | 'STOP' | 'T1' | 'EXIT';
+/** SENDING: saved, the broker has not answered yet. LOST: the broker never got it. */
+export type LiveOrderStatus = 'SENDING' | 'OPEN' | 'PARTIAL' | 'FILLED' | 'CANCELLED' | 'REJECTED' | 'LOST';
+
+/** One order sent to the broker for a live trade. Saved before it is sent, so a restart can find it by `tag`. */
+export interface LiveOrder {
+  role: LiveOrderRole;
+  tag: string;
+  orderId?: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  price: number;
+  trigger?: number;
+  status: LiveOrderStatus;
+  filled: number;
+  averagePrice: number;
+  message?: string;
+  sentAt: Date;
+  checkedAt?: Date;
+  cancelAsked?: boolean;
+}
+
+/**
+ * The live part of a trade. ENTERING: the buy order is working. HOLDING: the option is held, with a stop at the broker.
+ * EXITING: selling `exitQuantity` (half at the first target, or all) for `exitReason`.
+ */
+export type LiveStep = 'ENTERING' | 'HOLDING' | 'EXITING';
 
 /** One setup and, when the index triggers it, the option bought for it. */
 @Schema({ collection: 'trades', timestamps: true })
 export class Trade {
   @Prop({ required: true }) ownerId!: string;
   @Prop({ required: true }) deploymentId!: string;
-  @Prop({ type: String, default: 'PAPER', enum: ['PAPER'] }) mode!: 'PAPER';
+  @Prop({ type: String, default: 'PAPER', enum: ['PAPER', 'LIVE'] }) mode!: TradeMode;
   @Prop({ required: true }) brokerId!: string;
   @Prop({ required: true }) strategyId!: string;
   @Prop({ required: true }) underlying!: string;
@@ -91,6 +131,8 @@ export class Trade {
   @Prop() entryPrice?: number;
   @Prop() entryAt?: Date;
   @Prop() lastPrice?: number;
+  /** Index price at the last update of an open trade, for the page's SL-to-target bar. */
+  @Prop() lastSpot?: number;
   @Prop({ default: false }) target1Done!: boolean;
   @Prop() target1At?: Date;
   /** Sold at the first target. `quantity` stays the bought total. */
@@ -108,6 +150,20 @@ export class Trade {
   @Prop() trailDistanceR?: number;
   @Prop() trailRemoveTarget?: boolean;
   @Prop() trailStop?: number;
+
+  /** Live only. */
+  @Prop({ type: String, enum: ['ENTERING', 'HOLDING', 'EXITING'] }) liveStep?: LiveStep;
+  @Prop({ type: [Object], default: undefined }) orders?: LiveOrder[];
+  /** Quantity held at the broker now. */
+  @Prop() openQuantity?: number;
+  @Prop() lotSize?: number;
+  @Prop() exitQuantity?: number;
+  /** The exit being made: T1 sells half, anything else sells all. */
+  @Prop() pendingExit?: string;
+  /** Index distance from entry to the strategy's stop when the option was bought, for the broker stop. */
+  @Prop() riskPoints?: number;
+  /** The last problem with the broker's orders, shown on the page. */
+  @Prop() liveError?: string;
 }
 export const TradeSchema = SchemaFactory.createForClass(Trade);
 TradeSchema.index({ deploymentId: 1, barTime: 1 }, { unique: true });

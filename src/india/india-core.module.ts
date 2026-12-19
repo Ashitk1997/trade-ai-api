@@ -1,10 +1,16 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
+import {
+  AlertChannel, AlertChannelSchema, AlertSetting, AlertSettingSchema, AlertSignal, AlertSignalSchema,
+} from './alerts/alert.schemas';
 import { Backtest, BacktestSchema, BacktestTrades, BacktestTradesSchema } from './backtest/backtest.schema';
 import { UpstoxIndex } from './backtest/upstox-index';
+import { AngelOneAdapter } from './broker/angel/angel.adapter';
+import { BrokerSetting, BrokerSettingSchema, BrokerSettingsService } from './broker/broker-settings';
 import { BrokerRegistry } from './broker/broker.registry';
 import { DhanAdapter } from './broker/dhan/dhan.adapter';
 import { DhanInstruments } from './broker/dhan/dhan-instruments';
+import { ZerodhaAdapter } from './broker/zerodha/zerodha.adapter';
 import {
   BrokerAccount, BrokerAccountSchema, BrokerLogin, BrokerLoginSchema, Deployment, DeploymentSchema, Trade, TradeSchema,
 } from './engine/schemas';
@@ -21,9 +27,13 @@ import { INDIA_CONNECTION, IndiaDatabaseModule } from './india-database.module';
       { name: Trade.name, schema: TradeSchema },
       { name: Backtest.name, schema: BacktestSchema },
       { name: BacktestTrades.name, schema: BacktestTradesSchema },
+      { name: AlertChannel.name, schema: AlertChannelSchema },
+      { name: AlertSetting.name, schema: AlertSettingSchema },
+      { name: AlertSignal.name, schema: AlertSignalSchema },
+      { name: BrokerSetting.name, schema: BrokerSettingSchema },
     ], INDIA_CONNECTION),
   ],
-  providers: [DhanInstruments, DhanAdapter, BrokerRegistry, UpstoxIndex],
+  providers: [BrokerSettingsService, DhanInstruments, DhanAdapter, ZerodhaAdapter, AngelOneAdapter, BrokerRegistry, UpstoxIndex],
   exports: [MongooseModule, BrokerRegistry, UpstoxIndex],
 })
 export class IndiaCoreModule {}

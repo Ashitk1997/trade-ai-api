@@ -14,6 +14,7 @@ const round = (value: number) => Math.round(value * 100) / 100;
 function rangeRetest(options: {
   id: string;
   name: string;
+  summary: string;
   reward: number;
   /** Only buy when the range high is above yesterday's high, only sell when the range low is below yesterday's low. */
   beyondPreviousDay?: boolean;
@@ -22,6 +23,7 @@ function rangeRetest(options: {
   return {
     id: options.id,
     name: options.name,
+    summary: options.summary,
     side: 'BOTH',
     timeframes: [5],
     defaultSlBuffer: 0,
@@ -77,6 +79,7 @@ function previousDay(bars: Bar[]): { high: number; low: number } | null {
 
 export const OPENING_RANGE_MIDPOINT = rangeRetest({
   id: 'OPENING_RANGE_MIDPOINT', name: '15m Range Retest (50% SL)', reward: 2,
+  summary: 'Trades the first retest after the 9:15 to 9:30 range breaks. Stop at the middle of the range, target 1:2.',
 });
 
 /**
@@ -85,5 +88,6 @@ export const OPENING_RANGE_MIDPOINT = rangeRetest({
  */
 export const OPENING_RANGE_PREVIOUS_DAY = rangeRetest({
   id: 'OPENING_RANGE_PREVIOUS_DAY', name: '15m Range + PDH/PDL Retest (1:5)', reward: 5, beyondPreviousDay: true,
+  summary: 'Opening range breakouts that also clear yesterday\'s high or low. A far 1:5 target lets winners run. BANKNIFTY only on expiry day.',
   expiryDayOnly: ['BANKNIFTY'],
 });

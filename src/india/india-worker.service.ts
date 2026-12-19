@@ -1,6 +1,8 @@
 import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Lease, LeaseLockService } from '../modules/platform/lease-lock.service';
+import { AlertEngineService } from './alerts/alert-engine.service';
+import { AlertReportService } from './alerts/alert-report.service';
 import { BacktestDispatcher } from './backtest/backtest-dispatcher.service';
 import { indiaEncryptionKey } from './common/encryption';
 import { INDIA_ENGINE_LEASE } from './common/engine-lease';
@@ -22,6 +24,8 @@ export class IndiaWorkerService implements OnApplicationBootstrap, OnApplication
   constructor(
     private readonly engine: EngineService,
     private readonly backtests: BacktestDispatcher,
+    private readonly alerts: AlertEngineService,
+    private readonly reports: AlertReportService,
     private readonly leases: LeaseLockService,
     private readonly config: ConfigService,
   ) {}
@@ -29,6 +33,7 @@ export class IndiaWorkerService implements OnApplicationBootstrap, OnApplication
   async onApplicationBootstrap() {
     indiaEncryptionKey(this.config); // stop here when it is missing, not on the first trade
     await this.engine.prepare();
+    await this.alerts.prepare();
     this.timer = setInterval(() => void this.tick(), TICK_MS);
   }
 
@@ -43,6 +48,9 @@ export class IndiaWorkerService implements OnApplicationBootstrap, OnApplication
     try {
       if (await this.holdLease()) {
         await this.engine.tick();
+        // Alerts never wait for, or hold up, the paper trades.
+        void this.alerts.tick().catch((error) => this.logger.warn(`Alerts: ${String(error)}`));
+        void this.reports.tick().catch((error) => this.logger.warn(`Daily reports: ${String(error)}`));
         void this.backtests.tick().catch((error) => this.logger.warn(`Backtests: ${String(error)}`));
       }
     } catch (error) {

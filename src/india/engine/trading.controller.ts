@@ -4,7 +4,7 @@ import type { AuthenticatedRequest } from '../../auth/auth.guard';
 import { TradingAuditInterceptor } from '../../modules/audit/trading-audit.interceptor';
 import { IndiaGuard } from '../common/india.guard';
 import { AccountsService } from './accounts.service';
-import { ConnectAccountDto, CreateDeploymentDto, FinishLoginDto, StartLoginDto, UpdateDeploymentDto } from './dto';
+import { ConnectAccountDto, CreateDeploymentDto, FinishLoginDto, LiveLimitsDto, StartLoginDto, UpdateDeploymentDto } from './dto';
 import { TradingService } from './trading.service';
 
 /** The page refreshes every 3 seconds, so only the broker login is rate limited. */
@@ -38,7 +38,12 @@ export class TradingController {
   @Post('account/login/finish')
   @SkipThrottle({ default: false })
   finishLogin(@Req() req: AuthenticatedRequest, @Body() body: FinishLoginDto) {
-    return this.accounts.finishLogin(req.user.id, body.tokenId);
+    return this.accounts.finishLogin(req.user.id, body);
+  }
+
+  @Patch('account/live')
+  setLiveLimits(@Req() req: AuthenticatedRequest, @Body() body: LiveLimitsDto) {
+    return this.accounts.setLiveLimits(req.user.id, body);
   }
 
   @Delete('account')
