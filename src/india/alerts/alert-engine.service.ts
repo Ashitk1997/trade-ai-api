@@ -11,7 +11,7 @@ import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../
 import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, Timeframe } from '../strategy/strategy.types';
 import { AlertAccessService } from './alert-access.service';
-import { alertText } from './alert-messages';
+import { alertText, FREE_STEP, freeText } from './alert-messages';
 import { premiumPlan } from './alert-premium';
 import { AlertSender } from './alert-sender.service';
 import {
@@ -64,9 +64,11 @@ export class AlertEngineService {
     const active = await this.signals.find({ status: { $in: ['WAITING', 'OPEN'] } }).exec();
     if (!active.length) return;
     const keyOf = (signal: AlertSignal) => this.upstox.indexKey(signal.underlying as Underlying);
+    // Options followed for the free group are priced in the same call.
+    const optionKeys = active.filter(followsFree).map((signal) => signal.optionKey!);
     let prices: Map<string, number>;
     try {
-      prices = await this.upstox.prices([...new Set(active.map(keyOf))]);
+      prices = await this.upstox.prices([...new Set([...active.map(keyOf), ...optionKeys])]);
     } catch (error) {
       this.logger.warn(`No index prices for alerts: ${error instanceof Error ? error.message : String(error)}`);
       return;
@@ -74,7 +76,7 @@ export class AlertEngineService {
     for (const signal of active) {
       const spot = prices.get(keyOf(signal));
       if (signal.status === 'WAITING') await this.followWaiting(signal, spot, now);
-      else await this.followOpen(signal, spot, now);
+      else await this.followOpen(signal, spot, now, followsFree(signal) ? prices.get(signal.optionKey!) : undefined);
     }
   }
 
@@ -91,6 +93,7 @@ export class AlertEngineService {
     }
     const option = await this.atm(signal.underlying, spot!, signal.side, istClock(now).day);
     const premiums = option ? await this.premiums(signal, option, spot!, now) : {};
+    const freeChatId = premiums.premiumEntry === undefined ? '' : await this.freeChat(signal);
     const done = await this.signals.findOneAndUpdate(waiting, {
       $set: {
         status: 'OPEN', spotAtEntry: spot, entryAt: new Date(now * 1000),
@@ -99,15 +102,17 @@ export class AlertEngineService {
           lotSize: option.lotSize,
         } : {}),
         ...premiums,
+        ...(freeChatId ? { freeChatId } : {}),
       },
     }, { returnDocument: 'after' }).exec();
     if (done) await this.notify(done, alertText.entry(done));
   }
 
-  private async followOpen(signal: AlertSignalDocument, spot: number | undefined, now: number) {
+  private async followOpen(signal: AlertSignalDocument, spot: number | undefined, now: number, optionLtp?: number) {
     const open = { _id: signal._id, status: 'OPEN' as const };
     const reason = decideExit(signal, spot, now);
     if (!reason) {
+      if (optionLtp !== undefined) await this.followFree(signal, optionLtp);
       if (messageTargetReached(signal, spot)) {
         const done = await this.signals.findOneAndUpdate(
           { ...open, alertTarget1Done: false }, { $set: { alertTarget1Done: true } }, { returnDocument: 'after' },
@@ -133,6 +138,61 @@ export class AlertEngineService {
       },
     }, { returnDocument: 'after' }).exec();
     if (done) await this.notify(done, alertText.exit(done));
+    if (done?.exitReason === 'TARGET' && done.freeMessageId !== undefined && !done.freeDone) {
+      await this.freeTarget(done, done.premiumAtExit ?? done.premiumTarget!);
+    }
+  }
+
+  /** The free group of the signal's user, when its setting sends entries there. */
+  private async freeChat(signal: AlertSignal): Promise<string> {
+    const row = await this.settings.findById(signal.settingId).lean().exec();
+    if (row?.sendFree === false) return '';
+    return (await this.channels.findOne({ ownerId: signal.ownerId }).lean().exec())?.freeChatId ?? '';
+  }
+
+  private async premiumLink(ownerId: string): Promise<string> {
+    return (await this.channels.findOne({ ownerId }).lean().exec())?.premiumLink ?? '';
+  }
+
+  /**
+   * Free group: the entry once the premium is FREE_STEP above it, then a reply for every FREE_STEP ("₹125 ++"), each
+   * one even after a jump, until the target. Each step is claimed before it is sent, so a restart never repeats one.
+   */
+  private async followFree(signal: AlertSignalDocument, ltp: number): Promise<void> {
+    const entry = Math.round(signal.premiumEntry!);
+    const target = Math.round(signal.premiumTarget!);
+    const reached = Math.floor((ltp - entry) / FREE_STEP);
+    if (reached < 1 || reached <= signal.freeStep) {
+      if (ltp < target || signal.freeMessageId === undefined) return;
+    }
+    let link: string | undefined;
+    if (signal.freeMessageId === undefined) {
+      const claimed = await this.signals.findOneAndUpdate(
+        { _id: signal._id, freeMessageId: { $exists: false } }, { $set: { freeMessageId: 0 } }, { returnDocument: 'after' },
+      ).exec();
+      if (!claimed) return;
+      link = await this.premiumLink(signal.ownerId);
+      const id = await this.sender.post(signal.freeChatId!, freeText.entry(signal, link));
+      await this.signals.updateOne({ _id: signal._id }, { $set: { freeMessageId: id ?? 0 } }).exec();
+      signal.freeMessageId = id ?? 0;
+    }
+    for (let step = signal.freeStep + 1; step <= reached; step += 1) {
+      const level = entry + step * FREE_STEP;
+      if (level >= target) break;
+      const claimed = await this.signals.updateOne({ _id: signal._id, freeStep: step - 1 }, { $set: { freeStep: step } }).exec();
+      if (!claimed.modifiedCount) return;
+      signal.freeStep = step;
+      await this.sender.post(signal.freeChatId!, freeText.rise(signal, level), signal.freeMessageId || undefined);
+    }
+    if (ltp >= target) await this.freeTarget(signal, target, link);
+  }
+
+  private async freeTarget(signal: AlertSignalDocument, price: number, link?: string): Promise<void> {
+    const claimed = await this.signals.updateOne({ _id: signal._id, freeDone: false }, { $set: { freeDone: true } }).exec();
+    if (!claimed.modifiedCount) return;
+    await this.sender.post(
+      signal.freeChatId!, freeText.target(signal, price, link ?? await this.premiumLink(signal.ownerId)), signal.freeMessageId || undefined,
+    );
   }
 
   /** The option's real price now; undefined when Upstox has none. Never stops an alert. */
@@ -250,12 +310,20 @@ export class AlertEngineService {
     await this.settings.updateOne({ _id: row._id, lastBarTime: { $lt: due } }, { $set: { lastBarTime: due } }).exec();
   }
 
-  /** The row's own chat, else the user's default. A missing chat or a failed send is shown on the row. */
-  private async notify(signal: AlertSignal, text: string, known?: AlertSettingDocument | null): Promise<void> {
+  /**
+   * The row's own chat, else the user's default. The first message (the signal card) is remembered and the later ones
+   * reply to it. A missing chat or a failed send is shown on the row.
+   */
+  private async notify(signal: AlertSignalDocument, text: string, known?: AlertSettingDocument | null): Promise<void> {
     const row = known ?? await this.settings.findById(signal.settingId).exec();
-    const chat = row?.telegramChatId || (await this.channels.findOne({ ownerId: signal.ownerId }).lean().exec())?.telegramChatId || '';
+    const chat = signal.paidChatId || row?.telegramChatId
+      || (await this.channels.findOne({ ownerId: signal.ownerId }).lean().exec())?.telegramChatId || '';
+    const id = chat ? await this.sender.post(chat, text, signal.paidChatId === chat ? signal.paidMessageId || undefined : undefined) : null;
+    if (id !== null && signal.paidMessageId === undefined) {
+      await this.signals.updateOne({ _id: signal._id, paidMessageId: { $exists: false } }, { $set: { paidChatId: chat, paidMessageId: id } }).exec();
+    }
     const problem = !chat ? 'Add a Telegram chat ID to receive these alerts.'
-      : await this.sender.send(chat, text) ? '' : 'The last Telegram message could not be sent. Check the chat ID and that the bot is in the chat.';
+      : id !== null ? '' : 'The last Telegram message could not be sent. Check the chat ID and that the bot is in the chat.';
     if (row && row.lastError !== problem) await this.settings.updateOne({ _id: row._id }, { $set: { lastError: problem } }).exec();
   }
 }
@@ -268,6 +336,12 @@ export function messageTarget1(entry: number, stop: number, target: number): num
   const oneToOne = 2 * entry - stop;
   const level = Math.abs(oneToOne - entry) < Math.abs(target - entry) ? oneToOne : (entry + target) / 2;
   return Math.round(level * 20) / 20;
+}
+
+/** An open signal whose free group still waits for the entry, a rise or the target. */
+function followsFree(signal: AlertSignal): boolean {
+  return signal.status === 'OPEN' && Boolean(signal.freeChatId) && !signal.freeDone && Boolean(signal.optionKey)
+    && signal.premiumEntry !== undefined && signal.premiumTarget !== undefined;
 }
 
 /** The message-only TP1 was reached now (and not before). */

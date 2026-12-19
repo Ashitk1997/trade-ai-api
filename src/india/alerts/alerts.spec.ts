@@ -55,7 +55,8 @@ describe('India Index Strategies alerts', () => {
   let service: AlertsService;
 
   /** `text` is what Telegram shows (tags removed), `html` what was sent. */
-  const sent: Array<{ chat: string; text: string; html: string }> = [];
+  const sent: Array<{ chat: string; text: string; html: string; id: number; replyTo?: number }> = [];
+  let nextId = 1;
   const shown = (html: string) => html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
   const market = {
     bars: [] as Bar[], spot: undefined as number | undefined, premium: undefined as number | undefined,
@@ -87,9 +88,10 @@ describe('India Index Strategies alerts', () => {
       photos.push({ chat, caption, size: png.length });
       return true;
     },
-    send: async (chat: string, html: string) => {
-      sent.push({ chat, text: shown(html), html });
-      return market.sendOk;
+    post: async (chat: string, html: string, replyTo?: number) => {
+      const id = nextId++;
+      sent.push({ chat, text: shown(html), html, id, ...(replyTo ? { replyTo } : {}) });
+      return market.sendOk ? id : null;
     },
   };
 
@@ -141,9 +143,14 @@ describe('India Index Strategies alerts', () => {
     await engine.tick(ist('10:00:06'));
     expect(sent).toHaveLength(1);
     expect(sent[0].chat).toBe('-100123');
-    expect(sent[0].text.startsWith('⏳ SETUP READY  ·  #AT\n')).toBe(true);
-    expect(sent[0].text).toContain('🟢 NIFTY 100 CE\nBUY when NIFTY breaks above 101\n');
-    expect(sent[0].html).toContain('<b>⏳ SETUP READY</b>');
+    // The signal card: index levels, as the option is bought only at the entry.
+    expect(sent[0].text.split('\n').slice(0, 11)).toEqual([
+      '🇮🇳 INDEX OPTION SIGNAL', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE  BUY', 'NIFTY above 101', '',
+      '🎯 TP1   NIFTY 105   (1:0.7)', '🎯 TP2   NIFTY 110   (1:1.5)', '', '🛑 SL     NIFTY 95', '',
+    ]);
+    expect(sent[0].text).toContain('📦 Qty    2 lots\n');
+    expect(sent[0].text).toContain('Waiting for entry');
+    expect(sent[0].replyTo).toBeUndefined();
     expect((await settings.findById(row._id))!.lastBarTime).toBe(ist('09:55'));
 
     market.spot = 100;
@@ -164,8 +171,10 @@ describe('India Index Strategies alerts', () => {
     expect(open.premiumTarget1!).toBeGreaterThan(3);
     expect(open.premiumTarget!).toBeGreaterThan(open.premiumTarget1!);
     const rs = (value: number) => `₹${Math.round(value)}`;
+    // ACTIVE: a reply to the signal card, with the option's premiums.
+    expect(sent[1].replyTo).toBe(sent[0].id);
     expect(sent[1].text.split('\n').slice(0, 9)).toEqual([
-      '🇮🇳 INDEX OPTION SIGNAL', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE  BUY ₹3', '',
+      '✅ ACTIVE  ·  #AT', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE  BUY ₹3', '',
       `🎯 TP1   ${rs(open.premiumTarget1!)}   (1:0.7)`, `🎯 TP2   ${rs(open.premiumTarget!)}   (1:1.5)`, '', `🛑 SL     ${rs(open.premiumStop!)}`,
     ]);
     expect(sent[1].text).toContain('📅 22 Dec expiry  ·  🕐 10:02 AM IST');
@@ -189,6 +198,99 @@ describe('India Index Strategies alerts', () => {
     expect(sent[3].text).toContain('₹3 → ₹11');
     const both = (Math.round(open.premiumTarget1!) + 11) / 2 - 3;
     expect(sent[3].text).toContain(`✅ +${Math.round(both)} points  (both halves)`);
+    expect(sent.slice(1).every((one) => one.replyTo === sent[0].id)).toBe(true);
+    expect(closed!.freeChatId).toBeUndefined();
+  });
+
+  describe('free group', () => {
+    const FREE = '-100777';
+    /** An open signal bought at ₹120 with the target at ₹140; the index stays between its stop and target. */
+    const openSignal = (extra: Partial<AlertSignal> = {}) => signals.create({
+      ownerId: 'u1', settingId: String(new mongoose.Types.ObjectId()), strategyId: TEST_STRATEGY.id, underlying: 'NIFTY',
+      timeframe: 5, side: 'BUY', tradingDay: '2026-12-16', barTime: 1, status: 'OPEN', entryType: 'STOP', spotEntry: 101, spotStop: 95, spotTarget: 110,
+      target1Done: false, exitRequested: false, spotAtEntry: 101, entryAt: new Date(ist('10:00') * 1000), strike: 100,
+      optionType: 'CE', expiry: '2026-12-22', optionKey: 'NSE_FO|58626', lots: 1, lotSize: 75,
+      premiumEntry: 120, premiumStop: 110, premiumTarget1: 130, premiumTarget: 140, freeChatId: FREE, ...extra,
+    });
+
+    it('sends the entry without SL or targets at +5, every ₹5 after it (each one), then the target, as replies', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: FREE, premiumLink: 'https://t.me/+premium' });
+      await openSignal();
+      market.spot = 102;
+      market.premium = 124;
+      await engine.tick(ist('10:05'));
+      expect(sent).toHaveLength(0);
+
+      market.premium = 125.5;
+      await engine.tick(ist('10:06'));
+      expect(sent.map((one) => one.chat)).toEqual([FREE, FREE]);
+      const [entry, first] = sent;
+      expect(entry.text).toContain('🟢 #AT  NIFTY 100 CE  BUY ₹120');
+      expect(entry.text).toContain('📦 Qty    1 lot  (75 qty)');
+      expect(entry.text).not.toMatch(/TP1|TP2|🛑|₹140|₹110/);
+      expect(entry.html).toContain('<a href="https://t.me/+premium"><b>Join premium</b></a>');
+      expect(entry.html.endsWith(ALERT_DISCLAIMER)).toBe(true);
+      expect(first.replyTo).toBe(entry.id);
+      expect(first.text.split('\n')[0]).toBe('🚀 ₹125 ++  ·  #AT');
+      expect(first.text).toContain('Not SEBI registered');
+
+      await engine.tick(ist('10:06:01'));
+      expect(sent).toHaveLength(2);
+      // A jump from ₹125 to ₹137: ₹130 and ₹135, each.
+      market.premium = 137;
+      await engine.tick(ist('10:07'));
+      expect(sent.slice(2).map((one) => one.text.split('\n')[0])).toEqual(['🚀 ₹130 ++  ·  #AT', '🚀 ₹135 ++  ·  #AT']);
+      // At the target: no "₹140 ++", only the target.
+      market.premium = 141;
+      await engine.tick(ist('10:08'));
+      expect(sent).toHaveLength(5);
+      expect(sent[4].text).toContain('🎯 TARGET DONE ₹140  ·  #AT');
+      expect(sent[4].text).toContain('₹120 → ₹140   ✅ +20 points');
+      expect(sent.slice(1).every((one) => one.replyTo === entry.id)).toBe(true);
+      market.premium = 150;
+      await engine.tick(ist('10:09'));
+      expect(sent).toHaveLength(5);
+      expect(await signals.findOne().lean()).toMatchObject({ freeStep: 3, freeDone: true, freeMessageId: entry.id });
+    });
+
+    it('sends nothing to the free group when the premium never gets +5, and the target when the index reaches it', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: FREE });
+      await openSignal();
+      market.spot = 102;
+      market.premium = 122;
+      await engine.tick(ist('10:05'));
+      market.spot = 94;
+      market.premium = 105;
+      await engine.tick(ist('10:06'));
+      // Only the paid group hears about the stop loss.
+      expect(sent.map((one) => one.chat)).toEqual(['-100123']);
+
+      await signals.deleteMany({});
+      sent.length = 0;
+      await openSignal({ barTime: 2 });
+      market.spot = 102;
+      market.premium = 126;
+      await engine.tick(ist('10:07'));
+      market.spot = 110.5;
+      market.premium = 138;
+      await engine.tick(ist('10:08'));
+      expect(sent.filter((one) => one.chat === FREE).map((one) => one.text.split('\n')[0])).toEqual([
+        '🇮🇳 INDEX OPTION SIGNAL', '🚀 ₹125 ++  ·  #AT', '🎯 TARGET DONE ₹138  ·  #AT',
+      ]);
+    });
+
+    it('takes the free group at the entry unless the alert has it switched off', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: FREE });
+      const on = await addSetting();
+      const off = await addSetting({ underlying: 'BANKNIFTY', sendFree: false });
+      market.bars = [bar('09:55', 102)];
+      await engine.tick(ist('10:00:05'));
+      market.spot = 101.5;
+      market.premium = 3;
+      await engine.tick(ist('10:01'));
+      expect((await signals.findOne({ settingId: String(on._id) }).lean())!.freeChatId).toBe(FREE);
+      expect((await signals.findOne({ settingId: String(off._id) }).lean())!.freeChatId).toBeUndefined();
+    });
   });
 
   it('a strategy without its own TP1 gets one in the message, with a TP1 HIT alert and no change to the stop', async () => {
@@ -353,8 +455,19 @@ describe('India Index Strategies alerts', () => {
         expect(message.html.endsWith(ALERT_DISCLAIMER)).toBe(true);
       }
       expect(sent.map((m) => m.text.split('\n')[2]).map((line) => line.replace(/^\S+ /, '').replace(/  ·  #\w+$/, '')))
-        .toEqual(['SETUP READY', 'INDEX OPTION SIGNAL', 'TP1 HIT', 'TP2 HIT', 'SETUP CANCELLED']);
+        .toEqual(['INDEX OPTION SIGNAL', 'ACTIVE', 'TP1 HIT', 'TP2 HIT', 'SETUP CANCELLED']);
+      // The card first, the next three reply to it; the cancelled one is a card of its own.
+      expect(sent.map((m) => m.replyTo)).toEqual([undefined, sent[0].id, sent[0].id, sent[0].id, undefined]);
     }
+    // With a free group: its samples go there too, without SL or targets.
+    await channels.updateOne({ ownerId: 'u1' }, { freeChatId: '-100777' });
+    sent.length = 0;
+    expect(await service.test('u1', { strategyId: TEST_STRATEGY.id })).toEqual({ ok: true, sent: 9 });
+    const free = sent.filter((m) => m.chat === '-100777');
+    expect(free.map((m) => m.text.split('\n')[2].split('  ·  ')[0])).toEqual([
+      '🇮🇳 INDEX OPTION SIGNAL', '🚀 ₹125 ++', '🚀 ₹130 ++', '🎯 TARGET DONE ₹140',
+    ].map((line, i) => (i === 3 ? free[3].text.split('\n')[2].split('  ·  ')[0] : line)));
+    expect(free[0].text).not.toContain('TP1');
     sent.length = 0;
     await service.test('u1', {});
     expect(sent).toHaveLength(1);

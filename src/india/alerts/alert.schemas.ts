@@ -10,6 +10,10 @@ export class AlertChannel {
   /** IST day (YYYY-MM-DD) whose daily report was sent, so it goes once. */
   @Prop({ default: '' }) reportDay!: string;
   @Prop({ default: '' }) reportError!: string;
+  /** Free group: only the entry, once the premium is FREE_STEP above it, then "₹125 ++" replies up to the target. */
+  @Prop({ default: '' }) freeChatId!: string;
+  /** Premium group join link, shown in free group messages. */
+  @Prop({ default: '' }) premiumLink!: string;
 }
 export const AlertChannelSchema = SchemaFactory.createForClass(AlertChannel);
 AlertChannelSchema.index({ ownerId: 1 }, { unique: true });
@@ -25,6 +29,8 @@ export class AlertSetting {
   /** Shown in the entry message (lots and quantity); alerts never trade. */
   @Prop({ default: 1 }) lots!: number;
   @Prop({ default: true }) enabled!: boolean;
+  /** Its entries also go to the free group (when one is set). */
+  @Prop({ default: true }) sendFree!: boolean;
   /** Empty: the user's default chat. */
   @Prop({ default: '' }) telegramChatId!: string;
   /** Start of the newest candle already checked, so a candle is never evaluated twice. */
@@ -91,6 +97,15 @@ export class AlertSignal {
   @Prop({ type: String }) exitReason?: ExitReason;
   /** Index points for or against, both halves averaged when TP1 was reached. */
   @Prop() points?: number;
+  /** The first (signal) message in the paid group; later messages reply to it. */
+  @Prop() paidChatId?: string;
+  @Prop() paidMessageId?: number;
+  /** Free group of this signal, chosen at the entry; empty when its entries do not go there. */
+  @Prop() freeChatId?: string;
+  @Prop() freeMessageId?: number;
+  /** How many FREE_STEP rises above the entry premium were sent to the free group, and whether the target was. */
+  @Prop({ default: 0 }) freeStep!: number;
+  @Prop({ default: false }) freeDone!: boolean;
 }
 export const AlertSignalSchema = SchemaFactory.createForClass(AlertSignal);
 AlertSignalSchema.index({ settingId: 1, barTime: 1 }, { unique: true });

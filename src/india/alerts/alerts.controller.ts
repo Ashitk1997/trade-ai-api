@@ -34,7 +34,7 @@ export class AlertsController {
 
   @Put('channel')
   channel(@Req() req: AuthenticatedRequest, @Body() body: UpdateAlertChannelDto) {
-    return this.alerts.setChannel(req.user.id, body.telegramChatId);
+    return this.alerts.setChannel(req.user.id, body);
   }
 
   @Post('settings')

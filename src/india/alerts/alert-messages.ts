@@ -56,6 +56,48 @@ const footer = (s: AlertSignal, at?: Date) => [LINE, `${expiryText(s.expiry)}�
 const withDisclaimer = (lines: string[]) => [...lines, LINE, ALERT_DISCLAIMER].join('\n');
 
 const whole = (value: number) => Math.round(value);
+const qty = (s: AlertSignal) => (s.lots
+  ? ['', `📦 Qty    <b>${s.lots} lot${s.lots === 1 ? '' : 's'}</b>${s.lotSize ? `  <i>(${s.lots * s.lotSize} qty)</i>` : ''}`]
+  : []);
+
+/** Free group: a message for every rise of this many premium points above the entry. */
+export const FREE_STEP = 5;
+const SHORT_DISCLAIMER = `⚠️ <i>${escapeHtml('Not SEBI registered · Educational only · Not investment advice')}</i>`;
+const premiumLine = (link: string) => (link
+  ? `🔒 SL &amp; targets in our premium group\n👉 <a href="${escapeHtml(link)}"><b>Join premium</b></a>`
+  : '🔒 SL &amp; targets in our premium group');
+
+/**
+ * Free group messages: the entry only (no SL or targets), sent once the premium is FREE_STEP above it, then a reply for
+ * each further FREE_STEP ("₹125 ++") and one when the target is reached.
+ */
+export const freeText = {
+  entry: (s: AlertSignal, link: string) => withDisclaimer([
+    `<b>🇮🇳 INDEX OPTION SIGNAL</b>`,
+    LINE,
+    '',
+    `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY ${rs(s.premiumEntry ?? 0)}</b>`,
+    ...qty(s),
+    '',
+    premiumLine(link),
+    ...footer(s, s.entryAt),
+  ]),
+  rise: (s: AlertSignal, price: number) => [
+    `🚀 <b>${rs(price)} ++</b>  ·  <b>${tag(s)}</b>`,
+    `${contract(s)}  <i>${rs(s.premiumEntry ?? 0)} → ${rs(price)}</i>  <b>${signed(whole(price) - whole(s.premiumEntry ?? 0), 'pts')}</b>`,
+    SHORT_DISCLAIMER,
+  ].join('\n'),
+  target: (s: AlertSignal, price: number, link: string) => withDisclaimer([
+    `<b>🎯 TARGET DONE ${rs(price)}</b>  ·  <b>${tag(s)}</b>`,
+    LINE,
+    '',
+    `${dot(s)} <b>${contract(s)}</b>`,
+    `${rs(s.premiumEntry ?? 0)} → <b>${rs(price)}</b>   ✅ <b>${signed(whole(price) - whole(s.premiumEntry ?? 0), 'points')}</b>`,
+    '',
+    premiumLine(link),
+    ...footer(s),
+  ]),
+};
 
 /** Option points from the whole-rupee prices the messages show; with TP1 reached, half was booked there. */
 export function optionPoints(s: AlertSignal, exit: number): number | undefined {
@@ -100,19 +142,30 @@ function exitTitle(s: AlertSignal): { title: string; planned?: number } {
  * index levels. The strategy codes are in strategy.registry.ts.
  */
 export const alertText = {
-  setup: (s: AlertSignal) => withDisclaimer([
-    `<b>⏳ SETUP READY</b>  ·  <b>${tag(s)}</b>`,
-    LINE,
-    '',
-    `${dot(s)} <b>${contract(s)}</b>`,
-    `BUY when ${s.underlying} ${s.entryType === 'LIMIT' ? 'comes back to' : s.side === 'BUY' ? 'breaks above' : 'breaks below'} <b>${num(s.spotEntry)}</b>`,
-    '',
-    `🛑 Index SL  <b>${num(s.spotStop)}</b>`,
-    `🎯 Index target  <b>${num(s.spotTarget)}</b>`,
-    '',
-    strategyLine(s),
-    ...footer(s),
-  ]),
+  /** The signal card, sent when the setup is found: index levels, as the option is bought only at the entry. */
+  setup: (s: AlertSignal) => {
+    const tp1 = tp1Index(s);
+    const trigger = s.entryType === 'LIMIT' ? 'when it comes back to' : s.side === 'BUY' ? 'above' : 'below';
+    return withDisclaimer([
+      `<b>🇮🇳 INDEX OPTION SIGNAL</b>`,
+      LINE,
+      '',
+      `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY</b>`,
+      `<i>${s.underlying} ${trigger}</i> <b>${num(s.spotEntry)}</b>`,
+      '',
+      `🎯 TP1   <b>${index(s, tp1)}</b>   <i>(${ratio(s, tp1)})</i>`,
+      `🎯 TP2   <b>${index(s, s.spotTarget)}</b>   <i>(${ratio(s, s.spotTarget)})</i>`,
+      '',
+      `🛑 SL     <b>${index(s, s.spotStop)}</b>`,
+      ...qty(s),
+      '',
+      '⏳ <i>Waiting for entry. Premium levels come when it is ACTIVE.</i>',
+      '',
+      strategyLine(s),
+      ...footer(s),
+    ]);
+  },
+  /** A reply to the signal card when the index reaches the entry: the option's real premium and its levels. */
   entry: (s: AlertSignal) => {
     const tp1 = tp1Index(s);
     const levels = hasPremiums(s)
@@ -121,7 +174,7 @@ export const alertText = {
         buy: `at ${index(s, s.spotAtEntry ?? s.spotEntry)}`, tp1: index(s, tp1), tp2: index(s, s.spotTarget), sl: index(s, s.spotStop),
       };
     return withDisclaimer([
-      `<b>🇮🇳 INDEX OPTION SIGNAL</b>`,
+      `<b>✅ ACTIVE</b>  ·  <b>${tag(s)}</b>`,
       LINE,
       '',
       `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY ${levels.buy}</b>`,
@@ -130,7 +183,7 @@ export const alertText = {
       `🎯 TP2   <b>${levels.tp2}</b>   <i>(${ratio(s, s.spotTarget)})</i>`,
       '',
       `🛑 SL     <b>${levels.sl}</b>`,
-      ...(s.lots ? ['', `📦 Qty    <b>${s.lots} lot${s.lots === 1 ? '' : 's'}</b>${s.lotSize ? `  <i>(${s.lots * s.lotSize} qty)</i>` : ''}`] : []),
+      ...qty(s),
       '',
       strategyLine(s),
       ...footer(s, s.entryAt),
@@ -196,6 +249,33 @@ const SAMPLE_MARK = '🧪 <i>SAMPLE: a test of the message format, not a real si
  * target, and a cancelled setup. Each starts with SAMPLE_MARK.
  */
 export function sampleAlerts(strategyId: string, underlying: Underlying, timeframe: number, day: string, side: 'BUY' | 'SELL', halves: boolean): string[] {
+  const { base, open, closed } = sampleSignals(strategyId, underlying, timeframe, day, side, halves);
+  const messages = [
+    alertText.setup(base),
+    alertText.entry(open),
+    alertText.target1(halves ? { ...open, target1Done: true } : { ...open, alertTarget1Done: true }),
+    alertText.exit(closed),
+    alertText.cancelled({ ...base, status: 'CANCELLED', exitReason: 'INVALIDATED' }),
+  ];
+  return messages.map((text) => `${SAMPLE_MARK}\n\n${text}`);
+}
+
+/** The free group's messages for the same made-up signal: entry, two rises and the target. */
+export function sampleFreeAlerts(
+  strategyId: string, underlying: Underlying, timeframe: number, day: string, side: 'BUY' | 'SELL', halves: boolean, link: string,
+): string[] {
+  const { open } = sampleSignals(strategyId, underlying, timeframe, day, side, halves);
+  const entry = Math.round(open.premiumEntry!);
+  const messages = [
+    freeText.entry(open, link),
+    freeText.rise(open, entry + FREE_STEP),
+    freeText.rise(open, entry + 2 * FREE_STEP),
+    freeText.target(open, open.premiumTarget!, link),
+  ];
+  return messages.map((text) => `${SAMPLE_MARK.replace('SAMPLE', 'FREE GROUP SAMPLE')}\n\n${text}`);
+}
+
+function sampleSignals(strategyId: string, underlying: Underlying, timeframe: number, day: string, side: 'BUY' | 'SELL', halves: boolean) {
   const dir = side === 'BUY' ? 1 : -1;
   const spot = SAMPLE_SPOT[underlying];
   const risk = Math.round(spot * 0.001);
@@ -205,7 +285,7 @@ export function sampleAlerts(strategyId: string, underlying: Underlying, timefra
     ownerId: '', settingId: '', strategyId, underlying, timeframe, side, tradingDay: day, barTime: 0, status: 'WAITING',
     entryType: 'STOP', spotEntry: entry, spotStop: entry - dir * risk, spotTarget: entry + dir * risk * 2,
     ...(halves ? { spotTarget1: entry + dir * risk } : { alertTarget1: entry + dir * risk }),
-    target1Done: false, alertTarget1Done: false, exitRequested: false, lots: halves ? 2 : 1,
+    target1Done: false, alertTarget1Done: false, exitRequested: false, lots: halves ? 2 : 1, freeStep: 0, freeDone: false,
   };
   const strikeNow = Math.round(entry / step) * step;
   const optionType = side === 'BUY' ? 'CE' : 'PE';
@@ -223,12 +303,5 @@ export function sampleAlerts(strategyId: string, underlying: Underlying, timefra
     ...open, status: 'CLOSED', exitReason: 'TARGET', target1Done: halves, spotAtExit: base.spotTarget,
     premiumAtExit: plan.target, points: halves ? risk * 1.5 : risk * 2,
   };
-  const messages = [
-    alertText.setup(base),
-    alertText.entry(open),
-    alertText.target1(halves ? { ...open, target1Done: true } : { ...open, alertTarget1Done: true }),
-    alertText.exit(closed),
-    alertText.cancelled({ ...base, status: 'CANCELLED', exitReason: 'INVALIDATED' }),
-  ];
-  return messages.map((text) => `${SAMPLE_MARK}\n\n${text}`);
+  return { base, open, closed };
 }

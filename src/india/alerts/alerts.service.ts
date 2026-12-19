@@ -8,10 +8,10 @@ import { findStrategy, STRATEGIES, strategyCode } from '../strategy/strategy.reg
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AlertAccessService } from './alert-access.service';
 import { istClock } from '../market/session';
-import { alertText, sampleAlerts } from './alert-messages';
+import { alertText, sampleAlerts, sampleFreeAlerts } from './alert-messages';
 import { AlertSender } from './alert-sender.service';
 import { AlertChannel, AlertSetting, AlertSignal } from './alert.schemas';
-import { CreateAlertSettingDto, TestAlertDto, UpdateAlertSettingDto } from './alerts.dto';
+import { CreateAlertSettingDto, TestAlertDto, UpdateAlertChannelDto, UpdateAlertSettingDto } from './alerts.dto';
 
 /** The India Index Strategies page: which strategy, index and timeframe send Telegram alerts, and where to. */
 @Injectable()
@@ -47,6 +47,7 @@ export class AlertsService {
       telegramConfigured: this.sender.configured(),
       channel: {
         telegramChatId: channel?.telegramChatId ?? '', reportDay: channel?.reportDay ?? '', reportError: channel?.reportError ?? '',
+        freeChatId: channel?.freeChatId ?? '', premiumLink: channel?.premiumLink ?? '',
       },
       options: {
         strategies: STRATEGIES.map((strategy) => ({
@@ -58,7 +59,7 @@ export class AlertsService {
       },
       settings: rows.map((row) => ({
         id: String(row._id), strategyId: row.strategyId, strategyName: findStrategy(row.strategyId)?.name ?? row.strategyId,
-        underlying: row.underlying, timeframe: row.timeframe, slBufferPoints: row.slBufferPoints, lots: row.lots ?? 1, enabled: row.enabled,
+        underlying: row.underlying, timeframe: row.timeframe, slBufferPoints: row.slBufferPoints, lots: row.lots ?? 1, enabled: row.enabled, sendFree: row.sendFree !== false,
         telegramChatId: row.telegramChatId ?? '', lastError: row.lastError ?? '',
         stats: stats.get(String(row._id)) ?? { closed: 0, wins: 0, points: 0 },
       })),
@@ -74,9 +75,14 @@ export class AlertsService {
     };
   }
 
-  async setChannel(ownerId: string, telegramChatId: string) {
-    await this.channels.updateOne({ ownerId }, { $set: { telegramChatId: telegramChatId.trim() } }, { upsert: true }).exec();
-    return { telegramChatId: telegramChatId.trim() };
+  /** Only the fields sent change. */
+  async setChannel(ownerId: string, body: UpdateAlertChannelDto) {
+    const set: Partial<AlertChannel> = {};
+    if (body.telegramChatId !== undefined) set.telegramChatId = body.telegramChatId.trim();
+    if (body.freeChatId !== undefined) set.freeChatId = body.freeChatId.trim();
+    if (body.premiumLink !== undefined) set.premiumLink = body.premiumLink.trim();
+    await this.channels.updateOne({ ownerId }, { $set: set }, { upsert: true }).exec();
+    return set;
   }
 
   async create(ownerId: string, body: CreateAlertSettingDto) {
@@ -91,6 +97,7 @@ export class AlertsService {
       const row = await this.settings.create({
         ownerId, strategyId: body.strategyId, underlying: body.underlying, timeframe: body.timeframe,
         slBufferPoints: body.slBufferPoints, lots, telegramChatId: body.telegramChatId?.trim() ?? '', enabled: true,
+        sendFree: body.sendFree ?? true,
         // The candle that is already closed was not watched: start with the next one.
         lastBarTime: Math.floor(Date.now() / 1000),
       });
@@ -109,6 +116,7 @@ export class AlertsService {
     const set: Partial<AlertSetting> = {};
     if (body.enabled !== undefined) set.enabled = body.enabled;
     if (body.slBufferPoints !== undefined) set.slBufferPoints = body.slBufferPoints;
+    if (body.sendFree !== undefined) set.sendFree = body.sendFree;
     if (body.lots !== undefined) {
       if (findStrategy(row.strategyId)?.evenLots && body.lots % 2 !== 0) {
         throw new BadRequestException('This strategy sells half at TP1, so use 2, 4, 6… lots.');
@@ -137,27 +145,43 @@ export class AlertsService {
 
   async test(ownerId: string, body: TestAlertDto) {
     if (!this.sender.configured()) throw new BadRequestException('Telegram is not set up on the server yet.');
-    const chat = body.telegramChatId?.trim() || (await this.channels.findOne({ ownerId }).lean().exec())?.telegramChatId || '';
+    const channel = await this.channels.findOne({ ownerId }).lean().exec();
+    const chat = body.telegramChatId?.trim() || channel?.telegramChatId || '';
     if (!chat) throw new BadRequestException('Enter a Telegram chat ID first.');
     const strategy = body.strategyId ? findStrategy(body.strategyId) : undefined;
-    const messages = strategy
-      ? sampleAlerts(
-        strategy.id,
-        (body.underlying ?? UNDERLYINGS[0]) as Underlying,
-        body.timeframe ?? strategy.timeframes?.[0] ?? 5,
-        istClock(Date.now() / 1000).day,
-        strategy.side === 'SELL' ? 'SELL' : 'BUY',
-        Boolean(strategy.evenLots),
-      )
-      : [alertText.test()];
-    for (const [index, text] of messages.entries()) {
-      // Telegram allows about one message a second in a group.
-      if (index > 0) await new Promise((resolve) => setTimeout(resolve, this.sampleGapMs));
-      if (!(await this.sender.send(chat, text))) {
-        throw new BadRequestException('Telegram did not accept the message. Check the chat ID and that the bot was added to the chat.');
-      }
+    if (!strategy) {
+      await this.sendThread(chat, [alertText.test()]);
+      return { ok: true, sent: 1 };
     }
-    return { ok: true, sent: messages.length };
+    const args = [
+      strategy.id, (body.underlying ?? UNDERLYINGS[0]) as Underlying, body.timeframe ?? strategy.timeframes?.[0] ?? 5,
+      istClock(Date.now() / 1000).day, strategy.side === 'SELL' ? 'SELL' : 'BUY', Boolean(strategy.evenLots),
+    ] as const;
+    // As in a real signal: the card first, then the replies to it. The cancelled sample is a card of its own.
+    const paid = sampleAlerts(...args);
+    await this.sendThread(chat, paid.slice(0, -1));
+    await this.sendThread(chat, paid.slice(-1));
+    let sent = paid.length;
+    const freeChat = channel?.freeChatId ?? '';
+    if (freeChat) {
+      const free = sampleFreeAlerts(...args, channel?.premiumLink ?? '');
+      await this.sendThread(freeChat, free, 'free group');
+      sent += free.length;
+    }
+    return { ok: true, sent };
+  }
+
+  /** The first message, then the others as replies to it; about one a second, as Telegram allows in a group. */
+  private async sendThread(chat: string, messages: string[], which = 'chat') {
+    let first: number | undefined;
+    for (const [index, text] of messages.entries()) {
+      await new Promise((resolve) => setTimeout(resolve, this.sampleGapMs));
+      const id = await this.sender.post(chat, text, first);
+      if (id === null) {
+        throw new BadRequestException(`Telegram did not accept the message in the ${which}. Check the chat ID and that the bot was added to it.`);
+      }
+      if (index === 0) first = id || undefined;
+    }
   }
 
   /** A field so tests can make it 0. */

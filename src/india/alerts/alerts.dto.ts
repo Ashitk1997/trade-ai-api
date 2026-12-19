@@ -8,7 +8,13 @@ const CHAT_ID = /^$|^-?\d{1,20}$|^@[A-Za-z0-9_]{4,64}$/;
 const CHAT_MESSAGE = 'Enter a Telegram chat ID (a number such as -1001234567890) or an @channel name.';
 
 export class UpdateAlertChannelDto {
-  @IsString() @MaxLength(80) @Matches(CHAT_ID, { message: CHAT_MESSAGE }) telegramChatId!: string;
+  @IsOptional() @IsString() @MaxLength(80) @Matches(CHAT_ID, { message: CHAT_MESSAGE }) telegramChatId?: string;
+  /** Free group: entries only, without SL or targets. Empty switches it off. */
+  @IsOptional() @IsString() @MaxLength(80) @Matches(CHAT_ID, { message: CHAT_MESSAGE }) freeChatId?: string;
+  /** Join link of the premium group, shown in the free group. Empty: no link. */
+  @IsOptional() @IsString() @MaxLength(200)
+  @Matches(/^$|^https:\/\/[^\s"<>]+$/, { message: 'Enter a link that starts with https://, such as https://t.me/+abc.' })
+  premiumLink?: string;
 }
 
 export class CreateAlertSettingDto {
@@ -18,9 +24,12 @@ export class CreateAlertSettingDto {
   @IsNumber() @Min(0) @Max(1000) slBufferPoints!: number;
   @IsOptional() @IsInt() @Min(1) @Max(1000) lots?: number;
   @IsOptional() @IsString() @MaxLength(80) @Matches(CHAT_ID, { message: CHAT_MESSAGE }) telegramChatId?: string;
+  /** Also send its entries to the free group. Default true. */
+  @IsOptional() @IsBoolean() sendFree?: boolean;
 }
 
 export class UpdateAlertSettingDto {
+  @IsOptional() @IsBoolean() sendFree?: boolean;
   @IsOptional() @IsBoolean() enabled?: boolean;
   @IsOptional() @IsNumber() @Min(0) @Max(1000) slBufferPoints?: number;
   @IsOptional() @IsInt() @Min(1) @Max(1000) lots?: number;
