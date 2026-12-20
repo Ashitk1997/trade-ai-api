@@ -86,7 +86,7 @@ Still to be checked with a real Dhan login: that BANKNIFTY and SENSEX history ex
 
 ## India Index Strategies (Telegram alerts)
 
-Page `/india-strategies` (web and app). Telegram alerts of the same strategies, alert-only: no order, no broker account, independent of auto trade. Code: `src/india/alerts/`.
+Page `/indian/strategies` (web; the India Index Strategies screen in the app). Telegram alerts of the same strategies, alert-only: no order, no broker account, independent of auto trade. Code: `src/india/alerts/`.
 
 - A user adds one row per strategy + index + timeframe, with an SL buffer. Messages go to the row's chat ID, else to the user's default chat ID (`alert_channels`). Sent with the server bot (`TELEGRAM_BOT_TOKEN`) as HTML cards (`alert-messages.ts`), each with the disclaimer.
 - Paid group: the signal card (index levels) when the setup is found; when the index reaches the entry, a `✅ ACTIVE` reply to it with the option's premiums (entry, TP1, TP2, SL); TP1, exit and cancel messages also reply to the card (`paidMessageId`).

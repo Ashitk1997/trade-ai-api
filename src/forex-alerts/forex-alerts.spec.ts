@@ -1,0 +1,313 @@
+import 'reflect-metadata';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import mongoose, { Connection, Model } from 'mongoose';
+import { ConfigService } from '@nestjs/config';
+import { AutoTradeSession, AutoTradeSessionSchema } from '../auto-trade/auto-trade.schema';
+import { BrokerAccount, BrokerAccountSchema } from '../brokers/broker-account.schema';
+import { BrokerAccountService } from '../brokers/broker-account.service';
+import {
+  CandlestickStrategyConfigRecord, CandlestickStrategyConfigSchema,
+} from '../candlestick-strategies/schemas/candlestick-strategy-config.schema';
+import { ALERT_DISCLAIMER } from '../india/alerts/alert-messages';
+import { AlertSender } from '../india/alerts/alert-sender.service';
+import { LiveSignalEvaluation } from '../strategies/strategy.types';
+import { ForexAlertAccess } from './forex-alert-access.service';
+import { ForexAlertEngineService } from './forex-alert-engine.service';
+import { buildForexReport } from './forex-alert-report';
+import { decideWaiting, isMarketOpen, planFromEvaluation } from './forex-alert-rules';
+import { forexAlertStrategies } from './forex-alert-strategies';
+import {
+  ForexAlertChannel, ForexAlertChannelSchema, ForexAlertSetting, ForexAlertSettingSchema, ForexAlertSignal, ForexAlertSignalSchema,
+} from './forex-alert.schemas';
+import { ForexAlertsService } from './forex-alerts.service';
+import { ForexMarketService } from './forex-market.service';
+
+jest.setTimeout(120_000);
+
+// Wednesday 2026-12-16, UTC
+const utc = (time: string, day = '2026-12-16') => Date.parse(`${day}T${time}Z`) / 1000;
+
+describe('Forex Strategies alerts', () => {
+  let mongo: MongoMemoryServer;
+  let connection: Connection;
+  let channels: Model<ForexAlertChannel>;
+  let settings: Model<ForexAlertSetting>;
+  let signals: Model<ForexAlertSignal>;
+  let candlestickConfigs: Model<CandlestickStrategyConfigRecord>;
+  let accounts: Model<BrokerAccount>;
+  let autoTrade: Model<AutoTradeSession>;
+  let engine: ForexAlertEngineService;
+  let service: ForexAlertsService;
+
+  const sent: Array<{ chat: string; text: string; html: string; id: number; replyTo?: number }> = [];
+  let nextId = 1;
+  const shown = (html: string) => html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const market = { tick: { bid: 2650, ask: 2650.2 }, bars: [{ time: 100 }, { time: 200 }, { time: 300 }], evaluation: { signal: 'HOLD' } as LiveSignalEvaluation };
+  const marketService = {
+    ownerAccount: async () => ({ platform: 'MT5', terminalId: 't1' }),
+    bars: async () => market.bars,
+    tick: async () => market.tick,
+  };
+  const sender = {
+    configured: () => true,
+    post: async (chat: string, html: string, replyTo?: number) => {
+      const id = nextId++;
+      sent.push({ chat, text: shown(html), html, id, ...(replyTo ? { replyTo } : {}) });
+      return id;
+    },
+    sendPhoto: async () => true,
+  };
+  const access = { check: async () => true, assertAllowed: async () => undefined };
+  const orders: unknown[] = [];
+  const brokerAccounts = { placeOrder: async (...args: unknown[]) => { orders.push(args); return { execution: { order: 777 } }; } };
+  const config = { get: () => '' };
+
+  beforeAll(async () => {
+    mongo = await MongoMemoryServer.create();
+    connection = await mongoose.createConnection(mongo.getUri()).asPromise();
+    channels = connection.model(ForexAlertChannel.name, ForexAlertChannelSchema);
+    settings = connection.model(ForexAlertSetting.name, ForexAlertSettingSchema);
+    signals = connection.model(ForexAlertSignal.name, ForexAlertSignalSchema);
+    candlestickConfigs = connection.model(CandlestickStrategyConfigRecord.name, CandlestickStrategyConfigSchema);
+    accounts = connection.model(BrokerAccount.name, BrokerAccountSchema);
+    autoTrade = connection.model(AutoTradeSession.name, AutoTradeSessionSchema);
+    await Promise.all([channels.init(), settings.init(), signals.init()]);
+  });
+
+  afterAll(async () => {
+    await connection?.close();
+    await mongo?.stop();
+  });
+
+  beforeEach(async () => {
+    await Promise.all([channels.deleteMany({}), settings.deleteMany({}), signals.deleteMany({}), candlestickConfigs.deleteMany({}), autoTrade.deleteMany({})]);
+    sent.length = 0;
+    orders.length = 0;
+    market.tick = { bid: 2650, ask: 2650.2 };
+    market.evaluation = { signal: 'HOLD' };
+    engine = new ForexAlertEngineService(
+      channels, settings, signals, marketService as unknown as ForexMarketService, access as unknown as ForexAlertAccess,
+      sender as unknown as AlertSender, brokerAccounts as unknown as BrokerAccountService,
+    );
+    engine.evaluateLive = async () => ({ evaluation: market.evaluation });
+    service = new ForexAlertsService(
+      channels, settings, signals, candlestickConfigs, accounts, autoTrade, access as unknown as ForexAlertAccess, sender as unknown as AlertSender,
+      marketService as unknown as ForexMarketService, config as unknown as ConfigService,
+    );
+    service.sampleGapMs = 0;
+  });
+
+  const addSetting = (extra: Partial<ForexAlertSetting> = {}) => settings.create({
+    ownerId: 'u1', strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 240, enabled: true, telegramChatId: '', lastBarTime: 100, ...extra,
+  });
+  const first = (index: number) => sent[index].text.split('\n')[0];
+
+  it('engine: one ACTIVE card, free group steps of $2 up to the target, TP1 and TP2 as replies; no lots', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: '-100777', premiumLink: 'https://t.me/+vip' });
+    await addSetting({ lots: 0.5 });
+    market.evaluation = { signal: 'BUY', stopLoss: 2645, takeProfit1: 2655, takeProfit2: 2660, alertKey: 'gs:1' };
+
+    await engine.tick(utc('10:00:00'));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].chat).toBe('-100123');
+    expect(sent[0].text.split('\n').slice(0, 9)).toEqual([
+      '🌍 FOREX SIGNAL  ·  ✅ ACTIVE', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #GS  XAUUSD  BUY 2650.20', '',
+      '🎯 TP1   2655.00   (1:0.9)', '🎯 TP2   2660.00   (1:1.9)', '', '🛑 SL     2645.00',
+    ]);
+    expect(sent[0].text.toLowerCase()).not.toContain('lot');
+    expect(sent[0].html.endsWith(ALERT_DISCLAIMER)).toBe(true);
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'OPEN', entryType: 'MARKET', freeChatId: '-100777', key: 'gs:1' });
+
+    // The same setup on the next pass: not again.
+    await engine.tick(utc('10:00:30'));
+    expect(sent).toHaveLength(1);
+
+    market.tick = { bid: 2652.1, ask: 2652.3 };
+    await engine.tick(utc('10:01:00'));
+    expect(sent).toHaveLength(1);
+
+    market.tick = { bid: 2652.3, ask: 2652.5 };
+    await engine.tick(utc('10:02:00'));
+    expect(sent.slice(1).map((one) => one.chat)).toEqual(['-100777', '-100777']);
+    expect(sent[1].text).toContain('🟢 #GS  XAUUSD  BUY 2650.20');
+    expect(sent[1].text).not.toMatch(/TP1|TP2|🛑|2645|2660/);
+    expect(sent[1].html).toContain('<a href="https://t.me/+vip"><b>Join premium</b></a>');
+    expect(first(2)).toBe('🚀 2652.20 ++  ·  #GS');
+    expect(sent[2].replyTo).toBe(sent[1].id);
+
+    // A jump: 2654.20 and 2656.20 each, then TP1 to the paid group.
+    market.tick = { bid: 2656.5, ask: 2656.7 };
+    await engine.tick(utc('10:03:00'));
+    expect(sent.slice(3).map((one) => [one.chat, first(sent.indexOf(one))])).toEqual([
+      ['-100777', '🚀 2654.20 ++  ·  #GS'], ['-100777', '🚀 2656.20 ++  ·  #GS'], ['-100123', '🎯 TP1 HIT  ·  #GS'],
+    ]);
+    expect(sent[5].replyTo).toBe(sent[0].id);
+
+    market.tick = { bid: 2660.1, ask: 2660.3 };
+    await engine.tick(utc('10:04:00'));
+    expect(sent.slice(6).map((one) => [one.chat, first(sent.indexOf(one))])).toEqual([
+      ['-100777', '🚀 2658.20 ++  ·  #GS'], ['-100123', '🏆 TP2 HIT  ·  #GS'], ['-100777', '🎯 TARGET DONE 2660.00  ·  #GS'],
+    ]);
+    expect(sent[7].text).toContain('✅ +98 pips');
+    expect(sent[7].replyTo).toBe(sent[0].id);
+    expect(sent[8].replyTo).toBe(sent[1].id);
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET', pips: 98, freeStep: 4, freeDone: true });
+    // Engines never trade from here.
+    expect(orders).toHaveLength(0);
+  });
+
+  it('a new row starts with the next candle; HOLD sends nothing', async () => {
+    const row = await addSetting({ lastBarTime: 0 });
+    market.evaluation = { signal: 'BUY', stopLoss: 2645 };
+    await engine.tick(utc('10:00:00'));
+    expect(sent).toHaveLength(0);
+    expect((await settings.findById(row._id))!.lastBarTime).toBe(200);
+  });
+
+  it('waiting setup: ACTIVE replies to its card and the MT5 order goes; an old one expires', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    const account = new mongoose.Types.ObjectId().toString();
+    const row = await addSetting({ strategyId: 'BULLISH_ENGULFING', symbol: 'EURUSD', timeframe: 15, mt5AutoTrade: true, accountId: account, lots: 0.2 });
+    const base = {
+      ownerId: 'u1', settingId: String(row._id), strategyId: 'BULLISH_ENGULFING', symbol: 'EURUSD', timeframe: 15, side: 'BUY',
+      tradingDay: '2026-12-16', status: 'WAITING', entryType: 'STOP', entry: 1.085, stop: 1.083, target1: 1.087, target: 1.089,
+      pipSize: 0.0001, paidChatId: '-100123', paidMessageId: 42,
+    } as const;
+    await signals.create({ ...base, key: 'a' });
+    market.tick = { bid: 1.08508, ask: 1.0851 };
+    await engine.tick(utc('10:00:00'));
+    expect(first(0)).toBe('✅ ACTIVE  ·  #BUE');
+    expect(sent[0].replyTo).toBe(42);
+    expect(sent[0].text).toContain('🟢 #BUE  EURUSD  BUY 1.08500');
+    expect(orders).toEqual([['u1', account, expect.objectContaining({ symbol: 'EURUSD', side: 'BUY', volume: 0.2, stopLoss: 1.083, takeProfit: 1.089 })]]);
+    expect(await signals.findOne({ key: 'a' }).lean()).toMatchObject({ status: 'OPEN', mt5Ticket: 777 });
+
+    await signals.deleteMany({});
+    sent.length = 0;
+    await signals.create({ ...base, key: 'b', expiresAt: utc('09:00:00') });
+    market.tick = { bid: 1.0845, ask: 1.0846 };
+    await engine.tick(utc('10:30:00'));
+    expect(first(0)).toBe('❎ SETUP CANCELLED  ·  #BUE');
+    expect(sent[0].text).toContain('Entry not reached in time');
+  });
+
+  it('closes what is open at the Friday close', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    const row = await addSetting();
+    await signals.create({
+      ownerId: 'u1', settingId: String(row._id), strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 240, side: 'SELL', key: 'w',
+      tradingDay: '2026-12-18', status: 'OPEN', entryType: 'MARKET', entry: 2650, stop: 2655, target1: 2645, target: 2640, pipSize: 0.1,
+    });
+    market.tick = { bid: 2647.8, ask: 2648 };
+    await engine.tick(utc('21:00:00', '2026-12-18'));
+    expect(first(0)).toBe('⏰ CLOSED · WEEK END  ·  #GS');
+    expect(sent[0].text).toContain('✅ +20 pips');
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'CLOSED', exitReason: 'WEEK_END', exitPrice: 2648 });
+  });
+
+  it('moves the old candlestick alerts that were on, once, and switches them off', async () => {
+    const owner = new mongoose.Types.ObjectId();
+    await candlestickConfigs.create({ ownerId: owner, strategyId: 'HAMMER', enabled: true, symbol: 'XAUUSDm', timeframe: '1H', telegramChatId: '-1009', mt5AutoTradeEnabled: true, accountId: 'acc', mt5Volume: 0.05 });
+    await candlestickConfigs.create({ ownerId: owner, strategyId: 'MORNING_STAR', enabled: false, symbol: 'XAUUSD', timeframe: '15M' });
+    expect(await service.migrateCandlestick()).toBe(1);
+    expect(await service.migrateCandlestick()).toBe(0);
+    expect(await settings.find().lean()).toEqual([expect.objectContaining({
+      ownerId: String(owner), strategyId: 'HAMMER', symbol: 'XAUUSD', timeframe: 60, telegramChatId: '-1009', mt5AutoTrade: true, lots: 0.05, enabled: true,
+    })]);
+    expect(await candlestickConfigs.findOne({ strategyId: 'HAMMER' }).lean()).toMatchObject({ enabled: false, forexAlertsMigrated: true });
+  });
+
+  it('moves auto trade Telegram alerts (trade strategy and add-ons), once, and switches them off there', async () => {
+    const owner = new mongoose.Types.ObjectId();
+    await autoTrade.create({
+      ownerId: owner, accountId: new mongoose.Types.ObjectId(), enabled: true, symbol: 'XAUUSDm', volume: 0.01, strategyId: 'GOLD_SCALP',
+      timeframe: 240, telegramAlertsEnabled: true, telegramChatId: '-1007',
+      telegramWatchStrategies: [{ strategyId: 'EMA_CROSS', alertsEnabled: true }, { strategyId: 'SMC_GOLD_CHALLENGE', alertsEnabled: false }],
+    });
+    await autoTrade.create({
+      ownerId: owner, accountId: new mongoose.Types.ObjectId(), enabled: true, symbol: 'XAUUSD', volume: 0.01, strategyId: 'GOLD_SCALP', timeframe: 5,
+    });
+    expect(await service.migrateAutoTradeTelegram()).toBe(2);
+    expect(await service.migrateAutoTradeTelegram()).toBe(0);
+    const rows = await settings.find().sort({ strategyId: 1 }).lean();
+    expect(rows.map((row) => [row.strategyId, row.symbol, row.telegramChatId, row.enabled, row.mt5AutoTrade])).toEqual([
+      ['EMA_CROSS', 'XAUUSD', '-1007', true, false],
+      ['GOLD_SCALP', 'XAUUSD', '-1007', true, false],
+    ]);
+    const moved = await autoTrade.findOne({ telegramChatId: '-1007' }).lean();
+    expect(moved).toMatchObject({ enabled: true, telegramAlertsEnabled: false, forexAlertsMigrated: true });
+    expect(moved!.telegramWatchStrategies.every((watch) => watch.alertsEnabled === false)).toBe(true);
+  });
+
+  it('samples of every strategy: card first, replies after, the disclaimer, no lots; free samples too', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    for (const strategy of forexAlertStrategies()) {
+      sent.length = 0;
+      const expected = strategy.kind === 'candlestick' ? 5 : 4;
+      expect(await service.test('u1', { strategyId: strategy.id })).toEqual({ ok: true, sent: expected });
+      for (const message of sent) {
+        expect(message.text.startsWith('🧪 SAMPLE')).toBe(true);
+        expect(message.text).toContain(`#${strategy.code}`);
+        expect(message.text.toLowerCase()).not.toContain('lot');
+        expect(message.html.endsWith(ALERT_DISCLAIMER)).toBe(true);
+      }
+      expect(sent.slice(1, -1).every((m) => m.replyTo === sent[0].id)).toBe(true);
+    }
+    await channels.updateOne({ ownerId: 'u1' }, { freeChatId: '-100777' });
+    sent.length = 0;
+    expect(await service.test('u1', { strategyId: 'GOLD_SCALP' })).toEqual({ ok: true, sent: 8 });
+    expect(sent.filter((m) => m.chat === '-100777').map((m) => m.text.split('\n')[2].split('  ·  ')[0])).toEqual([
+      '🌍 FOREX SIGNAL', '🚀 2652.50 ++', '🚀 2654.50 ++', '🎯 TARGET DONE 2660.50',
+    ]);
+  });
+
+  it('settings: wrong timeframe or symbol refused, duplicate refused, MT5 only for candlestick', async () => {
+    await expect(service.create('u1', { strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 15 })).rejects.toThrow('candles only');
+    await expect(service.create('u1', { strategyId: 'GOLD_SCALP', symbol: 'EURUSD', timeframe: 240 })).rejects.toThrow('XAUUSD only');
+    const { id } = await service.create('u1', { strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 240, mt5AutoTrade: true });
+    expect(await settings.findById(id).lean()).toMatchObject({ mt5AutoTrade: false, sendFree: true, lastBarTime: 0 });
+    await expect(service.create('u1', { strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 240 })).rejects.toThrow('already has');
+    await expect(service.update('u1', id, { mt5AutoTrade: true })).rejects.toThrow('Auto trade page');
+    await service.create('u1', { strategyId: 'HAMMER', symbol: 'EURUSD', timeframe: 15 });
+    const overview = await service.overview('u1');
+    expect(overview.settings.map((row) => row.strategyId)).toEqual(['GOLD_SCALP', 'HAMMER']);
+    expect(overview.options.strategies.length).toBe(24);
+  });
+
+  it('daily report: pips of closed trades, open ones counted apart', () => {
+    const at = (time: string) => new Date(`2026-12-16T${time}+05:30`);
+    const row = (extra: Partial<ForexAlertSignal>) => ({
+      ownerId: 'u1', settingId: 's', strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 240, side: 'BUY', key: 'k', tradingDay: '2026-12-16',
+      status: 'CLOSED', entryType: 'MARKET', entry: 2650, stop: 2645, target1: 2655, target: 2660, target1Done: false, freeStep: 0, freeDone: false,
+      ...extra,
+    }) as ForexAlertSignal;
+    const report = buildForexReport('2026-12-16', [
+      row({ entryAt: at('12:00'), exitReason: 'TARGET', exitPrice: 2660, pips: 100, target1Done: true }),
+      row({ entryAt: at('10:00'), exitReason: 'STOP_LOSS', exitPrice: 2645, pips: -50 }),
+      row({ entryAt: at('14:00'), status: 'OPEN' }),
+      row({ status: 'CANCELLED', exitReason: 'INVALIDATED' }),
+    ]);
+    expect(report.rows.map((r) => [r.time, r.result, r.pips])).toEqual([
+      ['10:00 AM', 'SL', -50], ['12:00 PM', 'TP2 (TP1 ✓)', 100], ['2:00 PM', 'Open', undefined],
+    ]);
+    expect(report).toMatchObject({ trades: 3, wins: 1, pips: 50, open: 1, cancelled: 1 });
+  });
+
+  it('rules: market hours, plans and waiting', () => {
+    expect(isMarketOpen(utc('12:00:00', '2026-12-19'))).toBe(false);
+    expect(isMarketOpen(utc('21:30:00', '2026-12-20'))).toBe(false);
+    expect(isMarketOpen(utc('22:30:00', '2026-12-20'))).toBe(true);
+    expect(isMarketOpen(utc('20:50:00', '2026-12-18'))).toBe(false);
+    const tick = { bid: 2650, ask: 2650.2 };
+    expect(planFromEvaluation('XAUUSD', { signal: 'BUY', stopLoss: 2651 }, tick)).toBeNull();
+    expect(planFromEvaluation('XAUUSD', { signal: 'BUY', stopLoss: 2645.2 }, tick))
+      .toEqual({ side: 'BUY', entry: 2650.2, stop: 2645.2, target: 2660.2, target1: 2655.2, target1Own: false });
+    // A TP1 past the target is not used.
+    expect(planFromEvaluation('XAUUSD', { signal: 'SELL', stopLoss: 2655, takeProfit1: 2630, takeProfit: 2640 }, tick))
+      .toMatchObject({ entry: 2650, target: 2640, target1: 2645, target1Own: false });
+    const waiting = { side: 'SELL', entryType: 'STOP', entry: 2640, stop: 2648, target: 2620 } as ForexAlertSignal;
+    expect(decideWaiting(waiting, { bid: 2648, ask: 2648.2 }, utc('10:00:00'))).toBe('INVALIDATED');
+    expect(decideWaiting(waiting, { bid: 2639.9, ask: 2640.1 }, utc('10:00:00'))).toBe('ENTER');
+    expect(decideWaiting(waiting, { bid: 2645, ask: 2645.2 }, utc('10:00:00'))).toBe('WAIT');
+  });
+});

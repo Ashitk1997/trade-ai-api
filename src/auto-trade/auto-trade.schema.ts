@@ -328,6 +328,10 @@ export class AutoTradeSession {
   @Prop({ trim: true, maxlength: 32 })
   telegramChatId?: string;
 
+  /** Its Telegram alerts were moved to Forex Strategies (once) and switched off here. */
+  @Prop({ default: false })
+  forexAlertsMigrated?: boolean;
+
   @Prop({ trim: true, maxlength: 120 })
   lastTelegramAlertKey?: string;
 

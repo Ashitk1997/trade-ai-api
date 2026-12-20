@@ -83,6 +83,10 @@ export class CandlestickStrategyConfigRecord {
 
   @Prop({ default: 0.01 })
   mt5Volume!: number;
+
+  /** Moved to Forex Strategies alerts (forex_alert_settings) and switched off here, so it never alerts twice. */
+  @Prop({ default: false })
+  forexAlertsMigrated!: boolean;
 }
 
 export const CandlestickStrategyConfigSchema = SchemaFactory.createForClass(CandlestickStrategyConfigRecord);

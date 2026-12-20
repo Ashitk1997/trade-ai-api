@@ -30,16 +30,9 @@ import { ExecutionService } from '../execution/execution.service';
 import { StrategyAssignment } from '../strategies/strategy-assignment.schema';
 import { defaultAutoTradeTimeframe, isCandlestickCatalogStrategy, mergeStrategyParams } from '../strategies/strategy-catalog';
 import { isGoldScalpStrategyId } from '../strategies/gold-scalp-family.util';
-import { loadGoldScalpH1BarSet } from '../strategies/gold-scalping-h1.strategy';
-import { loadGoldScalpM5BarSet } from '../strategies/gold-scalping-m5.strategy';
-import { loadGoldScalpBarSet } from '../strategies/gold-scalping.strategy';
-import { loadMtfTrendBarSet, MTF_LIVE_MAX_M5_BARS } from '../strategies/mtf-trend-following.strategy';
-import { evaluateLiveSignal } from '../strategies/strategy-runner';
-import { loadPdFvgFibVpBarSet } from '../strategies/pd-fvg-fib-vp.strategy';
+import { evaluateStrategyLive } from '../strategies/live-strategy-evaluation';
 import { PD_SWEEP_FVG_LOGIC_VERSION } from '../liquidity-sweep-fvg/pd-limit-orders';
 import { runPdLimitCycle } from '../liquidity-sweep-fvg/pd-limit-order.runner';
-import { loadSweepBarSet } from '../strategies/liquidity-sweep.strategy';
-import { loadSmcBarSet } from '../strategies/smc/smc-gold.strategy';
 import { isSmcGoldStrategy } from '../strategies/smc/smc-strategy.util';
 import { isFxSpotSessionOpen, istCalendarDate } from '../strategies/strategy-ist-calendar.util';
 import { isPdFvgStrategyId, isStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, utcDayKey } from '../strategies/strategy.types';
@@ -148,7 +141,6 @@ import {
 import { NewsRiskFilterService } from '../news';
 import { readXauusdMrpcScalpConfig } from '../strategies/xauusd-mrpc-scalp/xauusd-mrpc-scalp.config';
 import {
-  evaluateXauusdMrpcScalpLive,
   diagnoseMrpcRobotRejection,
   evaluateXauusdMrpcScalpRobotFlat,
   loadXauusdMrpcScalpBarSet,
@@ -157,14 +149,11 @@ import {
 import type { XauusdMrpcScalpStructuredSignal } from '../strategies/xauusd-mrpc-scalp/xauusd-mrpc-scalp.types';
 import {
   evaluateMrpcSwingTelegramWatch,
-  evaluateXauusdMrpcSwingH4Live,
-  evaluateXauusdMrpcSwingLive,
 } from '../strategies/xauusd-mrpc-swing/xauusd-mrpc-swing.strategy';
 import {
   isXauusdMrpcStrategyId,
   isXauusdMrpcSwingStrategyId,
   mrpcSwingChartTimeframe,
-  mrpcSwingDisplayBars,
 } from '../strategies/xauusd-mrpc-family.util';
 import {
   createPyramidSetup,
@@ -186,6 +175,12 @@ import { CandlePatternService } from '../candle-pattern/candle-pattern.service';
 const MAX_ACTIVITY_LOG = 60;
 const TRADE_DONE_CODE = 10009;
 const TRADE_NO_CHANGES_CODE = 10025;
+
+/**
+ * Signal alerts of auto trade moved to Forex Strategies. Off unless AUTO_TRADE_TELEGRAM_ALERTS=true (a way back);
+ * read on each call because the .env is loaded after this file.
+ */
+const autoTradeTelegramAlerts = () => process.env.AUTO_TRADE_TELEGRAM_ALERTS === 'true';
 
 function isUnchangedStops(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -471,7 +466,13 @@ export class AutoTradeService {
       ...(input.trailBufferPoints !== undefined ? { trailBufferPoints: input.trailBufferPoints } : {}),
     }) as StrategyParams;
 
-    const addWatchId = input.telegramStrategyId ?? (formIsTelegramDraft || input.activateTelegramOnly ? input.strategyId : undefined);
+    if (input.activateTelegramOnly && !autoTradeTelegramAlerts()) {
+      throw new BadRequestException('Telegram alerts are on the Forex Strategies page now.');
+    }
+    // With alerts moved to Forex Strategies, another form strategy no longer becomes a Telegram add-on.
+    const addWatchId = autoTradeTelegramAlerts()
+      ? input.telegramStrategyId ?? (formIsTelegramDraft || input.activateTelegramOnly ? input.strategyId : undefined)
+      : undefined;
     const addWatchParams = addWatchId
       ? (mergeStrategyParams(addWatchId, {
         ...input.params,
@@ -574,6 +575,7 @@ export class AutoTradeService {
       enabled = previous.enabled;
       telegramAlertsEnabled = true;
     }
+    if (!autoTradeTelegramAlerts()) telegramAlertsEnabled = false;
     if (!input.activateTelegramOnly && !input.preserveRuntime && enabled && telegramAlertsEnabled) {
       telegramWatchStrategies = telegramWatchStrategies.filter((row) => row.strategyId !== tradeStrategyId);
     }
@@ -1128,7 +1130,8 @@ export class AutoTradeService {
   }
 
   private sessionHasTelegramLanes(session: AutoTradeDocument): boolean {
-    if (!this.telegram.isConfigured()) return false;
+    // Signal alerts moved to Forex Strategies: auto trade only trades now (and sends no daily report).
+    if (!autoTradeTelegramAlerts() || !this.telegram.isConfigured()) return false;
     const tradeId = session.strategyId ?? 'AI_MOMENTUM';
   if (session.telegramAlertsEnabled && this.telegram.supportsStrategy(tradeId)) return true;
     return this.activeTelegramWatches(session).some((row) => this.telegram.supportsStrategy(row.strategyId));
@@ -1147,208 +1150,19 @@ export class AutoTradeService {
   ): Promise<LiveSignalEvaluation> {
     const { strategyId, timeframe } = config;
     const params = mergeLiveStrategyParams(strategyId, session, config.params);
-
-    let bars: PriceBar[] | undefined;
-    let smcBars;
-    let sweepBars;
-    let emaBars: { m5: PriceBar[]; m15: PriceBar[] } | undefined;
-    let goldScalpBars;
-    let goldScalpH1Bars;
-    let goldScalpM5Bars;
-    if (isSmcGoldStrategy(strategyId)) {
-      smcBars = await loadSmcBarSet((tf, maxBars) => this.connections.priceHistory(
-        account.platform,
-        account.terminalId!,
-        { symbol: session.symbol, timeframe: tf, maxBars },
-      ));
-    } else if (strategyId === 'LIQUIDITY_SWEEP') {
-      const tf = timeframe;
-      sweepBars = await loadSweepBarSet((barTf, maxBars) => this.connections.priceHistory(
-        account.platform,
-        account.terminalId!,
-        { symbol: session.symbol, timeframe: barTf, maxBars },
-      ));
-      bars = await this.connections.priceHistory(account.platform, account.terminalId!, {
-        symbol: session.symbol,
-        timeframe: tf,
-        maxBars: 300,
-      });
-    } else if (strategyId === 'GOLD_SCALP_H1') {
-      goldScalpH1Bars = await loadGoldScalpH1BarSet((barTf, maxBars) => this.connections.priceHistory(
-        account.platform,
-        account.terminalId!,
-        { symbol: session.symbol, timeframe: barTf, maxBars },
-      ));
-      bars = goldScalpH1Bars.h1;
-    } else if (strategyId === 'GOLD_SCALP_M5') {
-      goldScalpM5Bars = await loadGoldScalpM5BarSet((barTf, maxBars) => this.connections.priceHistory(
-        account.platform,
-        account.terminalId!,
-        { symbol: session.symbol, timeframe: barTf, maxBars },
-      ));
-      bars = goldScalpM5Bars.m5;
-    } else if (isGoldScalpStrategyId(strategyId)) {
-      goldScalpBars = await loadGoldScalpBarSet((barTf, maxBars) => this.connections.priceHistory(
-        account.platform,
-        account.terminalId!,
-        { symbol: session.symbol, timeframe: barTf, maxBars },
-      ));
-      bars = goldScalpBars.h4;
-    } else if (strategyId === 'MTF_TREND_FOLLOWING') {
-      const mtfTrendBars = await loadMtfTrendBarSet(
-        (barTf, maxBars) => this.connections.priceHistory(
-          account.platform,
-          account.terminalId!,
-          { symbol: session.symbol, timeframe: barTf, maxBars },
-        ),
-        MTF_LIVE_MAX_M5_BARS,
-      );
-      bars = mtfTrendBars.m5;
-      return evaluateLiveSignal({
-        strategyId,
-        params,
-        symbol: session.symbol,
-        ask: tick.ask,
-        bid: tick.bid,
-        bars: mtfTrendBars.m5,
-        mtfTrendBars,
-      });
-    } else if (strategyId === 'SMART_SR_BREAKOUT') {
-      const mtfTrendBars = await loadMtfTrendBarSet(
-        (barTf, maxBars) => this.connections.priceHistory(
-          account.platform,
-          account.terminalId!,
-          { symbol: session.symbol, timeframe: barTf, maxBars },
-        ),
-        MTF_LIVE_MAX_M5_BARS,
-      );
-      const chartTf = timeframe > 0 ? timeframe : 15;
-      bars = chartTf === 5 ? mtfTrendBars.m5 : mtfTrendBars.m15;
-      return evaluateLiveSignal({
-        strategyId,
-        params,
-        symbol: session.symbol,
-        ask: tick.ask,
-        bid: tick.bid,
-        bars,
-        mtfTrendBars,
-        sweepTimeframe: chartTf,
-      });
-    } else if (isPdFvgStrategyId(strategyId)) {
-      const pdBars = await loadPdFvgFibVpBarSet((barTf, maxBars) => this.connections.priceHistory(
-        account.platform,
-        account.terminalId!,
-        { symbol: session.symbol, timeframe: barTf, maxBars },
-      ));
-      bars = pdBars.m15;
-      return evaluateLiveSignal({
-        strategyId,
-        params,
-        symbol: session.symbol,
-        ask: tick.ask,
-        bid: tick.bid,
-        referenceAsk: config.referenceAsk,
-        bars: pdBars.m15,
-        d1Bars: pdBars.d1,
-      });
-    } else if (isXauusdMrpcStrategyId(strategyId)) {
-      const xauusdMrpcScalpBars = await loadXauusdMrpcScalpBarSet((barTf, maxBars) => this.connections.priceHistory(
-        account.platform,
-        account.terminalId!,
-        { symbol: session.symbol, timeframe: barTf, maxBars },
-      ));
-      bars = isXauusdMrpcSwingStrategyId(strategyId)
-        ? mrpcSwingDisplayBars(xauusdMrpcScalpBars, strategyId)
-        : xauusdMrpcScalpBars.m5;
-      const newsStatus = await this.resolveXauusdScalpNewsStatus(String(session.ownerId), session);
-      if (strategyId === 'XAUUSD_MRPC_SWING_H4') {
-        return evaluateXauusdMrpcSwingH4Live({
-          symbol: session.symbol,
-          params,
-          bars: xauusdMrpcScalpBars,
-          bid: tick.bid,
-          ask: tick.ask,
-          newsStatus,
-        });
-      }
-      if (strategyId === 'XAUUSD_MRPC_SWING') {
-        return evaluateXauusdMrpcSwingLive({
-          symbol: session.symbol,
-          params,
-          bars: xauusdMrpcScalpBars,
-          bid: tick.bid,
-          ask: tick.ask,
-          newsStatus,
-        });
-      }
-      return evaluateXauusdMrpcScalpLive({
-        symbol: session.symbol,
-        params,
-        bars: xauusdMrpcScalpBars,
-        bid: tick.bid,
-        ask: tick.ask,
-        newsStatus,
-      });
-    } else if (
-      strategyId === 'EMA_200_CROSS'
-      || strategyId === 'ZONE_BASKET'
-      || strategyId === 'CANDLE_PATTERN_CONFIRM'
-    ) {
-      const [m5, m15] = await Promise.all([
-        this.connections.priceHistory(account.platform, account.terminalId!, {
-          symbol: session.symbol,
-          timeframe: 5,
-          maxBars: 300,
-        }),
-        this.connections.priceHistory(account.platform, account.terminalId!, {
-          symbol: session.symbol,
-          timeframe: 15,
-          maxBars: 300,
-        }),
-      ]);
-      emaBars = { m5, m15 };
-      bars = m5;
-    } else if (strategyId === 'AI_MOMENTUM') {
-      bars = await this.connections.priceHistory(account.platform, account.terminalId!, {
-        symbol: session.symbol,
-        timeframe: timeframe > 0 ? timeframe : 5,
-        maxBars: 200,
-      });
-    } else {
-      bars = await this.connections.priceHistory(account.platform, account.terminalId!, {
-        symbol: session.symbol,
-        timeframe,
-        maxBars: strategyId === 'SILVER_BULLET' && timeframe <= 1
-          ? 960
-          : strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || strategyId === 'SILVER_BULLET' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'RANGE_TRADING'
-            ? 300
-            : 200,
-      });
-      if (strategyId === 'RANGE_TRADING' && (params.enableCandlestickConfirm ?? 0) >= 1) {
-        const m15 = await this.connections.priceHistory(account.platform, account.terminalId!, {
-          symbol: session.symbol,
-          timeframe: 15,
-          maxBars: 300,
-        });
-        emaBars = { m5: bars, m15 };
-      }
-    }
-
-    const evaluation = evaluateLiveSignal({
+    const { evaluation, bars, emaBars } = await evaluateStrategyLive({
       strategyId,
-      params,
       symbol: session.symbol,
-      ask: tick.ask,
-      bid: tick.bid,
+      timeframe,
+      params,
+      tick,
       referenceAsk: config.referenceAsk,
-      bars,
-      smcBars,
-      emaBars,
-      sweepBars,
-      goldScalpBars,
-      goldScalpH1Bars,
-      goldScalpM5Bars,
-      sweepTimeframe: strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'XAUUSD_SESSION_BREAKOUT' ? timeframe : undefined,
+      load: (barTf, maxBars) => this.connections.priceHistory(account.platform, account.terminalId!, {
+        symbol: session.symbol,
+        timeframe: barTf,
+        maxBars,
+      }),
+      newsStatus: () => this.resolveXauusdScalpNewsStatus(String(session.ownerId), session),
     });
     if (strategyId === 'RANGE_TRADING' && bars?.length) {
       void this.rangeTrading
@@ -3200,6 +3014,7 @@ export class AutoTradeService {
       }
       if (
         placed.ok
+        && autoTradeTelegramAlerts()
         && session.telegramAlertsEnabled
         && this.telegram.isConfigured()
         && placed.ticket
@@ -3866,7 +3681,7 @@ export class AutoTradeService {
     },
   ): Promise<void> {
     const strategyId = session.strategyId ?? 'AI_MOMENTUM';
-    if (!session.telegramAlertsEnabled || !this.telegram.supportsStrategy(strategyId)) return;
+    if (!autoTradeTelegramAlerts() || !session.telegramAlertsEnabled || !this.telegram.supportsStrategy(strategyId)) return;
     if (!this.telegram.isConfigured()) return;
     const chatId = this.telegram.resolveChatId(session.telegramChatId);
     if (!chatId) return;
