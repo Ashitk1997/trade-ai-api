@@ -11,9 +11,8 @@ export interface ReportRow {
   exit?: number;
   result: string;
   points?: number;
-  /** Points × lots × lot size; undefined without a lot size or an option price. */
+  /** Points × one lot's size, whatever lots the alert was set to; undefined without a lot size or an option price. */
   rupees?: number;
-  lots: number;
 }
 
 export interface DailyReport {
@@ -49,7 +48,6 @@ export function buildReport(day: string, signals: AlertSignal[]): DailyReport {
   const rows = entered.map((s): ReportRow => {
     const exit = exitPremium(s);
     const points = exit === undefined ? undefined : optionPoints(s, exit);
-    const lots = s.lots ?? 1;
     return {
       time: istTime(s.entryAt),
       code: tag(s),
@@ -58,8 +56,7 @@ export function buildReport(day: string, signals: AlertSignal[]): DailyReport {
       exit: exit === undefined ? undefined : Math.round(exit),
       result: s.status === 'OPEN' ? 'Open' : `${EXIT_SHORT[s.exitReason ?? ''] ?? s.exitReason ?? ''}${s.target1Done ? ' (TP1 ✓)' : ''}`,
       points,
-      rupees: points !== undefined && s.lotSize ? points * lots * s.lotSize : undefined,
-      lots,
+      rupees: points !== undefined && s.lotSize ? points * s.lotSize : undefined,
     };
   });
   const priced = rows.filter((row) => row.points !== undefined);
@@ -130,7 +127,7 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
       return `${i % 2 === 0 ? `<rect x="${pad}" y="${y}" width="${W - pad * 2}" height="${rowH}" rx="8" fill="#0f1a2b"/>` : ''}
         ${text(cols[0].x, mid, row.time, 19, '#cbd5e1')}
         ${text(cols[1].x, mid, row.code, 19, GOLD, 700)}
-        ${text(cols[2].x, mid, `${row.contract}${row.lots > 1 ? ` ×${row.lots}` : ''}`, 19, '#f1f5f9', 600)}
+        ${text(cols[2].x, mid, row.contract, 19, '#f1f5f9', 600)}
         ${text(cols[3].x, mid, row.entry === undefined ? '—' : `₹${row.entry}`, 19, '#cbd5e1', 400, 'end')}
         ${text(cols[4].x, mid, row.exit === undefined ? '—' : `₹${row.exit}`, 19, '#cbd5e1', 400, 'end')}
         ${text(cols[5].x, mid, row.result, 19, resultColor, 600)}
@@ -142,7 +139,7 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
   const notes = [
     report.cancelled ? `${report.cancelled} setup${report.cancelled === 1 ? '' : 's'} cancelled before the entry` : '',
     report.unpriced ? `${report.unpriced} without an option price (not in the totals)` : '',
-    'P&L = option points × lots × lot size',
+    'P&L for 1 lot = option points × lot size',
   ].filter(Boolean).join('   ·   ');
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">

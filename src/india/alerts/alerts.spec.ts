@@ -506,7 +506,7 @@ describe('India Index Strategies alerts', () => {
     });
     const reports = () => new AlertReportService(channels, signals, sender as unknown as AlertSender);
 
-    it('adds up option points and rupees from entered trades; cancelled ones are only counted', async () => {
+    it('adds up option points and rupees for 1 lot from entered trades; cancelled ones are only counted', async () => {
       await signal({
         strike: 100, optionType: 'CE', entryAt: at('10:00'), premiumEntry: 120, premiumTarget1: 135, premiumTarget: 150,
         premiumStop: 107, premiumAtExit: 150, exitReason: 'TARGET', target1Done: true, lots: 2, lotSize: 65,
@@ -520,9 +520,10 @@ describe('India Index Strategies alerts', () => {
       const report = buildReport(day, await signals.find().lean());
       // By entry time: the stop loss (planned 90) first, then TP2 with both halves ((135 + 150) / 2 - 120 = 22.5 → 23).
       expect(report.rows.map((row) => [row.time, row.result, row.points, row.rupees])).toEqual([
-        ['9:30 AM', 'SL', -10, -650], ['10:00 AM', 'TP2 (TP1 ✓)', 23, 2990], ['11:00 AM', '3:15 exit', undefined, undefined],
+        ['9:30 AM', 'SL', -10, -650], ['10:00 AM', 'TP2 (TP1 ✓)', 23, 1495], ['11:00 AM', '3:15 exit', undefined, undefined],
       ]);
-      expect(report).toMatchObject({ trades: 3, wins: 1, points: 13, rupees: 2340, cancelled: 1, unpriced: 1 });
+      // Always 1 lot: the alert set to 2 lots counts 23 × 65, not 23 × 2 × 65.
+      expect(report).toMatchObject({ trades: 3, wins: 1, points: 13, rupees: 845, cancelled: 1, unpriced: 1 });
     });
 
     it('goes to the default group once, after 3:16 PM and only when every trade is closed', async () => {
