@@ -146,9 +146,9 @@ describe('India Index Strategies alerts', () => {
     // The signal card: index levels, as the option is bought only at the entry.
     expect(sent[0].text.split('\n').slice(0, 11)).toEqual([
       '🇮🇳 INDEX OPTION SIGNAL', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE  BUY', 'NIFTY above 101', '',
-      '🎯 TP1   NIFTY 105   (1:0.7)', '🎯 TP2   NIFTY 110   (1:1.5)', '', '🛑 SL     NIFTY 95', '',
+      '🎯 TP1   NIFTY 105', '🎯 TP2   NIFTY 110', '', '🛑 SL     NIFTY 95', '',
     ]);
-    expect(sent[0].text).toContain('📦 Qty    2 lots\n');
+    expect(sent[0].text).not.toContain('Qty');
     expect(sent[0].text).toContain('Waiting for entry');
     expect(sent[0].replyTo).toBeUndefined();
     expect((await settings.findById(row._id))!.lastBarTime).toBe(ist('09:55'));
@@ -175,10 +175,10 @@ describe('India Index Strategies alerts', () => {
     expect(sent[1].replyTo).toBe(sent[0].id);
     expect(sent[1].text.split('\n').slice(0, 9)).toEqual([
       '✅ ACTIVE  ·  #AT', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE  BUY ₹3', '',
-      `🎯 TP1   ${rs(open.premiumTarget1!)}   (1:0.7)`, `🎯 TP2   ${rs(open.premiumTarget!)}   (1:1.5)`, '', `🛑 SL     ${rs(open.premiumStop!)}`,
+      `🎯 TP1   ${rs(open.premiumTarget1!)}`, `🎯 TP2   ${rs(open.premiumTarget!)}`, '', `🛑 SL     ${rs(open.premiumStop!)}`,
     ]);
     expect(sent[1].text).toContain('📅 22 Dec expiry  ·  🕐 10:02 AM IST');
-    expect(sent[1].text).toContain('📦 Qty    2 lots  (150 qty)');
+    expect(sent[1].text).not.toContain('lot');
 
     market.spot = 106;
     await engine.tick(ist('10:03'));
@@ -226,7 +226,7 @@ describe('India Index Strategies alerts', () => {
       expect(sent.map((one) => one.chat)).toEqual([FREE, FREE]);
       const [entry, first] = sent;
       expect(entry.text).toContain('🟢 #AT  NIFTY 100 CE  BUY ₹120');
-      expect(entry.text).toContain('📦 Qty    1 lot  (75 qty)');
+      expect(entry.text).not.toContain('Qty');
       expect(entry.text).not.toMatch(/TP1|TP2|🛑|₹140|₹110/);
       expect(entry.html).toContain('<a href="https://t.me/+premium"><b>Join premium</b></a>');
       expect(entry.html.endsWith(ALERT_DISCLAIMER)).toBe(true);
@@ -301,7 +301,7 @@ describe('India Index Strategies alerts', () => {
     market.spot = 101;
     await engine.tick(ist('10:01'));
     expect(sent[1].text.split('\n').slice(3, 9)).toEqual([
-      '🟢 #ATO  NIFTY 100 CE  BUY at NIFTY 101', '', '🎯 TP1   NIFTY 107   (1:1)', '🎯 TP2   NIFTY 113   (1:2)', '', '🛑 SL     NIFTY 95',
+      '🟢 #ATO  NIFTY 100 CE  BUY at NIFTY 101', '', '🎯 TP1   NIFTY 107', '🎯 TP2   NIFTY 113', '', '🛑 SL     NIFTY 95',
     ]);
     market.spot = 107.5;
     await engine.tick(ist('10:02'));
@@ -330,9 +330,31 @@ describe('India Index Strategies alerts', () => {
     market.spot = 101.5;
     await engine.tick(ist('10:01'));
     expect(sent[1].text.split('\n').slice(3, 9)).toEqual([
-      '🟢 #AT  NIFTY 100 CE  BUY at NIFTY 101.5', '', '🎯 TP1   NIFTY 105   (1:0.7)', '🎯 TP2   NIFTY 110   (1:1.5)', '', '🛑 SL     NIFTY 95',
+      '🟢 #AT  NIFTY 100 CE  BUY at NIFTY 101.5', '', '🎯 TP1   NIFTY 105', '🎯 TP2   NIFTY 110', '', '🛑 SL     NIFTY 95',
     ]);
     expect((await signals.findOne().lean())!.premiumEntry).toBeUndefined();
+  });
+
+  it('signal card shows estimated option premiums when the option price is known', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    const row = await addSetting();
+    market.bars = [bar('09:50', 99), bar('09:55', 102)];
+    market.premium = 3;
+
+    await engine.tick(ist('10:00:05'));
+    expect(sent).toHaveLength(1);
+    const card = sent[0].text.split('\n');
+    expect(card[3]).toMatch(/^🟢 #AT  NIFTY 100 CE  BUY ~₹\d+$/);
+    expect(card.find((line) => line.startsWith('🎯 TP1'))).toMatch(/^🎯 TP1   ~₹\d+$/);
+    expect(card.find((line) => line.startsWith('🛑 SL'))).toMatch(/^🛑 SL     ~₹\d+$/);
+    expect(sent[0].text).not.toContain('NIFTY above');
+    expect(sent[0].text).toContain('exact prices come with ✅ ACTIVE');
+    const waiting = (await signals.findOne({ settingId: String(row._id) }).lean())!;
+    // A call is worth less at the stop and more at the targets; the entry price is only an estimate.
+    expect(waiting).toMatchObject({ status: 'WAITING', setupStrike: 100 });
+    expect(waiting.setupPremiumStop!).toBeLessThan(waiting.setupPremiumEntry!);
+    expect(waiting.setupPremiumTarget!).toBeGreaterThan(waiting.setupPremiumTarget1!);
+    expect(waiting.premiumEntry).toBeUndefined();
   });
 
   it('cancels a setup that hits the stop before the entry and tells the user', async () => {

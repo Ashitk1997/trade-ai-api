@@ -112,7 +112,7 @@ describe('Forex Strategies alerts', () => {
     expect(sent[0].chat).toBe('-100123');
     expect(sent[0].text.split('\n').slice(0, 9)).toEqual([
       '🌍 FOREX SIGNAL  ·  ✅ ACTIVE', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #GS  XAUUSD  BUY 2650.20', '',
-      '🎯 TP1   2655.00   (1:0.9)', '🎯 TP2   2660.00   (1:1.9)', '', '🛑 SL     2645.00',
+      '🎯 TP1   2655.00', '🎯 TP2   2660.00', '', '🛑 SL     2645.00',
     ]);
     expect(sent[0].text.toLowerCase()).not.toContain('lot');
     expect(sent[0].html.endsWith(ALERT_DISCLAIMER)).toBe(true);

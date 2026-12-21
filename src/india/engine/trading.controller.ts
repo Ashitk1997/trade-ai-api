@@ -4,7 +4,7 @@ import type { AuthenticatedRequest } from '../../auth/auth.guard';
 import { TradingAuditInterceptor } from '../../modules/audit/trading-audit.interceptor';
 import { IndiaGuard } from '../common/india.guard';
 import { AccountsService } from './accounts.service';
-import { ConnectAccountDto, CreateDeploymentDto, FinishLoginDto, LiveLimitsDto, StartLoginDto, UpdateDeploymentDto } from './dto';
+import { ClosePositionsDto, ConnectAccountDto, CreateDeploymentDto, FinishLoginDto, LiveLimitsDto, StartLoginDto, UpdateDeploymentDto } from './dto';
 import { TradingService } from './trading.service';
 
 /** The page refreshes every 3 seconds, so only the broker login is rate limited. */
@@ -69,6 +69,16 @@ export class TradingController {
   @Post('trades/:id/close')
   close(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
     return this.trading.requestClose(req.user.id, id);
+  }
+
+  @Get('positions')
+  positions(@Req() req: AuthenticatedRequest) {
+    return this.trading.positions(req.user.id);
+  }
+
+  @Post('positions/close')
+  closePositions(@Req() req: AuthenticatedRequest, @Body() body: ClosePositionsDto) {
+    return this.trading.closePositions(req.user.id, body.which, body.mode);
   }
 
   @Post('stop-all')

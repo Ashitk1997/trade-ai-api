@@ -12,7 +12,7 @@ import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, Timeframe } from '../strategy/strategy.types';
 import { AlertAccessService } from './alert-access.service';
 import { alertText, FREE_STEP, freeText } from './alert-messages';
-import { premiumPlan } from './alert-premium';
+import { premiumPlan, setupPremiumPlan } from './alert-premium';
 import { AlertSender } from './alert-sender.service';
 import {
   AlertChannel, AlertSetting, AlertSettingDocument, AlertSignal, AlertSignalDocument,
@@ -216,6 +216,23 @@ export class AlertEngineService {
     return { premiumEntry: plan.entry, premiumStop: plan.stop, premiumTarget1: plan.target1, premiumTarget: plan.target };
   }
 
+  /**
+   * Estimated premiums for the signal card: the option nearest the entry, priced from its price now with the index at
+   * `spot`. Empty when the option or its price is not known; the card then shows index levels.
+   */
+  private async setupPremiums(signal: AlertSignal, spot: number, now: number) {
+    const option = await this.atm(signal.underlying, signal.spotEntry, signal.side, istClock(now).day);
+    const ltp = option ? await this.optionPrice(upstoxOptionKey(option)) : undefined;
+    if (!option || !ltp) return {};
+    const plan = setupPremiumPlan(option, spot, ltp, {
+      entry: signal.spotEntry, stop: signal.spotStop, target1: signal.spotTarget1 ?? signal.alertTarget1, target: signal.spotTarget,
+    }, now);
+    return {
+      setupStrike: option.strike, setupPremiumEntry: plan.entry, setupPremiumStop: plan.stop,
+      setupPremiumTarget1: plan.target1, setupPremiumTarget: plan.target,
+    };
+  }
+
   /** The option is only named in the message, so not knowing it must not stop the alert. */
   private async atm(underlying: string, spot: number, side: 'BUY' | 'SELL', day: string) {
     try {
@@ -303,7 +320,12 @@ export class AlertEngineService {
         },
       }, { upsert: true }).exec();
       if (result.upsertedCount) {
-        const signal = await this.signals.findOne({ settingId: String(row._id), barTime: setup.barTime }).exec();
+        const filter = { settingId: String(row._id), barTime: setup.barTime };
+        const found = await this.signals.findOne(filter).exec();
+        const estimate = found ? await this.setupPremiums(found, bars[bars.length - 1].close, now) : {};
+        const signal = found && Object.keys(estimate).length
+          ? await this.signals.findOneAndUpdate(filter, { $set: estimate }, { returnDocument: 'after' }).exec()
+          : found;
         if (signal) await this.notify(signal, alertText.setup(signal), row);
       }
     }

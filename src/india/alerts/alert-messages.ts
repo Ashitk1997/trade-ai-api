@@ -26,7 +26,7 @@ const optionType = (s: AlertSignal) => s.optionType ?? (s.side === 'BUY' ? 'CE' 
 /** Calls green, puts red: both are bought. */
 const dot = (s: AlertSignal) => (optionType(s) === 'CE' ? '🟢' : '🔴');
 /** The ATM strike when the option is known; before the entry, the strike nearest the entry level. */
-const strike = (s: AlertSignal) => s.strike ?? Math.round(s.spotEntry / (STRIKE_STEP[s.underlying] ?? 50)) * (STRIKE_STEP[s.underlying] ?? 50);
+const strike = (s: AlertSignal) => s.strike ?? s.setupStrike ?? Math.round(s.spotEntry / (STRIKE_STEP[s.underlying] ?? 50)) * (STRIKE_STEP[s.underlying] ?? 50);
 export const tag = (s: AlertSignal) => `#${strategyCode(s.strategyId)}`;
 /** "NIFTY 25650 CE" */
 export const contract = (s: AlertSignal) => `${s.underlying} ${strike(s)} ${optionType(s)}`;
@@ -34,14 +34,10 @@ const strategyLine = (s: AlertSignal) =>
   `<i>${escapeHtml(findStrategy(s.strategyId)?.name ?? s.strategyId)} · ${s.timeframe}m</i>`;
 const hasPremiums = (s: AlertSignal) => s.premiumEntry !== undefined && s.premiumStop !== undefined
   && s.premiumTarget1 !== undefined && s.premiumTarget !== undefined;
+const hasSetupPremiums = (s: AlertSignal) => s.setupPremiumEntry !== undefined && s.setupPremiumStop !== undefined
+  && s.setupPremiumTarget1 !== undefined && s.setupPremiumTarget !== undefined;
 const index = (s: AlertSignal, value: number) => `${s.underlying} ${num(value)}`;
 const tp1Index = (s: AlertSignal) => s.spotTarget1 ?? s.alertTarget1 ?? (s.spotEntry + s.spotTarget) / 2;
-/** "1:2": how far a level is from the entry, counted in stop-loss distances on the index. */
-function ratio(s: AlertSignal, level: number): string {
-  const risk = Math.abs(s.spotEntry - s.spotStop);
-  if (!risk) return '';
-  return `1:${Math.round((Math.abs(level - s.spotEntry) / risk) * 10) / 10}`;
-}
 function clock(at?: Date): string {
   return new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true })
     .format(at ?? new Date()).toUpperCase();
@@ -56,9 +52,6 @@ const footer = (s: AlertSignal, at?: Date) => [LINE, `${expiryText(s.expiry)}�
 const withDisclaimer = (lines: string[]) => [...lines, LINE, ALERT_DISCLAIMER].join('\n');
 
 const whole = (value: number) => Math.round(value);
-const qty = (s: AlertSignal) => (s.lots
-  ? ['', `📦 Qty    <b>${s.lots} lot${s.lots === 1 ? '' : 's'}</b>${s.lotSize ? `  <i>(${s.lots * s.lotSize} qty)</i>` : ''}`]
-  : []);
 
 /** Free group: a message for every rise of this many premium points above the entry. */
 export const FREE_STEP = 5;
@@ -77,7 +70,6 @@ export const freeText = {
     LINE,
     '',
     `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY ${rs(s.premiumEntry ?? 0)}</b>`,
-    ...qty(s),
     '',
     premiumLine(link),
     ...footer(s, s.entryAt),
@@ -142,9 +134,30 @@ function exitTitle(s: AlertSignal): { title: string; planned?: number } {
  * index levels. The strategy codes are in strategy.registry.ts.
  */
 export const alertText = {
-  /** The signal card, sent when the setup is found: index levels, as the option is bought only at the entry. */
+  /**
+   * The signal card, sent when the setup is found. The option is bought only at the entry, so its prices are estimates
+   * (setupPremiumPlan); without them, index levels.
+   */
   setup: (s: AlertSignal) => {
     const tp1 = tp1Index(s);
+    if (hasSetupPremiums(s)) {
+      return withDisclaimer([
+        `<b>🇮🇳 INDEX OPTION SIGNAL</b>`,
+        LINE,
+        '',
+        `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY ~${rs(s.setupPremiumEntry!)}</b>`,
+        '',
+        `🎯 TP1   <b>~${rs(s.setupPremiumTarget1!)}</b>`,
+        `🎯 TP2   <b>~${rs(s.setupPremiumTarget!)}</b>`,
+        '',
+        `🛑 SL     <b>~${rs(s.setupPremiumStop!)}</b>`,
+        '',
+        '⏳ <i>Waiting for entry. Approx premiums; exact prices come with ✅ ACTIVE.</i>',
+        '',
+        strategyLine(s),
+        ...footer(s),
+      ]);
+    }
     const trigger = s.entryType === 'LIMIT' ? 'when it comes back to' : s.side === 'BUY' ? 'above' : 'below';
     return withDisclaimer([
       `<b>🇮🇳 INDEX OPTION SIGNAL</b>`,
@@ -153,11 +166,10 @@ export const alertText = {
       `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY</b>`,
       `<i>${s.underlying} ${trigger}</i> <b>${num(s.spotEntry)}</b>`,
       '',
-      `🎯 TP1   <b>${index(s, tp1)}</b>   <i>(${ratio(s, tp1)})</i>`,
-      `🎯 TP2   <b>${index(s, s.spotTarget)}</b>   <i>(${ratio(s, s.spotTarget)})</i>`,
+      `🎯 TP1   <b>${index(s, tp1)}</b>`,
+      `🎯 TP2   <b>${index(s, s.spotTarget)}</b>`,
       '',
       `🛑 SL     <b>${index(s, s.spotStop)}</b>`,
-      ...qty(s),
       '',
       '⏳ <i>Waiting for entry. Premium levels come when it is ACTIVE.</i>',
       '',
@@ -179,11 +191,10 @@ export const alertText = {
       '',
       `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY ${levels.buy}</b>`,
       '',
-      `🎯 TP1   <b>${levels.tp1}</b>   <i>(${ratio(s, tp1)})</i>`,
-      `🎯 TP2   <b>${levels.tp2}</b>   <i>(${ratio(s, s.spotTarget)})</i>`,
+      `🎯 TP1   <b>${levels.tp1}</b>`,
+      `🎯 TP2   <b>${levels.tp2}</b>`,
       '',
       `🛑 SL     <b>${levels.sl}</b>`,
-      ...qty(s),
       '',
       strategyLine(s),
       ...footer(s, s.entryAt),
@@ -249,9 +260,9 @@ const SAMPLE_MARK = '🧪 <i>SAMPLE: a test of the message format, not a real si
  * target, and a cancelled setup. Each starts with SAMPLE_MARK.
  */
 export function sampleAlerts(strategyId: string, underlying: Underlying, timeframe: number, day: string, side: 'BUY' | 'SELL', halves: boolean): string[] {
-  const { base, open, closed } = sampleSignals(strategyId, underlying, timeframe, day, side, halves);
+  const { base, waiting, open, closed } = sampleSignals(strategyId, underlying, timeframe, day, side, halves);
   const messages = [
-    alertText.setup(base),
+    alertText.setup(waiting),
     alertText.entry(open),
     alertText.target1(halves ? { ...open, target1Done: true } : { ...open, alertTarget1Done: true }),
     alertText.exit(closed),
@@ -295,6 +306,10 @@ function sampleSignals(strategyId: string, underlying: Underlying, timeframe: nu
     { optionType, strike: strikeNow, expiry }, entry, SAMPLE_PREMIUM[underlying],
     { stop: base.spotStop, target1: base.spotTarget1 ?? base.alertTarget1, target: base.spotTarget }, Date.parse(`${day}T10:00:00+05:30`) / 1000,
   );
+  const waiting: AlertSignal = {
+    ...base, setupStrike: strikeNow, setupPremiumEntry: plan.entry, setupPremiumStop: plan.stop,
+    setupPremiumTarget1: plan.target1, setupPremiumTarget: plan.target,
+  };
   const open: AlertSignal = {
     ...base, status: 'OPEN', spotAtEntry: entry, strike: strikeNow, optionType, expiry,
     premiumEntry: plan.entry, premiumStop: plan.stop, premiumTarget1: plan.target1, premiumTarget: plan.target,
@@ -303,5 +318,5 @@ function sampleSignals(strategyId: string, underlying: Underlying, timeframe: nu
     ...open, status: 'CLOSED', exitReason: 'TARGET', target1Done: halves, spotAtExit: base.spotTarget,
     premiumAtExit: plan.target, points: halves ? risk * 1.5 : risk * 2,
   };
-  return { base, open, closed };
+  return { base, waiting, open, closed };
 }

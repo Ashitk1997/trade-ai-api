@@ -712,6 +712,35 @@ describe('India paper trading', () => {
     expect((await deployments.findOne().lean())!.enabled).toBe(false);
   });
 
+  it('positions: shows the open trade with its profit now and closes only the profitable or losing ones', async () => {
+    await open();
+    const entry = (await only()).entryPrice!;
+    dhan.prices.NSE_FNO[102] = entry + 10;
+    await run(ist('10:33:00'));
+
+    const page = await call('GET', '/india/positions');
+    expect(page.status).toBe(200);
+    expect(page.body.waiting).toEqual([]);
+    expect(page.body.open).toHaveLength(1);
+    expect(page.body.open[0]).toMatchObject({
+      mode: 'PAPER', contract: 'NIFTY 25050 CE', lots: 2, entryPrice: entry, lastPrice: entry + 10, points: 10, closing: false,
+    });
+    const quantity = page.body.open[0].quantity as number;
+    expect(page.body.open[0].pnl).toBe(10 * quantity);
+    expect(page.body.summary).toMatchObject({ open: 1, profitable: 1, losing: 0, pnl: 10 * quantity, livePnl: 0 });
+
+    expect((await call('POST', '/india/positions/close', { which: 'LOSS' })).body).toEqual({ ok: true, closing: 0 });
+    expect((await call('POST', '/india/positions/close', { which: 'PROFIT', mode: 'LIVE' })).body).toEqual({ ok: true, closing: 0 });
+    expect((await call('POST', '/india/positions/close', { which: 'WIN' })).status).toBe(400);
+    expect((await call('POST', '/india/positions/close', { which: 'PROFIT' }, OTHER)).body).toEqual({ ok: true, closing: 0 });
+    expect((await call('POST', '/india/positions/close', { which: 'PROFIT' })).body).toEqual({ ok: true, closing: 1 });
+    expect((await call('GET', '/india/positions')).body.open[0].closing).toBe(true);
+    // Already closing: not counted again.
+    expect((await call('POST', '/india/positions/close', { which: 'PROFIT' })).body).toEqual({ ok: true, closing: 0 });
+    await run(ist('10:34:00'));
+    expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'MANUAL', pnl: 10 * quantity });
+  });
+
   it('keeps users apart, hides the token and refuses customers until access is opened', async () => {
     await open();
     const id = String((await only())._id);

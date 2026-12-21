@@ -30,3 +30,25 @@ export function premiumPlan(
     target: price(levels.target),
   };
 }
+
+/**
+ * Estimated option prices for the signal card, before the entry: the option's price now (`ltp`, with the index at
+ * `spot`) gives its volatility, which prices it at the entry, stop loss and targets. The ACTIVE card has the real ones.
+ */
+export function setupPremiumPlan(
+  option: { optionType: OptionType; strike: number; expiry: string },
+  spot: number,
+  ltp: number,
+  levels: { entry: number; stop: number; target1?: number; target: number },
+  now: number,
+): PremiumPlan {
+  const at = { type: option.optionType, strike: option.strike, expiry: option.expiry, time: now };
+  const volatility = impliedVolatility(at, spot, ltp);
+  const price = (index: number) => optionPremium(at, index, volatility);
+  return {
+    entry: price(levels.entry),
+    stop: price(levels.stop),
+    target1: price(levels.target1 ?? (levels.entry + levels.target) / 2),
+    target: price(levels.target),
+  };
+}

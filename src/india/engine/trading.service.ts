@@ -12,6 +12,7 @@ import { settingsProblem, STRATEGIES } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
 import { CreateDeploymentDto, UpdateDeploymentDto } from './dto';
+import { positionSide, positionView, waitingView } from './positions';
 import { Deployment, Trade } from './schemas';
 
 /** User actions. They change settings or set a request flag; only EngineService buys and sells. */
@@ -144,6 +145,41 @@ export class TradingService {
       : 0;
     if (!matched) throw new NotFoundException('Open trade not found.');
     return { ok: true };
+  }
+
+  /** Positions page: open trades with their profit or loss now, and setups not bought yet. */
+  async positions(ownerId: string) {
+    const rows = await this.trades.find({ ownerId, status: { $in: ['WAITING', 'OPEN'] } }).sort({ createdAt: -1 }).lean().exec();
+    const open = rows.filter((trade) => trade.status === 'OPEN').map(positionView);
+    const sum = (list: typeof open) => Math.round(list.reduce((total, row) => total + (row.pnl ?? 0), 0) * 100) / 100;
+    return {
+      open,
+      waiting: rows.filter((trade) => trade.status === 'WAITING').map(waitingView),
+      summary: {
+        open: open.length,
+        profitable: open.filter((row) => !row.closing && (row.pnl ?? 0) > 0).length,
+        losing: open.filter((row) => !row.closing && (row.pnl ?? 0) < 0).length,
+        pnl: sum(open),
+        paperPnl: sum(open.filter((row) => row.mode === 'PAPER')),
+        livePnl: sum(open.filter((row) => row.mode === 'LIVE')),
+      },
+    };
+  }
+
+  /**
+   * Closes every open trade now in profit (or in loss), from the engine's last option price. Like the close button:
+   * a request flag, and the engine sells at the next price. A trade at exactly 0 or already closing is left alone.
+   */
+  async closePositions(ownerId: string, which: 'PROFIT' | 'LOSS', mode: 'ALL' | 'PAPER' | 'LIVE' = 'ALL') {
+    const open = await this.trades
+      .find({ ownerId, status: 'OPEN', exitRequested: { $ne: true }, ...(mode === 'ALL' ? {} : { mode }) })
+      .lean().exec();
+    const ids = open.filter((trade) => positionSide(trade) === which).map((trade) => trade._id);
+    if (!ids.length) return { ok: true, closing: 0 };
+    const { modifiedCount } = await this.trades
+      .updateMany({ _id: { $in: ids }, ownerId, status: 'OPEN' }, { $set: { exitRequested: true } })
+      .exec();
+    return { ok: true, closing: modifiedCount };
   }
 
   /** Kill switch: no new setups, waiting ones cancelled, open ones sold at the next price. */

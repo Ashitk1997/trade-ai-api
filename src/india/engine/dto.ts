@@ -54,6 +54,12 @@ export class UpdateDeploymentDto {
   @IsOptional() @IsNumber() @Min(0) @Max(1000) slBufferPoints?: number;
 }
 
+/** Positions page: close every open trade now in profit, or in loss; PAPER or LIVE only, else both. */
+export class ClosePositionsDto {
+  @IsIn(['PROFIT', 'LOSS']) which!: 'PROFIT' | 'LOSS';
+  @IsOptional() @IsIn(['ALL', 'PAPER', 'LIVE']) mode?: 'ALL' | 'PAPER' | 'LIVE';
+}
+
 /** Live trading limits. */
 export class LiveLimitsDto {
   @IsOptional() @IsInt() @Min(1) @Max(50) maxLots?: number;

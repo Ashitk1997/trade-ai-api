@@ -60,6 +60,17 @@ It was chosen on index data of 2022 to 2024 and checked on 2025 and 2026. The ad
 
 The backtest report shows the previous day's high and low for every trade of every strategy. They affect only the trades of the last strategy.
 
+## Positions page
+
+Web `/indian/positions`, app Indian Market → Positions. Every open trade (paper and live) with its profit or loss now:
+the part still held at the engine's last option price plus the half sold at TP1, before brokerage (same sum as the
+live daily loss limit). Setups not bought yet are listed apart and are never closed by the buttons.
+
+- `GET /india/positions`: open trades, waiting setups and totals.
+- `POST /india/positions/close` `{ which: 'PROFIT' | 'LOSS', mode?: 'ALL' | 'PAPER' | 'LIVE' }`: asks the engine to
+  sell every open trade now in profit (or in loss), like the close button. The server decides from its own prices; a
+  trade at exactly ₹0 or already closing is left alone. Live trades are sold with real orders.
+
 ## Trailing stop
 
 Optional for every strategy, off by default, set when adding it (and for each strategy of a backtest). R is the distance from the entry to the strategy's stop. Once the index is `trailStartR` R in profit, the stop follows the best index price at `trailDistanceR` R behind and never moves back. `trailRemoveTarget` drops the target, so only the stop or 15:15 ends the trade. With TP1 (Opening Range Retest) half is still sold at TP1; the stop is then the entry or the trailing stop, whichever is further. The exit reason is `TRAILING_STOP` once the trailing stop is beyond the strategy's stop (or the entry after TP1).

@@ -76,6 +76,15 @@ export class AlertSignal {
   @Prop({ default: false }) alertTarget1Done!: boolean;
   /** Never set: an alert has no manual close. Read by the shared rules. */
   @Prop({ default: false }) exitRequested!: boolean;
+  /**
+   * Signal card, before the entry: the option nearest the entry level and its estimated prices there and at the stop
+   * loss and targets (setupPremiumPlan). Empty without an option price; the card then shows index levels.
+   */
+  @Prop() setupStrike?: number;
+  @Prop() setupPremiumEntry?: number;
+  @Prop() setupPremiumStop?: number;
+  @Prop() setupPremiumTarget1?: number;
+  @Prop() setupPremiumTarget?: number;
   /** The at-the-money option when the index reached the entry. */
   @Prop() strike?: number;
   @Prop() optionType?: string;

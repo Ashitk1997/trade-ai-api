@@ -16,10 +16,6 @@ export const forexTag = (s: Pick<ForexAlertSignal, 'strategyId'>) => `#${strateg
 const tfText = (minutes: number) => (minutes % 1440 === 0 ? `${minutes / 1440}D` : minutes % 60 === 0 ? `${minutes / 60}H` : `${minutes}m`);
 const strategyLine = (s: ForexAlertSignal) =>
   `<i>${escapeHtml(findForexAlertStrategy(s.strategyId)?.name ?? s.strategyId)} · ${tfText(s.timeframe)}</i>`;
-function ratio(s: ForexAlertSignal, level: number): string {
-  const risk = Math.abs(s.entry - s.stop);
-  return risk ? `1:${Math.round((Math.abs(level - s.entry) / risk) * 10) / 10}` : '';
-}
 function clock(at?: Date): string {
   return new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true })
     .format(at ?? new Date()).toUpperCase();
@@ -27,8 +23,8 @@ function clock(at?: Date): string {
 const footer = (at?: Date) => [LINE, `🕐 ${clock(at)} IST`];
 const withDisclaimer = (lines: string[]) => [...lines, LINE, ALERT_DISCLAIMER].join('\n');
 const levels = (s: ForexAlertSignal) => [
-  `🎯 TP1   <b>${price(s, s.target1)}</b>   <i>(${ratio(s, s.target1)})</i>`,
-  `🎯 TP2   <b>${price(s, s.target)}</b>   <i>(${ratio(s, s.target)})</i>`,
+  `🎯 TP1   <b>${price(s, s.target1)}</b>`,
+  `🎯 TP2   <b>${price(s, s.target)}</b>`,
   '',
   `🛑 SL     <b>${price(s, s.stop)}</b>`,
 ];
