@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { AccountBanService } from './account-ban.service';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AuthModule } from '../auth/auth.module';
 import { AutoTradeSession, AutoTradeSessionSchema } from '../auto-trade/auto-trade.schema';
@@ -29,6 +30,6 @@ import { CompanyBillingModule } from '../modules/company-billing/company-billing
     ]),
   ],
   controllers: [AdminController, OwnerAdminController],
-  providers: [AdminService, OwnerAdminService],
+  providers: [AdminService, OwnerAdminService, AccountBanService],
 })
 export class AdminModule {}

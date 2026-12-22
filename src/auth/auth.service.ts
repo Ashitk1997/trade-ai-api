@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { InjectModel } from '@nestjs/mongoose';
 import { compare, hash } from 'bcryptjs';
+import { BLOCKED_MESSAGE, setAccountBlockLookup } from './account-block';
 import { Model } from 'mongoose';
 import { LoginDto } from './dto/login.dto';
 import { RegisterDto } from './dto/register.dto';
@@ -36,6 +37,11 @@ export class AuthService implements OnModuleInit {
    * - phone numbers saved before are rewritten to +<country><number> so they can be used to sign in.
    */
   async onModuleInit() {
+    setAccountBlockLookup(async (userId) => {
+      if (!/^[a-f0-9]{24}$/i.test(userId)) return null;
+      const user = await this.users.findById(userId).select('suspended banShowMessage').lean().exec();
+      return user?.suspended ? { showMessage: user.banShowMessage !== false } : null;
+    });
     try {
       const indexes = await this.users.collection.indexes();
       if (indexes.some((i) => i.name === 'email_1')) {
@@ -116,7 +122,8 @@ export class AuthService implements OnModuleInit {
       throw new UnauthorizedException(INVALID_LOGIN);
     }
     if (user.suspended) {
-      throw new UnauthorizedException('This account is suspended. Contact support.');
+      // Without the owner's message it looks like a wrong password.
+      throw new UnauthorizedException(user.banShowMessage === false ? INVALID_LOGIN : BLOCKED_MESSAGE);
     }
 
     return this.issueToken(user);

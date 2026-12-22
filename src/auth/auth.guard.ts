@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Request } from 'express';
+import { accountBlock, blockedError } from './account-block';
 
 export interface AuthenticatedRequest extends Request {
   user: { id: string; email: string; role: 'user' | 'admin' | 'super_admin' };
@@ -26,16 +27,16 @@ export class AuthGuard implements CanActivate {
       throw new UnauthorizedException('Authentication is required.');
     }
 
+    let payload: { sub: string; email: string; role: 'user' | 'admin' | 'super_admin' };
     try {
-      const payload = await this.jwt.verifyAsync<{
-        sub: string;
-        email: string;
-        role: 'user' | 'admin' | 'super_admin';
-      }>(token);
-      request.user = { id: payload.sub, email: payload.email, role: payload.role };
-      return true;
+      payload = await this.jwt.verifyAsync(token);
     } catch {
       throw new UnauthorizedException('Invalid or expired access token.');
     }
+    // A banned user is signed out of every app, not only refused at the next login.
+    const block = await accountBlock(payload.sub);
+    if (block) throw blockedError(block);
+    request.user = { id: payload.sub, email: payload.email, role: payload.role };
+    return true;
   }
 }

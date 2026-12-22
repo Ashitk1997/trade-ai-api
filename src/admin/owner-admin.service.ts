@@ -220,7 +220,7 @@ export class OwnerAdminService {
     }
     const [users, total] = await Promise.all([
       this.col('users')
-        .find(userFilter, { projection: { email: 1, phone: 1, role: 1, suspended: 1, createdAt: 1 } })
+        .find(userFilter, { projection: { email: 1, phone: 1, role: 1, suspended: 1, banReason: 1, bannedAt: 1, createdAt: 1 } })
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -251,6 +251,8 @@ export class OwnerAdminService {
           phone: u.phone ?? null,
           role: u.role,
           suspended: Boolean(u.suspended),
+          banReason: u.banReason ?? null,
+          bannedAt: u.bannedAt ?? null,
           createdAt: u.createdAt,
           planId: s?.planId ?? null,
           status: s?.status ?? null,
@@ -274,7 +276,10 @@ export class OwnerAdminService {
 
   async customerDetail(customerId: string) {
     const oid = this.oid(customerId);
-    const user = await this.col('users').findOne({ _id: oid }, { projection: { email: 1, phone: 1, role: 1, suspended: 1, createdAt: 1 } });
+    const user = await this.col('users').findOne(
+      { _id: oid },
+      { projection: { email: 1, phone: 1, role: 1, suspended: 1, banReason: 1, bannedAt: 1, banShowMessage: 1, createdAt: 1 } },
+    );
     if (!user) throw new NotFoundException('Customer not found.');
     const hasSubscription = (await this.col('subscriptions').countDocuments({ userId: oid })) > 0;
     const monthStartAt = monthStart(0);
@@ -302,7 +307,11 @@ export class OwnerAdminService {
     ]);
     const mine = usage?.rows.find((r) => 'customerId' in r && r.customerId === customerId) ?? null;
     return {
-      customer: { id: customerId, email: user.email || user.phone || '', phone: user.phone ?? null, role: user.role, suspended: Boolean(user.suspended), createdAt: user.createdAt },
+      customer: {
+        id: customerId, email: user.email || user.phone || '', phone: user.phone ?? null, role: user.role,
+        suspended: Boolean(user.suspended), banReason: user.banReason ?? null, bannedAt: user.bannedAt ?? null,
+        banShowMessage: user.suspended ? user.banShowMessage !== false : null, createdAt: user.createdAt,
+      },
       subscription,
       brokerAccounts: accounts.map((a) => ({ id: String(a._id), ...a, _id: undefined })),
       terminals: terminals.map((t) => ({ ...t, _id: undefined, brokerAccountId: String(t.brokerAccountId) })),

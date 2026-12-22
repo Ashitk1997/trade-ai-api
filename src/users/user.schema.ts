@@ -15,8 +15,23 @@ export class User {
   @Prop({ enum: ['user', 'admin', 'super_admin'], default: 'user', required: true })
   role!: 'user' | 'admin' | 'super_admin';
 
+  /** Banned by the owner: no login, signed out of every app, everything stopped (AccountBanService). */
   @Prop({ default: false })
   suspended!: boolean;
+
+  /** Owner's note on the ban; never shown to the user. */
+  @Prop({ trim: true, maxlength: 300 })
+  banReason?: string;
+
+  @Prop({ type: Date })
+  bannedAt?: Date;
+
+  @Prop()
+  bannedBy?: string;
+
+  /** Whether the user is told the account is blocked; without it the app acts as on an ended session. */
+  @Prop()
+  banShowMessage?: boolean;
 
   // ── Profile (all optional, edited by the user on /profile) ──
 

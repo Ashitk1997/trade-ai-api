@@ -13,6 +13,8 @@ import type { UserRole } from '../users/user-role';
 import { Subscription, SubscriptionPlanId } from '../billing/subscription.schema';
 import { BillingService } from '../billing/billing.service';
 import { AdminAudit } from './admin-audit.schema';
+import { forgetAccountBlock } from '../auth/account-block';
+import { AccountBanService } from './account-ban.service';
 
 @Injectable()
 export class AdminService {
@@ -24,6 +26,7 @@ export class AdminService {
     @InjectModel(Subscription.name) private readonly subscriptions: Model<Subscription>,
     @InjectModel(AdminAudit.name) private readonly auditLogs: Model<AdminAudit>,
     private readonly billing: BillingService,
+    private readonly bans: AccountBanService,
   ) {}
 
   async overview() {
@@ -114,13 +117,38 @@ export class AdminService {
     return { id: targetUserId, email: user.email, role: user.role, suspended: user.suspended };
   }
 
-  async setUserSuspended(actorUserId: string, targetUserId: string, suspended: boolean) {
-    this.assertNotSelf(actorUserId, targetUserId, 'suspend your own account');
+  /**
+   * Ban: no login, signed out of every app within 30 s (AuthGuard), and everything running stopped. `showMessage`
+   * (default true) tells the user the account is blocked. Unban only lets the user in again.
+   */
+  async setUserSuspended(
+    actorUserId: string, targetUserId: string, suspended: boolean, options: { reason?: string; showMessage?: boolean } = {},
+  ) {
+    this.assertNotSelf(actorUserId, targetUserId, 'ban your own account');
     const user = await this.requireUser(targetUserId);
+    if (suspended && user.role === 'super_admin') throw new BadRequestException('The owner account cannot be banned.');
     user.suspended = suspended;
+    if (suspended) {
+      user.banReason = options.reason?.trim() || undefined;
+      user.bannedAt = new Date();
+      user.bannedBy = actorUserId;
+      user.banShowMessage = options.showMessage !== false;
+    } else {
+      user.banReason = undefined;
+      user.bannedAt = undefined;
+      user.bannedBy = undefined;
+      user.banShowMessage = undefined;
+    }
     await user.save();
-    await this.recordAudit(actorUserId, suspended ? 'user.suspend' : 'user.unsuspend', targetUserId, { suspended });
-    return { id: targetUserId, email: user.email, role: user.role, suspended: user.suspended };
+    forgetAccountBlock(targetUserId);
+    const stopped = suspended ? await this.bans.stopEverything(targetUserId) : undefined;
+    await this.recordAudit(actorUserId, suspended ? 'user.ban' : 'user.unban', targetUserId, {
+      suspended, ...(suspended ? { reason: user.banReason, showMessage: user.banShowMessage, stopped } : {}),
+    });
+    return {
+      id: targetUserId, email: user.email, role: user.role, suspended: user.suspended,
+      banReason: user.banReason ?? null, bannedAt: user.bannedAt ?? null, banShowMessage: user.banShowMessage ?? null,
+    };
   }
 
   async setUserPlan(actorUserId: string, targetUserId: string, planId: string) {

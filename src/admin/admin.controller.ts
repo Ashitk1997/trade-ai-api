@@ -60,7 +60,7 @@ export class AdminController {
     @Param('userId') userId: string,
     @Body() body: AdminSetSuspendedDto,
   ) {
-    return this.admin.setUserSuspended(request.user.id, userId, body.suspended);
+    return this.admin.setUserSuspended(request.user.id, userId, body.suspended, { reason: body.reason, showMessage: body.showMessage });
   }
 
   @Get('audit')
