@@ -49,24 +49,22 @@ export class TelegramCommandService {
       url.searchParams.set('offset', String(this.updateOffset));
       /** Long-poll (Telegram holds up to ~25s when idle). Client abort must exceed this. */
       url.searchParams.set('timeout', '25');
-      url.searchParams.set('allowed_updates', JSON.stringify(['message']));
+      // channel_post: a command posted in a channel (alert channels), which Telegram does not send as a message.
+      url.searchParams.set('allowed_updates', JSON.stringify(['message', 'channel_post']));
       const response = await telegramFetch(url, {}, 'getUpdates poll', 38_000);
       if (!response) return;
       const payload = (await response.json()) as {
         ok?: boolean;
         result?: Array<{
           update_id: number;
-          message?: {
-            message_id: number;
-            chat: { id: number; type: string };
-            text?: string;
-          };
+          message?: { message_id: number; chat: { id: number; type: string }; text?: string };
+          channel_post?: { message_id: number; chat: { id: number; type: string }; text?: string };
         }>;
       };
       if (!response.ok || !payload.ok || !payload.result?.length) return;
       for (const update of payload.result) {
         this.updateOffset = update.update_id + 1;
-        const message = update.message;
+        const message = update.message ?? update.channel_post;
         if (!message?.text?.startsWith('/')) continue;
         const chatId = telegramBotCanonicalChatId(
           String(message.chat.id),
