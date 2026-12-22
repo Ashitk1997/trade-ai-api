@@ -1,6 +1,6 @@
 import { premiumPlan } from './alert-premium';
 import { Underlying } from '../broker/broker.types';
-import { findStrategy, strategyCode } from '../strategy/strategy.registry';
+import { strategyCode } from '../strategy/strategy.registry';
 import { AlertSignal } from './alert.schemas';
 
 /** Telegram HTML (parse_mode HTML): only these three characters must be escaped. */
@@ -30,8 +30,6 @@ const strike = (s: AlertSignal) => s.strike ?? s.setupStrike ?? Math.round(s.spo
 export const tag = (s: AlertSignal) => `#${strategyCode(s.strategyId)}`;
 /** "NIFTY 25650 CE" */
 export const contract = (s: AlertSignal) => `${s.underlying} ${strike(s)} ${optionType(s)}`;
-const strategyLine = (s: AlertSignal) =>
-  `<i>${escapeHtml(findStrategy(s.strategyId)?.name ?? s.strategyId)} · ${s.timeframe}m</i>`;
 const hasPremiums = (s: AlertSignal) => s.premiumEntry !== undefined && s.premiumStop !== undefined
   && s.premiumTarget1 !== undefined && s.premiumTarget !== undefined;
 const hasSetupPremiums = (s: AlertSignal) => s.setupPremiumEntry !== undefined && s.setupPremiumStop !== undefined
@@ -50,6 +48,8 @@ const expiryText = (expiry?: string) => {
 /** Footer: expiry and IST time. */
 const footer = (s: AlertSignal, at?: Date) => [LINE, `${expiryText(s.expiry)}🕐 ${clock(at)} IST`];
 const withDisclaimer = (lines: string[]) => [...lines, LINE, ALERT_DISCLAIMER].join('\n');
+/** Replies to the signal card (active, TP1, exit, cancelled): short, without time or disclaimer; the card has both. */
+const reply = (lines: string[]) => lines.join('\n');
 
 const whole = (value: number) => Math.round(value);
 
@@ -129,8 +129,8 @@ function exitTitle(s: AlertSignal): { title: string; planned?: number } {
 }
 
 /**
- * Telegram cards (HTML) in the trading-group style: "#BE NIFTY 25100 PE BUY ₹120", TP1 (1:1), TP2 and SL, then the
- * disclaimer. Prices are option premiums once the option is bought; before that, and when no option price was found,
+ * Telegram cards (HTML) in the trading-group style: the signal card ("#BE NIFTY 25100 PE", then BUY, TP1, TP2 and SL,
+ * time and disclaimer), and short replies to it without time or disclaimer. Prices are option premiums once the option is bought; before that, and when no option price was found,
  * index levels. The strategy codes are in strategy.registry.ts.
  */
 export const alertText = {
@@ -145,7 +145,8 @@ export const alertText = {
         `<b>🇮🇳 INDEX OPTION SIGNAL</b>`,
         LINE,
         '',
-        `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY ~${rs(s.setupPremiumEntry!)}</b>`,
+        `${dot(s)} <b>${tag(s)}  ${contract(s)}</b>`,
+        `<b>BUY ~${rs(s.setupPremiumEntry!)}</b>`,
         '',
         `🎯 TP1   <b>~${rs(s.setupPremiumTarget1!)}</b>`,
         `🎯 TP2   <b>~${rs(s.setupPremiumTarget!)}</b>`,
@@ -154,7 +155,6 @@ export const alertText = {
         '',
         '⏳ <i>Waiting for entry. Approx premiums; exact prices come with ✅ ACTIVE.</i>',
         '',
-        strategyLine(s),
         ...footer(s),
       ]);
     }
@@ -163,8 +163,8 @@ export const alertText = {
       `<b>🇮🇳 INDEX OPTION SIGNAL</b>`,
       LINE,
       '',
-      `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY</b>`,
-      `<i>${s.underlying} ${trigger}</i> <b>${num(s.spotEntry)}</b>`,
+      `${dot(s)} <b>${tag(s)}  ${contract(s)}</b>`,
+      `<b>BUY</b> <i>${s.underlying} ${trigger}</i> <b>${num(s.spotEntry)}</b>`,
       '',
       `🎯 TP1   <b>${index(s, tp1)}</b>`,
       `🎯 TP2   <b>${index(s, s.spotTarget)}</b>`,
@@ -173,7 +173,6 @@ export const alertText = {
       '',
       '⏳ <i>Waiting for entry. Premium levels come when it is ACTIVE.</i>',
       '',
-      strategyLine(s),
       ...footer(s),
     ]);
   },
@@ -185,19 +184,17 @@ export const alertText = {
       : {
         buy: `at ${index(s, s.spotAtEntry ?? s.spotEntry)}`, tp1: index(s, tp1), tp2: index(s, s.spotTarget), sl: index(s, s.spotStop),
       };
-    return withDisclaimer([
+    return reply([
       `<b>✅ ACTIVE</b>  ·  <b>${tag(s)}</b>`,
       LINE,
       '',
-      `${dot(s)} <b>${tag(s)}  ${contract(s)}  BUY ${levels.buy}</b>`,
+      `${dot(s)} <b>${contract(s)}  BUY ${levels.buy}</b>`,
       '',
       `🎯 TP1   <b>${levels.tp1}</b>`,
       `🎯 TP2   <b>${levels.tp2}</b>`,
       '',
       `🛑 SL     <b>${levels.sl}</b>`,
-      '',
-      strategyLine(s),
-      ...footer(s, s.entryAt),
+      ...(s.expiry ? ['', expiryText(s.expiry).replace(/ {2}· {2}$/, '')] : []),
     ]);
   },
   target1: (s: AlertSignal) => {
@@ -210,7 +207,7 @@ export const alertText = {
       : s.premiumTarget !== undefined && s.premiumStop !== undefined
         ? `➡️ Next TP2 <b>${rs(s.premiumTarget)}</b>  ·  SL <b>${rs(s.premiumStop)}</b>`
         : `➡️ Next TP2 <b>${index(s, s.spotTarget)}</b>  ·  SL <b>${index(s, s.spotStop)}</b>`;
-    return withDisclaimer([
+    return reply([
       `<b>🎯 TP1 HIT</b>  ·  <b>${tag(s)}</b>`,
       LINE,
       '',
@@ -218,7 +215,6 @@ export const alertText = {
       `${s.premiumEntry === undefined ? '' : `${rs(s.premiumEntry)} → `}<b>${hit}</b>${gain}`,
       '',
       next,
-      ...footer(s),
     ]);
   },
   exit: (s: AlertSignal) => {
@@ -228,7 +224,7 @@ export const alertText = {
     const result = gained !== undefined
       ? `${gained > 0 ? '✅' : gained < 0 ? '❌' : '➖'} <b>${signed(gained, 'points')}</b>${s.target1Done ? '  <i>(both halves)</i>' : ''}`
       : s.points !== undefined ? `${s.points > 0 ? '✅' : s.points < 0 ? '❌' : '➖'} <b>${signed(s.points, 'index points')}</b>` : '';
-    return withDisclaimer([
+    return reply([
       `<b>${title}</b>  ·  <b>${tag(s)}</b>`,
       LINE,
       '',
@@ -236,16 +232,14 @@ export const alertText = {
       ...(price !== undefined ? [`${s.premiumEntry === undefined ? '' : `${rs(s.premiumEntry)} → `}<b>${rs(price)}</b>`] : []),
       ...(s.exitReason === 'LATE_SQUARE_OFF' ? ['<i>The server was down at 3:15 PM.</i>'] : []),
       ...(result ? ['', result] : []),
-      ...footer(s, s.exitAt),
     ]);
   },
-  cancelled: (s: AlertSignal) => withDisclaimer([
+  cancelled: (s: AlertSignal) => reply([
     `<b>❎ SETUP CANCELLED</b>  ·  <b>${tag(s)}</b>`,
     LINE,
     '',
     `${dot(s)} <b>${contract(s)}</b>`,
     escapeHtml(CANCEL_TEXT[s.exitReason ?? ''] ?? String(s.exitReason ?? '')),
-    ...footer(s, s.exitAt),
   ]),
   test: () => withDisclaimer(['✅ <b>India Index Strategies</b>: Telegram alerts are connected to this chat.']),
 };

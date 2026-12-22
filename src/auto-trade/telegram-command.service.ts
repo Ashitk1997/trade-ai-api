@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { ModuleRef } from '@nestjs/core';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { AutoTradeSession, AutoTradeDocument } from './auto-trade.schema';
@@ -12,18 +13,25 @@ import { previousIstCalendarDate } from './telegram-daily-report.util';
 import { telegramBotCanonicalChatId } from '../telegram-group-signals/telegram-chat-id.util';
 import { telegramChatIdsMatch } from '../telegram-group-signals/telegram-entity-resolver';
 import { telegramFetch } from '../telegram-group-signals/telegram-http.util';
+import { AlertReportService } from '../india/alerts/alert-report.service';
+
+/** One India report per chat per minute: anyone in a group can send the command. */
+const INDIA_REPORT_GAP_MS = 60_000;
+const REPORT_COMMANDS = new Set(['/report', '/report_today', '/report_yesterday', '/india_report']);
 
 @Injectable()
 export class TelegramCommandService {
   private readonly logger = new Logger(TelegramCommandService.name);
   private updateOffset = 0;
   private polling = false;
+  private readonly indiaReportAt = new Map<string, number>();
 
   constructor(
     private readonly config: ConfigService,
     private readonly telegram: TelegramAlertService,
     private readonly autoTrade: AutoTradeService,
     @InjectModel(AutoTradeSession.name) private readonly sessions: Model<AutoTradeSession>,
+    private readonly moduleRef: ModuleRef,
   ) {}
 
   enabled(): boolean {
@@ -79,6 +87,11 @@ export class TelegramCommandService {
     const [rawCommand, ...args] = text.split(/\s+/);
     const command = rawCommand.split('@')[0].toLowerCase();
     const allowed = await this.chatAllowed(chatId);
+    // India alert groups: /report sends the India report (the forex report stays for forex-linked chats).
+    if (REPORT_COMMANDS.has(command) && (command === '/india_report' || !allowed)) {
+      const handled = await this.sendIndiaReport(chatId, command === '/report_yesterday' ? 'yesterday' : args[0], command === '/india_report');
+      if (handled) return;
+    }
     if (!allowed && command !== '/help' && command !== '/start') {
       await this.telegram.sendPlainMessage(
         chatId,
@@ -139,6 +152,7 @@ export class TelegramCommandService {
       '/report — today’s Telegram alert report (IST, image + caption)',
       '/report_yesterday — same report for yesterday',
       '/report 2026-03-08 — optional date (YYYY-MM-DD)',
+      '/india_report [yesterday|YYYY-MM-DD] — India index options report (in an India alerts group, /report works too)',
       '',
       'Live alerts still come from the auto-trade engine (~45s). These are for testing only.',
     ].join('\n');
@@ -274,6 +288,37 @@ export class TelegramCommandService {
     }
     const result = await this.autoTrade.sendTelegramDailyReportToChat(chatId, dayKey);
     await this.telegram.sendPlainMessage(chatId, result.message);
+  }
+
+  /**
+   * India alerts daily report in this group. False when the chat has no India alerts and `always` is off, so the caller
+   * goes on with the forex commands.
+   */
+  private async sendIndiaReport(chatId: string, dayArg: string | undefined, always: boolean): Promise<boolean> {
+    let reports: AlertReportService;
+    try {
+      reports = this.moduleRef.get(AlertReportService, { strict: false });
+    } catch {
+      if (always) await this.telegram.sendPlainMessage(chatId, 'India alerts are not available on this server.');
+      return always;
+    }
+    const owner = await reports.ownerOfChat(chatId);
+    if (!owner) {
+      if (always) await this.telegram.sendPlainMessage(chatId, 'This group gets no India alerts, so there is no India report for it.');
+      return always;
+    }
+    const day = this.resolveReportDay(dayArg);
+    if (!day) {
+      await this.telegram.sendPlainMessage(chatId, 'Use /report, /report_yesterday or /report 2026-12-21 (YYYY-MM-DD, IST day).');
+      return true;
+    }
+    const last = this.indiaReportAt.get(chatId) ?? 0;
+    if (Date.now() - last < INDIA_REPORT_GAP_MS) return true;
+    this.indiaReportAt.set(chatId, Date.now());
+    const result = await reports.sendToChat(chatId, day);
+    if (result === 'EMPTY') await this.telegram.sendPlainMessage(chatId, `No India alert on ${day}.`);
+    if (result === 'FAILED') await this.telegram.sendPlainMessage(chatId, 'The India report could not be sent. Try again in a minute.');
+    return true;
   }
 
   private async runOneCycle(chatId: string): Promise<void> {

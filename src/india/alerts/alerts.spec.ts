@@ -145,7 +145,7 @@ describe('India Index Strategies alerts', () => {
     expect(sent[0].chat).toBe('-100123');
     // The signal card: index levels, as the option is bought only at the entry.
     expect(sent[0].text.split('\n').slice(0, 11)).toEqual([
-      '🇮🇳 INDEX OPTION SIGNAL', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE  BUY', 'NIFTY above 101', '',
+      '🇮🇳 INDEX OPTION SIGNAL', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE', 'BUY NIFTY above 101', '',
       '🎯 TP1   NIFTY 105', '🎯 TP2   NIFTY 110', '', '🛑 SL     NIFTY 95', '',
     ]);
     expect(sent[0].text).not.toContain('Qty');
@@ -174,10 +174,12 @@ describe('India Index Strategies alerts', () => {
     // ACTIVE: a reply to the signal card, with the option's premiums.
     expect(sent[1].replyTo).toBe(sent[0].id);
     expect(sent[1].text.split('\n').slice(0, 9)).toEqual([
-      '✅ ACTIVE  ·  #AT', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 #AT  NIFTY 100 CE  BUY ₹3', '',
+      '✅ ACTIVE  ·  #AT', '━━━━━━━━━━━━━━━━━━━━', '', '🟢 NIFTY 100 CE  BUY ₹3', '',
       `🎯 TP1   ${rs(open.premiumTarget1!)}`, `🎯 TP2   ${rs(open.premiumTarget!)}`, '', `🛑 SL     ${rs(open.premiumStop!)}`,
     ]);
-    expect(sent[1].text).toContain('📅 22 Dec expiry  ·  🕐 10:02 AM IST');
+    // A short reply: the expiry, no time or disclaimer (the card has them).
+    expect(sent[1].text.endsWith('\n\n📅 22 Dec expiry')).toBe(true);
+    expect(sent[1].text).not.toMatch(/IST|DISCLAIMER|SEBI/);
     expect(sent[1].text).not.toContain('lot');
 
     market.spot = 106;
@@ -301,7 +303,7 @@ describe('India Index Strategies alerts', () => {
     market.spot = 101;
     await engine.tick(ist('10:01'));
     expect(sent[1].text.split('\n').slice(3, 9)).toEqual([
-      '🟢 #ATO  NIFTY 100 CE  BUY at NIFTY 101', '', '🎯 TP1   NIFTY 107', '🎯 TP2   NIFTY 113', '', '🛑 SL     NIFTY 95',
+      '🟢 NIFTY 100 CE  BUY at NIFTY 101', '', '🎯 TP1   NIFTY 107', '🎯 TP2   NIFTY 113', '', '🛑 SL     NIFTY 95',
     ]);
     market.spot = 107.5;
     await engine.tick(ist('10:02'));
@@ -330,7 +332,7 @@ describe('India Index Strategies alerts', () => {
     market.spot = 101.5;
     await engine.tick(ist('10:01'));
     expect(sent[1].text.split('\n').slice(3, 9)).toEqual([
-      '🟢 #AT  NIFTY 100 CE  BUY at NIFTY 101.5', '', '🎯 TP1   NIFTY 105', '🎯 TP2   NIFTY 110', '', '🛑 SL     NIFTY 95',
+      '🟢 NIFTY 100 CE  BUY at NIFTY 101.5', '', '🎯 TP1   NIFTY 105', '🎯 TP2   NIFTY 110', '', '🛑 SL     NIFTY 95',
     ]);
     expect((await signals.findOne().lean())!.premiumEntry).toBeUndefined();
   });
@@ -344,7 +346,8 @@ describe('India Index Strategies alerts', () => {
     await engine.tick(ist('10:00:05'));
     expect(sent).toHaveLength(1);
     const card = sent[0].text.split('\n');
-    expect(card[3]).toMatch(/^🟢 #AT  NIFTY 100 CE  BUY ~₹\d+$/);
+    expect(card[3]).toBe('🟢 #AT  NIFTY 100 CE');
+    expect(card[4]).toMatch(/^BUY ~₹\d+$/);
     expect(card.find((line) => line.startsWith('🎯 TP1'))).toMatch(/^🎯 TP1   ~₹\d+$/);
     expect(card.find((line) => line.startsWith('🛑 SL'))).toMatch(/^🛑 SL     ~₹\d+$/);
     expect(sent[0].text).not.toContain('NIFTY above');
@@ -447,7 +450,7 @@ describe('India Index Strategies alerts', () => {
     expect(await settings.countDocuments()).toBe(0);
   });
 
-  it('every real message ends with the disclaimer', async () => {
+  it('the signal card ends with the disclaimer; its replies are short, without time or disclaimer', async () => {
     await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
     await addSetting();
     market.bars = [bar('09:50', 99), bar('09:55', 102)];
@@ -457,7 +460,12 @@ describe('India Index Strategies alerts', () => {
     market.spot = 110;
     await engine.tick(ist('10:03'));
     expect(sent.length).toBeGreaterThanOrEqual(3);
-    for (const message of sent) expect(message.html.endsWith(ALERT_DISCLAIMER)).toBe(true);
+    expect(sent[0].html.endsWith(ALERT_DISCLAIMER)).toBe(true);
+    expect(sent[0].text).not.toMatch(/· \d+m/);
+    for (const message of sent.slice(1)) {
+      expect(message.replyTo).toBe(sent[0].id);
+      expect(message.text).not.toMatch(/IST|DISCLAIMER|SEBI/);
+    }
   });
 
   it('sends every message format of each strategy as a sample, with the disclaimer', async () => {
@@ -474,8 +482,8 @@ describe('India Index Strategies alerts', () => {
         expect(message.text.startsWith('🧪 SAMPLE')).toBe(true);
         expect(message.text).toContain(`#${strategyCode(strategy.id)}`);
         expect(message.text).toContain(' BANKNIFTY ');
-        expect(message.html.endsWith(ALERT_DISCLAIMER)).toBe(true);
       }
+      expect(sent.map((m) => m.html.endsWith(ALERT_DISCLAIMER))).toEqual([true, false, false, false, false]);
       expect(sent.map((m) => m.text.split('\n')[2]).map((line) => line.replace(/^\S+ /, '').replace(/  ·  #\w+$/, '')))
         .toEqual(['INDEX OPTION SIGNAL', 'ACTIVE', 'TP1 HIT', 'TP2 HIT', 'SETUP CANCELLED']);
       // The card first, the next three reply to it; the cancelled one is a card of its own.
@@ -504,7 +512,7 @@ describe('India Index Strategies alerts', () => {
       tradingDay: day, barTime: Math.random(), status: 'CLOSED', entryType: 'STOP', spotEntry: 101, spotStop: 95, spotTarget: 110,
       target1Done: false, exitRequested: false, ...extra,
     });
-    const reports = () => new AlertReportService(channels, signals, sender as unknown as AlertSender);
+    const reports = () => new AlertReportService(channels, signals, settings, sender as unknown as AlertSender);
 
     it('adds up option points and rupees for 1 lot from entered trades; cancelled ones are only counted', async () => {
       await signal({
@@ -551,6 +559,48 @@ describe('India Index Strategies alerts', () => {
       await reports().tick(ist('16:00'));
       // Sent once; u2 had no alert that day, so nothing.
       expect(photos).toHaveLength(1);
+    });
+
+    it('goes to each group its alerts went to, with only that group\'s alerts', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '' });
+      await signal({ entryAt: at('10:00'), premiumEntry: 100, premiumAtExit: 110, exitReason: 'TARGET', lotSize: 65, paidChatId: '-100111' });
+      await signal({ entryAt: at('11:00'), premiumEntry: 100, premiumAtExit: 90, exitReason: 'STOP_LOSS', lotSize: 65, paidChatId: '-100222' });
+      await reports().tick(ist('15:17'));
+      expect(photos.map((photo) => [photo.chat, photo.caption.includes('+₹650'), photo.caption.includes('−₹650')]).sort())
+        .toEqual([['-100111', true, false], ['-100222', false, true]]);
+      await reports().tick(ist('15:40'));
+      expect(photos).toHaveLength(2);
+    });
+
+    it('a stuck open alert holds the report only until 3:31 PM, and a refused send is tried again', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+      await signal({ status: 'OPEN', entryAt: at('14:00'), premiumEntry: 50, lotSize: 65 });
+      const service = reports();
+      await service.tick(ist('15:25'));
+      expect(photos).toHaveLength(0);
+
+      const send = sender.sendPhoto;
+      sender.sendPhoto = async () => false;
+      await reports().tick(ist('15:31:10'));
+      expect(photos).toHaveLength(0);
+      expect((await channels.findOne({ ownerId: 'u1' }).lean())!).toMatchObject({ reportDay: '', reportError: expect.stringContaining('could not be sent') });
+
+      sender.sendPhoto = send;
+      await reports().tick(ist('15:32'));
+      expect(photos).toHaveLength(1);
+      expect(photos[0].chat).toBe('-100123');
+      expect((await channels.findOne({ ownerId: 'u1' }).lean())!).toMatchObject({ reportDay: day, reportError: '' });
+    });
+
+    it('/report: sends the report of the group the command came from', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+      await settings.create({ ownerId: 'u1', strategyId: TEST_STRATEGY.id, underlying: 'BANKNIFTY', timeframe: 5, slBufferPoints: 0, telegramChatId: '-100555' });
+      await signal({ entryAt: at('10:00'), premiumEntry: 100, premiumAtExit: 110, exitReason: 'TARGET', lotSize: 65 });
+      expect(await reports().sendToChat('-100999', day)).toBe('NOT_LINKED');
+      expect(await reports().sendToChat('-100555', day)).toBe('EMPTY');
+      expect(await reports().sendToChat('-100123', day)).toBe('SENT');
+      expect(await reports().sendToChat('-100123', '2026-12-15')).toBe('EMPTY');
+      expect(photos.map((photo) => photo.chat)).toEqual(['-100123']);
     });
 
     it('sends nothing on a weekend or without a Telegram group', async () => {
