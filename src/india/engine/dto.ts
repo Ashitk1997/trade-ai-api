@@ -1,4 +1,4 @@
-import { IsBoolean, IsIn, ValidateIf, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsIn, ValidateIf, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { UNDERLYINGS } from '../broker/broker.types';
 import { STRATEGIES } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
@@ -58,6 +58,17 @@ export class UpdateDeploymentDto {
 export class ClosePositionsDto {
   @IsIn(['PROFIT', 'LOSS']) which!: 'PROFIT' | 'LOSS';
   @IsOptional() @IsIn(['ALL', 'PAPER', 'LIVE']) mode?: 'ALL' | 'PAPER' | 'LIVE';
+}
+
+/** Positions page history: trades closed between two IST days (at most a year back), with filters. Query strings. */
+export class PositionHistoryDto {
+  @Matches(/^\d{4}-\d{2}-\d{2}$/) from!: string;
+  @Matches(/^\d{4}-\d{2}-\d{2}$/) to!: string;
+  @IsOptional() @IsIn(['ALL', 'PAPER', 'LIVE']) mode?: 'ALL' | 'PAPER' | 'LIVE';
+  @IsOptional() @IsIn([...UNDERLYINGS]) underlying?: string;
+  @IsOptional() @IsString() @MaxLength(60) strategyId?: string;
+  @IsOptional() @IsIn(['ALL', 'PROFIT', 'LOSS']) result?: 'ALL' | 'PROFIT' | 'LOSS';
+  @IsOptional() @Matches(/^[1-9]\d{0,4}$/) page?: string;
 }
 
 /** Live trading limits. */

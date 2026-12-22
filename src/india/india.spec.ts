@@ -727,6 +727,12 @@ describe('India paper trading', () => {
     });
     const quantity = page.body.open[0].quantity as number;
     expect(page.body.open[0].pnl).toBe(10 * quantity);
+    // Capital = premium paid for the whole quantity; charges estimated for the buy and a sale at the price now.
+    const row = page.body.open[0];
+    expect(row.capital).toBe(Math.round(entry * quantity * 100) / 100);
+    expect(row.charges).toBeGreaterThan(40);
+    expect(row.netPnl).toBe(Math.round((row.pnl - row.charges) * 100) / 100);
+    expect(page.body.summary.openTotals).toEqual({ pnl: row.pnl, charges: row.charges, netPnl: row.netPnl, capital: row.capital });
     expect(page.body.summary).toMatchObject({ open: 1, profitable: 1, losing: 0, pnl: 10 * quantity, livePnl: 0 });
 
     expect((await call('POST', '/india/positions/close', { which: 'LOSS' })).body).toEqual({ ok: true, closing: 0 });
@@ -739,6 +745,38 @@ describe('India paper trading', () => {
     expect((await call('POST', '/india/positions/close', { which: 'PROFIT' })).body).toEqual({ ok: true, closing: 0 });
     await run(ist('10:34:00'));
     expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'MANUAL', pnl: 10 * quantity });
+
+    // Closed today: in the Closed tab with its capital and charges (two orders: buy and sell).
+    const now = jest.spyOn(Date, 'now').mockReturnValue(ist('15:00:00') * 1000);
+    try {
+      const after = (await call('GET', '/india/positions')).body;
+      expect(after.open).toEqual([]);
+      expect(after.closed).toHaveLength(1);
+      expect(after.closed[0]).toMatchObject({ exitReason: 'MANUAL', pnl: 10 * quantity, points: 10, capital: row.capital });
+      expect(after.closed[0].charges).toBeGreaterThan(40);
+      expect(after.summary.closedTotals.netPnl).toBe(after.closed[0].netPnl);
+      expect(after.summary.day.pnl).toBe(10 * quantity);
+    } finally {
+      now.mockRestore();
+    }
+    // Another day: not in today's closed list, but in the history.
+    expect((await call('GET', '/india/positions')).body.closed).toEqual([]);
+    const history = (query: string, user?: typeof OTHER) => call('GET', `/india/positions/history?${query}`, undefined, user);
+    const day = 'from=2026-12-16&to=2026-12-16';
+    const found = (await history(day)).body;
+    expect(found).toMatchObject({ total: 1, page: 1, pages: 1, summary: { trades: 1, wins: 1, winRate: 100, pnl: 10 * quantity } });
+    expect(found.rows[0]).toMatchObject({ tradingDay: '2026-12-16', exitReason: 'MANUAL', capital: row.capital });
+    expect(found.days).toEqual([expect.objectContaining({ day: '2026-12-16', trades: 1, netPnl: found.summary.netPnl })]);
+    expect(found.strategies).toHaveLength(1);
+    expect((await history(`${day}&result=LOSS`)).body.total).toBe(0);
+    expect((await history(`${day}&underlying=BANKNIFTY`)).body.total).toBe(0);
+    expect((await history(`${day}&mode=LIVE`)).body.total).toBe(0);
+    expect((await history(`${day}&mode=PAPER&underlying=NIFTY&result=PROFIT&strategyId=${found.rows[0].strategyId}`)).body.total).toBe(1);
+    expect((await history('from=2026-12-15&to=2026-12-15')).body.total).toBe(0);
+    expect((await history(day, OTHER)).body.total).toBe(0);
+    expect((await history('from=2026-12-17&to=2026-12-16')).status).toBe(400);
+    expect((await history('from=16-12-2026&to=2026-12-16')).status).toBe(400);
+    expect((await history(`${day}&result=WIN`)).status).toBe(400);
   });
 
   it('keeps users apart, hides the token and refuses customers until access is opened', async () => {

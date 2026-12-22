@@ -1,3 +1,5 @@
+import { optionCharges } from '../backtest/charges';
+import { Underlying } from '../broker/broker.types';
 import { findStrategy } from '../strategy/strategy.registry';
 import { heldByOrders } from './live-orders.service';
 import { Trade } from './schemas';
@@ -23,6 +25,29 @@ export function openTradePnl(trade: Trade): { held: number; points: number; pnl:
   };
 }
 
+/** Rupees paid for the option when it was bought: entry premium × the whole quantity bought, before TP1 sold half. */
+export function tradeCapital(trade: Trade): number | undefined {
+  if (trade.entryPrice === undefined || !trade.quantity) return undefined;
+  return round2(trade.entryPrice * trade.quantity);
+}
+
+/**
+ * Estimated brokerage and taxes (backtest/charges.ts, today's rates): the buy, the TP1 sale and the last sale. An open
+ * trade counts the last sale at its price now, as if sold this moment. Dhan's own charges are not read (free plan).
+ */
+export function tradeCharges(trade: Trade, exitPrice: number | undefined, held: number): number | undefined {
+  if (trade.entryPrice === undefined || !trade.quantity || exitPrice === undefined) return undefined;
+  const sold = trade.target1Quantity ?? 0;
+  const sales = [
+    ...(sold && trade.target1Price !== undefined ? [trade.target1Price * sold] : []),
+    ...(held > 0 ? [exitPrice * held] : []),
+  ];
+  return optionCharges(trade.underlying as Underlying, trade.entryPrice * trade.quantity, sales);
+}
+
+const net = (pnl: number | undefined, charges: number | undefined) => (
+  pnl === undefined || charges === undefined ? undefined : round2(pnl - charges));
+
 export type PositionSide = 'PROFIT' | 'LOSS';
 
 /** Whether an open trade is in profit or in loss now; undefined at exactly 0, without a price, or already closing. */
@@ -40,6 +65,7 @@ const contract = (trade: Trade) => (trade.strike !== undefined && trade.optionTy
 /** One open trade for the Positions page. */
 export function positionView(trade: TradeRow) {
   const now = openTradePnl(trade);
+  const charges = now ? tradeCharges(trade, trade.lastPrice, now.held) : undefined;
   return {
     id: String(trade._id),
     mode: trade.mode,
@@ -56,6 +82,9 @@ export function positionView(trade: TradeRow) {
     lastPrice: trade.lastPrice,
     points: now?.points,
     pnl: now?.pnl,
+    capital: tradeCapital(trade),
+    charges,
+    netPnl: net(now?.pnl, charges),
     spotEntry: trade.spotAtEntry ?? trade.spotEntry,
     spotStop: trade.trailStop ?? trade.spotStop,
     spotTarget1: trade.spotTarget1,
@@ -69,8 +98,42 @@ export function positionView(trade: TradeRow) {
   };
 }
 
-/** A setup not bought yet: shown on the page, never closed by the buttons. */
-export function waitingView(trade: TradeRow) {
+/** A trade closed today, with what it made after the estimated charges. */
+export function closedView(trade: TradeRow) {
+  const sold = trade.target1Quantity ?? 0;
+  const held = (trade.quantity ?? 0) - sold;
+  const charges = tradeCharges(trade, trade.exitPrice, held);
+  return {
+    id: String(trade._id),
+    mode: trade.mode,
+    strategyId: trade.strategyId,
+    strategyName: findStrategy(trade.strategyId)?.name ?? trade.strategyId,
+    underlying: trade.underlying,
+    timeframe: trade.timeframe,
+    side: trade.side,
+    contract: contract(trade),
+    lots: trade.lots,
+    quantity: trade.quantity,
+    entryPrice: trade.entryPrice,
+    exitPrice: trade.exitPrice,
+    target1Done: trade.target1Done,
+    target1Price: trade.target1Price,
+    points: trade.entryPrice === undefined || trade.exitPrice === undefined ? undefined : round2(trade.exitPrice - trade.entryPrice),
+    pnl: trade.pnl,
+    capital: tradeCapital(trade),
+    charges,
+    netPnl: net(trade.pnl, charges),
+    exitReason: trade.exitReason,
+    entryAt: trade.entryAt,
+    exitAt: trade.exitAt,
+  };
+}
+
+/**
+ * A setup not bought yet: shown on the page, never closed by the buttons. `premium` is the alert engine's estimate of
+ * the option price at the entry, when one exists; with the lot size it gives the capital the trade would need.
+ */
+export function waitingView(trade: TradeRow, premium?: number, lotSize?: number) {
   return {
     id: String(trade._id),
     mode: trade.mode,
@@ -84,6 +147,8 @@ export function waitingView(trade: TradeRow) {
     spotStop: trade.spotStop,
     spotTarget: trade.spotTarget,
     lots: trade.lots,
+    premium,
+    capital: premium !== undefined && lotSize ? round2(premium * lotSize * trade.lots) : undefined,
     createdAt: trade.createdAt,
   };
 }

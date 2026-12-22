@@ -1,10 +1,10 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Req, UseGuards, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { AuthenticatedRequest } from '../../auth/auth.guard';
 import { TradingAuditInterceptor } from '../../modules/audit/trading-audit.interceptor';
 import { IndiaGuard } from '../common/india.guard';
 import { AccountsService } from './accounts.service';
-import { ClosePositionsDto, ConnectAccountDto, CreateDeploymentDto, FinishLoginDto, LiveLimitsDto, StartLoginDto, UpdateDeploymentDto } from './dto';
+import { ClosePositionsDto, ConnectAccountDto, PositionHistoryDto, CreateDeploymentDto, FinishLoginDto, LiveLimitsDto, StartLoginDto, UpdateDeploymentDto } from './dto';
 import { TradingService } from './trading.service';
 
 /** The page refreshes every 3 seconds, so only the broker login is rate limited. */
@@ -74,6 +74,11 @@ export class TradingController {
   @Get('positions')
   positions(@Req() req: AuthenticatedRequest) {
     return this.trading.positions(req.user.id);
+  }
+
+  @Get('positions/history')
+  positionHistory(@Req() req: AuthenticatedRequest, @Query() query: PositionHistoryDto) {
+    return this.trading.positionHistory(req.user.id, query);
   }
 
   @Post('positions/close')

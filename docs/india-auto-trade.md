@@ -62,11 +62,24 @@ The backtest report shows the previous day's high and low for every trade of eve
 
 ## Positions page
 
-Web `/indian/positions`, app Indian Market → Positions. Every open trade (paper and live) with its profit or loss now:
-the part still held at the engine's last option price plus the half sold at TP1, before brokerage (same sum as the
-live daily loss limit). Setups not bought yet are listed apart and are never closed by the buttons.
+Web `/indian/positions`, app Indian Market → Positions, laid out like a broker's in three tabs (paper and live, with a
+filter):
 
-- `GET /india/positions`: open trades, waiting setups and totals.
+- Open positions: profit or loss now, the part still held at the engine's last option price plus the half sold at TP1
+  (same sum as the live daily loss limit).
+- Closed positions: trades closed today (IST) by default, or any days of the last year (yesterday, 7 or 30 days, this
+  month, custom), filtered by index, strategy and profit or loss, with totals, a net P&L per day and 50 a page.
+- Waiting for entry: setups not bought yet, never closed by the buttons.
+
+Every row has its capital (entry premium × the whole quantity bought) and estimated brokerage and taxes
+(`backtest/charges.ts`, today's rates; an open trade counts the sale at its price now), so a net P&L. Dhan's own charges
+are not read (free plan). A waiting setup's capital uses the alert engine's estimated entry premium for the same setup,
+when an alert row follows it, and the lot size from the broker's public instrument file; otherwise it is empty. The
+P&L box shows today's gross, brokerage and net (open plus closed).
+
+- `GET /india/positions`: `open`, `closed`, `waiting` and `summary` (`openTotals`, `closedTotals`, `day`).
+- `GET /india/positions/history?from=YYYY-MM-DD&to=YYYY-MM-DD&mode=&underlying=&strategyId=&result=ALL|PROFIT|LOSS&page=`:
+  closed trades of those IST days (clamped to the last 365), newest first; `summary` and `days` cover every match.
 - `POST /india/positions/close` `{ which: 'PROFIT' | 'LOSS', mode?: 'ALL' | 'PAPER' | 'LIVE' }`: asks the engine to
   sell every open trade now in profit (or in loss), like the close button. The server decides from its own prices; a
   trade at exactly ₹0 or already closing is left alone. Live trades are sold with real orders.
@@ -102,6 +115,8 @@ Page `/indian/strategies` (web; the India Index Strategies screen in the app). T
 - A user adds one row per strategy + index + timeframe, with an SL buffer. Messages go to the row's chat ID, else to the user's default chat ID (`alert_channels`). Sent with the server bot (`TELEGRAM_BOT_TOKEN`) as HTML cards (`alert-messages.ts`), each with the disclaimer.
 - Paid group: the signal card (index levels) when the setup is found; when the index reaches the entry, a `✅ ACTIVE` reply to it with the option's premiums (entry, TP1, TP2, SL); TP1, exit and cancel messages also reply to the card (`paidMessageId`).
 - Free group (`alert_channels.freeChatId`, optional, with `premiumLink`): only the entry, without SL or targets, once the option's premium is ₹5 (`FREE_STEP`) above the entry; then a `₹125 ++` reply for every ₹5 (each one, also after a jump) until the target premium, and a `🎯 TARGET DONE` reply (also when the index reaches the target). Nothing on a stop loss. Each alert row can switch it off (`sendFree`). The daily report does not go there.
+- Daily report (PNG): after 3:16 PM once every alert of the day is closed, at the latest 3:31 PM (an alert stuck without a price shows as Open). It goes to each group the day's alerts went to, with that group's alerts only, or to the default group when none carries a group. When Telegram refuses it everywhere it is tried again every 30 s until 4:30 PM; `reportError` says why it did not go.
+- Telegram command: `/report`, `/report_yesterday` or `/report 2026-12-21` in an India alerts group (default group, an alert row's group or a group alerts went to) sends that group's report; `/india_report` does the same in any chat, also one linked to forex auto trade, where `/report` stays the forex report. Once a minute per chat.
 - The India worker runs it (`AlertEngineService`, each second next to the paper-trade engine): candles and index prices from the server's Upstox token (`UPSTOX_ANALYTICS_TOKEN`), setups from `strategy/` and entry, TP1 and exit from `engine/rules.ts`, so an alert matches a paper trade and a backtest. The ATM option in the entry message comes from Dhan's public instrument file.
 - Messages: setup, entry (with the ATM option), TP1, exit (with index points; with TP1 half counts at TP1), and a setup that ends without entry (stop or target first, not reached today, switched off). A restart cannot send one twice (unique setting + candle).
 - Plan: the paid feature `india_candlestick` (no trial). The page itself needs only a login, not `INDIA_ACCESS`. Without the plan a row cannot be added or switched on, and the worker sends nothing for it (shown on the row).

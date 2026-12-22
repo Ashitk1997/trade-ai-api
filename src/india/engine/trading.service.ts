@@ -1,8 +1,9 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
+import { AlertSignal } from '../alerts/alert.schemas';
 import { BrokerRegistry } from '../broker/broker.registry';
-import { canTradeLive, UNDERLYINGS } from '../broker/broker.types';
+import { canTradeLive, Underlying, UNDERLYINGS } from '../broker/broker.types';
 import { LeaseLockService } from '../../modules/platform/lease-lock.service';
 import { INDIA_ENGINE_LEASE } from '../common/engine-lease';
 import { IndiaAccessService } from '../common/india-access.service';
@@ -11,16 +12,30 @@ import { istClock, lastClosedBarStart } from '../market/session';
 import { settingsProblem, STRATEGIES } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
-import { CreateDeploymentDto, UpdateDeploymentDto } from './dto';
-import { positionSide, positionView, waitingView } from './positions';
+import { CreateDeploymentDto, PositionHistoryDto, UpdateDeploymentDto } from './dto';
+import { closedView, positionSide, positionView, waitingView } from './positions';
 import { Deployment, Trade } from './schemas';
+
+/** History goes back a year; a page holds 50 trades. */
+const HISTORY_DAYS = 365;
+const HISTORY_PAGE = 50;
+/** YYYY-MM-DD moved by `days` calendar days. */
+const shiftDay = (day: string, days: number) => new Date(Date.parse(`${day}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+
+const setupKey = (row: { strategyId: string; underlying: string; timeframe: number; barTime: number }) => (
+  `${row.strategyId}:${row.underlying}:${row.timeframe}:${row.barTime}`);
 
 /** User actions. They change settings or set a request flag; only EngineService buys and sells. */
 @Injectable()
 export class TradingService {
+  private readonly logger = new Logger(TradingService.name);
+  /** Lot size per index and IST day, from the broker's public instrument file, for the waiting setups' capital. */
+  private readonly lotSizes = new Map<string, Promise<number | undefined>>();
+
   constructor(
     @InjectModel(Deployment.name, INDIA_CONNECTION) private readonly deployments: Model<Deployment>,
     @InjectModel(Trade.name, INDIA_CONNECTION) private readonly trades: Model<Trade>,
+    @InjectModel(AlertSignal.name, INDIA_CONNECTION) private readonly signals: Model<AlertSignal>,
     private readonly accounts: AccountsService,
     private readonly brokers: BrokerRegistry,
     private readonly access: IndiaAccessService,
@@ -147,23 +162,144 @@ export class TradingService {
     return { ok: true };
   }
 
-  /** Positions page: open trades with their profit or loss now, and setups not bought yet. */
+  /**
+   * Positions page, like a broker's: open trades with their profit or loss now, trades closed today, and setups not
+   * bought yet. Each has the capital it uses and the estimated brokerage and taxes.
+   */
   async positions(ownerId: string) {
-    const rows = await this.trades.find({ ownerId, status: { $in: ['WAITING', 'OPEN'] } }).sort({ createdAt: -1 }).lean().exec();
+    const today = istClock(Date.now() / 1000).day;
+    const [rows, closedRows] = await Promise.all([
+      this.trades.find({ ownerId, status: { $in: ['WAITING', 'OPEN'] } }).sort({ createdAt: -1 }).lean().exec(),
+      this.trades
+        .find({ ownerId, status: 'CLOSED', tradingDay: today, entryPrice: { $gt: 0 }, quantity: { $gt: 0 } })
+        .sort({ exitAt: -1 }).lean().exec(),
+    ]);
     const open = rows.filter((trade) => trade.status === 'OPEN').map(positionView);
-    const sum = (list: typeof open) => Math.round(list.reduce((total, row) => total + (row.pnl ?? 0), 0) * 100) / 100;
+    const closed = closedRows.map(closedView);
+    const waitingRows = rows.filter((trade) => trade.status === 'WAITING');
+    const premiums = await this.setupPremiums(waitingRows);
+    const waiting = await Promise.all(waitingRows.map(async (trade) => waitingView(
+      trade,
+      premiums.get(setupKey(trade)),
+      await this.lotSize(trade.underlying as Underlying, trade.spotEntry, today),
+    )));
+
+    const round = (value: number) => Math.round(value * 100) / 100;
+    const add = <T,>(list: T[], pick: (row: T) => number | undefined) => round(list.reduce((total, row) => total + (pick(row) ?? 0), 0));
+    const totals = (list: Array<{ pnl?: number; charges?: number; capital?: number }>) => {
+      const pnl = add(list, (row) => row.pnl);
+      const charges = add(list, (row) => row.charges);
+      return { pnl, charges, netPnl: round(pnl - charges), capital: add(list, (row) => row.capital) };
+    };
+    const openTotals = totals(open);
+    const closedTotals = totals(closed);
     return {
       open,
-      waiting: rows.filter((trade) => trade.status === 'WAITING').map(waitingView),
+      closed,
+      waiting,
       summary: {
         open: open.length,
+        closed: closed.length,
+        waiting: waiting.length,
         profitable: open.filter((row) => !row.closing && (row.pnl ?? 0) > 0).length,
         losing: open.filter((row) => !row.closing && (row.pnl ?? 0) < 0).length,
-        pnl: sum(open),
-        paperPnl: sum(open.filter((row) => row.mode === 'PAPER')),
-        livePnl: sum(open.filter((row) => row.mode === 'LIVE')),
+        pnl: openTotals.pnl,
+        paperPnl: add(open.filter((row) => row.mode === 'PAPER'), (row) => row.pnl),
+        livePnl: add(open.filter((row) => row.mode === 'LIVE'), (row) => row.pnl),
+        openTotals,
+        closedTotals,
+        /** Today: open now plus closed today. */
+        day: {
+          pnl: round(openTotals.pnl + closedTotals.pnl),
+          charges: round(openTotals.charges + closedTotals.charges),
+          netPnl: round(openTotals.netPnl + closedTotals.netPnl),
+        },
       },
     };
+  }
+
+  /**
+   * Positions page history: trades closed on IST days `from` to `to` (at most HISTORY_DAYS back), filtered, newest
+   * first, HISTORY_PAGE a page. The summary and the day totals cover every matching trade, not only the page.
+   */
+  async positionHistory(ownerId: string, query: PositionHistoryDto) {
+    const today = istClock(Date.now() / 1000).day;
+    const oldest = shiftDay(today, -HISTORY_DAYS);
+    const from = query.from < oldest ? oldest : query.from;
+    const to = query.to > today ? today : query.to;
+    if (from > to) throw new BadRequestException('The start date is after the end date.');
+    const filter: Record<string, unknown> = {
+      ownerId, status: 'CLOSED', tradingDay: { $gte: from, $lte: to }, entryPrice: { $gt: 0 }, quantity: { $gt: 0 },
+    };
+    if (query.mode && query.mode !== 'ALL') filter.mode = query.mode;
+    if (query.underlying) filter.underlying = query.underlying;
+    if (query.strategyId) filter.strategyId = query.strategyId;
+    if (query.result === 'PROFIT') filter.pnl = { $gt: 0 };
+    if (query.result === 'LOSS') filter.pnl = { $lt: 0 };
+    const [rows, strategyIds] = await Promise.all([
+      this.trades.find(filter).sort({ exitAt: -1 }).lean().exec(),
+      this.trades.distinct('strategyId', { ownerId, status: 'CLOSED' }).exec() as Promise<string[]>,
+    ]);
+    const all = rows.map(closedView);
+    const round = (value: number) => Math.round(value * 100) / 100;
+    const totals = (list: typeof all) => {
+      const pnl = round(list.reduce((sum, row) => sum + (row.pnl ?? 0), 0));
+      const charges = round(list.reduce((sum, row) => sum + (row.charges ?? 0), 0));
+      return { trades: list.length, wins: list.filter((row) => (row.pnl ?? 0) > 0).length, pnl, charges, netPnl: round(pnl - charges) };
+    };
+    const byDay = new Map<string, typeof all>();
+    rows.forEach((trade, i) => byDay.set(trade.tradingDay, [...(byDay.get(trade.tradingDay) ?? []), all[i]]));
+    const pages = Math.max(1, Math.ceil(all.length / HISTORY_PAGE));
+    const page = Math.min(Number(query.page ?? 1), pages);
+    const summary = totals(all);
+    return {
+      from,
+      to,
+      oldest,
+      page,
+      pages,
+      total: all.length,
+      rows: all.slice((page - 1) * HISTORY_PAGE, page * HISTORY_PAGE).map((row, i) => ({
+        ...row, tradingDay: rows[(page - 1) * HISTORY_PAGE + i].tradingDay,
+      })),
+      days: [...byDay.entries()].map(([day, list]) => ({ day, ...totals(list) })),
+      summary: { ...summary, winRate: summary.trades ? Math.round((summary.wins / summary.trades) * 100) : 0 },
+      strategies: strategyIds.map((id) => ({ id, name: STRATEGIES.find((one) => one.id === id)?.name ?? id }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    };
+  }
+
+  /** The alert engine's estimated entry premium for the same setup (any alert row of that strategy, index and candle). */
+  private async setupPremiums(waiting: Trade[]): Promise<Map<string, number>> {
+    const found = new Map<string, number>();
+    if (!waiting.length) return found;
+    const rows = await this.signals.find({
+      status: 'WAITING',
+      setupPremiumEntry: { $gt: 0 },
+      $or: waiting.map(({ strategyId, underlying, timeframe, barTime }) => ({ strategyId, underlying, timeframe, barTime })),
+    }, { strategyId: 1, underlying: 1, timeframe: 1, barTime: 1, setupPremiumEntry: 1 }).lean().exec();
+    for (const row of rows) found.set(setupKey(row), row.setupPremiumEntry!);
+    return found;
+  }
+
+  /** Only an estimate needs it, so a missing instrument file gives no capital instead of an error. */
+  private lotSize(underlying: Underlying, spot: number, day: string): Promise<number | undefined> {
+    const key = `${underlying}:${day}`;
+    let size = this.lotSizes.get(key);
+    if (!size) {
+      size = (async () => {
+        try {
+          const [first] = this.brokers.list();
+          return first ? (await this.brokers.get(first.id).atmOption(underlying, spot, 'CE', day)).lotSize : undefined;
+        } catch (error) {
+          this.logger.warn(`No lot size for ${underlying}: ${String(error)}`);
+          this.lotSizes.delete(key);
+          return undefined;
+        }
+      })();
+      this.lotSizes.set(key, size);
+    }
+    return size;
   }
 
   /**
