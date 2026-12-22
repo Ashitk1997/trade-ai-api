@@ -113,7 +113,7 @@ export function exitPremium(s: AlertSignal): number | undefined {
 
 /** Short result for a report: TP2, SL, cost, 3:15. */
 export const EXIT_SHORT: Record<string, string> = {
-  TARGET: 'TP2', STOP_LOSS: 'SL', BREAKEVEN: 'SL at cost', SQUARE_OFF: '3:15 exit', LATE_SQUARE_OFF: 'Next day',
+  TARGET: 'TP2', STOP_LOSS: 'SL', BREAKEVEN: 'Cost', SQUARE_OFF: '3:15 exit', LATE_SQUARE_OFF: 'Next day',
 };
 
 /** Title of the exit message, and the planned premium at that exit. */
