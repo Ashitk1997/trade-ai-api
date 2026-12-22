@@ -1,4 +1,6 @@
-import { currentStop, decideExit, decideWaiting, entryReached, firstTargetReached, nextTrailStop } from '../engine/rules';
+import {
+  chasing, currentStop, decideExit, decideWaiting, entryChaseLevel, entryReached, firstTargetReached, nextTrailStop,
+} from '../engine/rules';
 import { isEntryAllowed, istClock, SESSION_OPEN } from '../market/session';
 import { Bar, Setup, Strategy, StrategyParams } from '../strategy/strategy.types';
 
@@ -120,7 +122,17 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
       const decision = decideWaiting(trade, bar.open, bar.time);
       if (decision !== 'ENTER' && decision !== 'WAIT') return null;
       if (decision === 'ENTER') entry = { bar, spot: bar.open, atOpen: true };
-      else if (entryReached(trade, trade.entryType === 'LIMIT' ? worst : best)) {
+      else if (chasing(trade, bar.open)) {
+        // Opened past the chase line: bought only when the index comes back to it, at that line.
+        const level = entryChaseLevel(trade)!;
+        if (!chasing(trade, worst) || worst === level) {
+          entry = { bar, spot: level, atOpen: false };
+          enteredInside = true;
+          // The best price of this minute may be from before the entry. The close is not.
+          best = bar.close;
+        } else if (decideWaiting(trade, best, bar.time) !== 'WAIT') return null;
+        else continue;
+      } else if (entryReached(trade, trade.entryType === 'LIMIT' ? worst : best)) {
         entry = { bar, spot: setup.entry, atOpen: false };
         enteredInside = true;
         // The index moved towards a limit order first, so its best price may be from before the entry. The close is not.

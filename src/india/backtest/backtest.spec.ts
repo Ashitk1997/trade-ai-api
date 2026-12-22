@@ -3,6 +3,7 @@ import { findStrategy } from '../strategy/strategy.registry';
 import { optionCharges } from './charges';
 import { impliedVolatility, nearestExpiry, optionPremium, tradesOn, volatilityFromVix } from './premium';
 import { BacktestTrade, summarize } from './report';
+import { decideWaiting } from '../engine/rules';
 import { followSetup, groupMinutes, optionPrice, runDay } from './simulate';
 
 const DAY = '2026-06-10'; // a Wednesday
@@ -51,6 +52,43 @@ describe('following a setup', () => {
       reason: 'SQUARE_OFF', exit: { spot: 116, atOpen: true },
     });
     expect(follow(BUY, entry, flat('12:00', 111))).toBe('NO_DATA');
+  });
+});
+
+describe('no chasing: past halfway to the target, a breakout waits for the index to come back', () => {
+  // BUY: entry 110, target 150, so the line is 130. SELL: entry 90, target 50, line 70.
+  afterEach(() => { delete process.env.INDIA_ENTRY_CHASE_LIMIT; });
+
+  it('decideWaiting: waits past the line, enters between the entry and it; SL and target still end it', () => {
+    const trade = { side: 'BUY' as const, entryType: 'STOP' as const, spotEntry: 110, spotStop: 90, spotTarget: 150, target1Done: false, tradingDay: DAY };
+    expect(decideWaiting(trade, 135, at('10:20'))).toBe('WAIT');
+    expect(decideWaiting(trade, 129, at('10:21'))).toBe('ENTER');
+    expect(decideWaiting(trade, 150, at('10:22'))).toBe('MISSED');
+    expect(decideWaiting(trade, 90, at('10:22'))).toBe('INVALIDATED');
+    const sell = { ...trade, side: 'SELL' as const, spotEntry: 90, spotStop: 110, spotTarget: 50 };
+    expect(decideWaiting(sell, 65, at('10:20'))).toBe('WAIT');
+    expect(decideWaiting(sell, 71, at('10:20'))).toBe('ENTER');
+    // A limit entry is not a chase.
+    expect(decideWaiting({ ...trade, entryType: 'LIMIT' as const, spotEntry: 140 }, 135, at('10:20'))).toBe('ENTER');
+  });
+
+  it('backtest: a minute opening past the line enters only when it comes back, at the line', () => {
+    expect(follow(BUY, bar('10:15', 135, 140, 131, 138), bar('10:16', 138, 139, 125, 127), bar('10:20', 127, 155, 127, 150))).toMatchObject({
+      reason: 'TARGET', entry: { spot: 130, atOpen: false, bar: { time: at('10:16') } },
+    });
+    // Never back: no trade; on to the target first: dropped.
+    expect(follow(BUY, bar('10:15', 135, 140, 131, 138))).toBeNull();
+    expect(follow(BUY, bar('10:15', 135, 152, 131, 151))).toBeNull();
+    expect(follow(SELL, bar('10:15', 65, 72, 64, 70), bar('10:16', 70, 70, 45, 50))).toMatchObject({ reason: 'TARGET', entry: { spot: 70 } });
+  });
+
+  it('INDIA_ENTRY_CHASE_LIMIT=off removes the rule; another share moves the line', () => {
+    process.env.INDIA_ENTRY_CHASE_LIMIT = 'off';
+    expect(follow(BUY, bar('10:15', 135, 140, 131, 138), bar('10:16', 138, 155, 138, 150))).toMatchObject({ reason: 'TARGET', entry: { spot: 135, atOpen: true } });
+    process.env.INDIA_ENTRY_CHASE_LIMIT = '0.25'; // line 120
+    expect(follow(BUY, bar('10:15', 125, 126, 121, 122))).toBeNull();
+    expect(follow(BUY, bar('10:15', 125, 126, 121, 122), bar('10:16', 122, 123, 118, 119), bar('10:17', 119, 155, 119, 150)))
+      .toMatchObject({ reason: 'TARGET', entry: { spot: 120 } });
   });
 });
 

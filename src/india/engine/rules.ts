@@ -38,6 +38,36 @@ export function entryReached(trade: Pick<Levels, 'side' | 'entryType' | 'spotEnt
   return reached(trade.side, spot, trade.spotEntry);
 }
 
+/**
+ * No chasing: a breakout (STOP) entry is not bought while the index is already this share of the way from the entry
+ * to the target; the setup keeps waiting and is bought when the index comes back between the entry and that line.
+ * The SL, the target (MISSED) and 3:15 still end it as before. 0.5 = halfway (1:1 with a 1:2 target).
+ *
+ * To remove the rule: set INDIA_ENTRY_CHASE_LIMIT=off (or 0) in the API and worker .env and restart them. Backtests
+ * read the same value, so they keep matching live trading. Read at each call, so tests can change it.
+ */
+export const DEFAULT_ENTRY_CHASE_LIMIT = 0.5;
+export function entryChaseLimit(): number | undefined {
+  const raw = (process.env.INDIA_ENTRY_CHASE_LIMIT ?? '').trim().toLowerCase();
+  if (raw === '') return DEFAULT_ENTRY_CHASE_LIMIT;
+  if (raw === 'off' || raw === 'false' || raw === 'none') return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 && value < 1 ? value : value === 0 ? undefined : DEFAULT_ENTRY_CHASE_LIMIT;
+}
+
+/** The index level past which a breakout entry waits (see entryChaseLimit); undefined when the rule is off or for LIMIT. */
+export function entryChaseLevel(trade: Pick<Levels, 'side' | 'entryType' | 'spotEntry' | 'spotTarget'>): number | undefined {
+  const limit = entryChaseLimit();
+  if (limit === undefined || trade.entryType === 'LIMIT') return undefined;
+  return trade.spotEntry + (trade.spotTarget - trade.spotEntry) * limit;
+}
+
+/** True when the index has broken the entry but is already past the chase line: wait for it to come back. */
+export function chasing(trade: Pick<Levels, 'side' | 'entryType' | 'spotEntry' | 'spotTarget'>, spot: number): boolean {
+  const level = entryChaseLevel(trade);
+  return level !== undefined && reached(trade.side, spot, level);
+}
+
 /** What to do with a setup that is waiting for the index to reach its entry. */
 export function decideWaiting(trade: Levels, spot: number | undefined, now: number): 'ENTER' | 'WAIT' | ExitReason {
   const clock = istClock(now);
@@ -46,6 +76,7 @@ export function decideWaiting(trade: Levels, spot: number | undefined, now: numb
   if (stopped(trade, spot)) return 'INVALIDATED';
   // A limit order keeps waiting when the index runs away from it.
   if (trade.entryType !== 'LIMIT' && reached(trade.side, spot, trade.spotTarget)) return 'MISSED';
+  if (chasing(trade, spot)) return 'WAIT';
   return entryReached(trade, spot) ? 'ENTER' : 'WAIT';
 }
 
