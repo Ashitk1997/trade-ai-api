@@ -11,6 +11,8 @@ export interface ReportRow {
   exit?: number;
   result: string;
   points?: number;
+  /** One lot's quantity (the report is always for 1 lot); undefined before the option was known. */
+  lotSize?: number;
   /** Points × one lot's size, whatever lots the alert was set to; undefined without a lot size or an option price. */
   rupees?: number;
 }
@@ -26,6 +28,12 @@ export interface DailyReport {
   /** Rows without an option price: not in the totals. */
   unpriced: number;
 }
+
+/**
+ * One lot's quantity when the alert has none (no option was found at the entry): NIFTY 65, BANKNIFTY 30, SENSEX 20.
+ * The option's own lot size, read from the broker at the entry, comes first; change these when the exchange does.
+ */
+export const DEFAULT_LOT_SIZE: Record<string, number> = { NIFTY: 65, BANKNIFTY: 30, SENSEX: 20 };
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -48,6 +56,7 @@ export function buildReport(day: string, signals: AlertSignal[]): DailyReport {
   const rows = entered.map((s): ReportRow => {
     const exit = exitPremium(s);
     const points = exit === undefined ? undefined : optionPoints(s, exit);
+    const lotSize = s.lotSize ?? DEFAULT_LOT_SIZE[s.underlying];
     return {
       time: istTime(s.entryAt),
       code: tag(s),
@@ -56,7 +65,8 @@ export function buildReport(day: string, signals: AlertSignal[]): DailyReport {
       exit: exit === undefined ? undefined : Math.round(exit),
       result: s.status === 'OPEN' ? 'Open' : `${EXIT_SHORT[s.exitReason ?? ''] ?? s.exitReason ?? ''}${s.target1Done ? ' (TP1 ✓)' : ''}`,
       points,
-      rupees: points !== undefined && s.lotSize ? points * s.lotSize : undefined,
+      lotSize,
+      rupees: points !== undefined && lotSize ? points * lotSize : undefined,
     };
   });
   const priced = rows.filter((row) => row.points !== undefined);
@@ -94,7 +104,7 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
     `<text x="${x}" y="${y}" font-family="${FONT}" font-size="${size}" font-weight="${weight}" fill="${fill}" text-anchor="${anchor}">${escapeHtml(value)}</text>`;
 
   const tiles = [
-    { label: 'TOTAL P&L', value: inr(report.rupees), color: toneOf(report.rupees) },
+    { label: 'TOTAL P&L · 1 LOT', value: inr(report.rupees), color: toneOf(report.rupees) },
     { label: 'OPTION POINTS', value: pts(report.points), color: toneOf(report.points) },
     { label: 'TRADES', value: String(report.trades), color: '#e2e8f0' },
     { label: 'WIN RATE', value: `${rate}%`, color: rate >= 50 ? GREEN : report.trades ? RED : '#e2e8f0' },
@@ -109,12 +119,13 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
 
   const cols = [
     { label: 'TIME', x: pad + 20, anchor: 'start' },
-    { label: 'STRATEGY', x: pad + 150, anchor: 'start' },
-    { label: 'OPTION', x: pad + 270, anchor: 'start' },
-    { label: 'ENTRY', x: pad + 610, anchor: 'end' },
-    { label: 'EXIT', x: pad + 710, anchor: 'end' },
-    { label: 'RESULT', x: pad + 740, anchor: 'start' },
-    { label: 'POINTS', x: pad + 975, anchor: 'end' },
+    { label: 'STRATEGY', x: pad + 135, anchor: 'start' },
+    { label: 'OPTION', x: pad + 235, anchor: 'start' },
+    { label: 'LOT', x: pad + 470, anchor: 'start' },
+    { label: 'ENTRY', x: pad + 680, anchor: 'end' },
+    { label: 'EXIT', x: pad + 770, anchor: 'end' },
+    { label: 'RESULT', x: pad + 795, anchor: 'start' },
+    { label: 'POINTS', x: pad + 990, anchor: 'end' },
     { label: 'P&L', x: W - pad - 20, anchor: 'end' },
   ];
   const head = `<rect x="${pad}" y="${tableTop}" width="${W - pad * 2}" height="44" rx="10" fill="#16233a"/>
@@ -128,11 +139,12 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
         ${text(cols[0].x, mid, row.time, 19, '#cbd5e1')}
         ${text(cols[1].x, mid, row.code, 19, GOLD, 700)}
         ${text(cols[2].x, mid, row.contract, 19, '#f1f5f9', 600)}
-        ${text(cols[3].x, mid, row.entry === undefined ? '—' : `₹${row.entry}`, 19, '#cbd5e1', 400, 'end')}
-        ${text(cols[4].x, mid, row.exit === undefined ? '—' : `₹${row.exit}`, 19, '#cbd5e1', 400, 'end')}
-        ${text(cols[5].x, mid, row.result, 19, resultColor, 600)}
-        ${text(cols[6].x, mid, row.points === undefined ? '—' : pts(row.points), 19, toneOf(row.points), 700, 'end')}
-        ${text(cols[7].x, mid, row.rupees === undefined ? '—' : inr(row.rupees), 19, toneOf(row.rupees), 700, 'end')}`;
+        ${text(cols[3].x, mid, row.lotSize ? `1 lot · ${row.lotSize} qty` : '1 lot', 17, '#cbd5e1')}
+        ${text(cols[4].x, mid, row.entry === undefined ? '—' : `₹${row.entry}`, 19, '#cbd5e1', 400, 'end')}
+        ${text(cols[5].x, mid, row.exit === undefined ? '—' : `₹${row.exit}`, 19, '#cbd5e1', 400, 'end')}
+        ${text(cols[6].x, mid, row.result, 19, resultColor, 600)}
+        ${text(cols[7].x, mid, row.points === undefined ? '—' : pts(row.points), 19, toneOf(row.points), 700, 'end')}
+        ${text(cols[8].x, mid, row.rupees === undefined ? '—' : inr(row.rupees), 19, toneOf(row.rupees), 700, 'end')}`;
     }).join('\n')
     : text(W / 2, tableTop + 52 + 36, 'No trade was entered on this day.', 19, '#8aa0bd', 400, 'middle');
 

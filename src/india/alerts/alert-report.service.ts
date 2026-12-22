@@ -23,8 +23,8 @@ const CHECK_EVERY_S = 30;
 /**
  * The daily P&L report of a user's India alerts: a PNG sent after 3:16 PM, once every trade of the day is closed (at
  * the latest 3:31 PM), and the same picture for download and for the /report command. It goes to each group the
- * day's alerts went to, with that group's alerts only; without one, to the default group. Days without an entered or
- * cancelled alert (holidays, weekends) send nothing.
+ * day's alerts went to, with that group's alerts only; without one, to the default group. The free group, when set,
+ * gets the whole day's report. Days without an entered or cancelled alert (holidays, weekends) send nothing.
  */
 @Injectable()
 export class AlertReportService {
@@ -55,8 +55,11 @@ export class AlertReportService {
    * signal was sent to), or null when none.
    */
   async ownerOfChat(chatId: string): Promise<{ ownerId: string; isDefault: boolean } | null> {
-    const channels = await this.channels.find({ telegramChatId: { $ne: '' } }, { ownerId: 1, telegramChatId: 1 }).lean().exec();
-    const byDefault = channels.find((row) => telegramChatIdsMatch(row.telegramChatId, chatId));
+    const channels = await this.channels.find(
+      { $or: [{ telegramChatId: { $ne: '' } }, { freeChatId: { $ne: '' } }] }, { ownerId: 1, telegramChatId: 1, freeChatId: 1 },
+    ).lean().exec();
+    // The free group gets the whole day, like the default group.
+    const byDefault = channels.find((row) => telegramChatIdsMatch(row.telegramChatId, chatId) || telegramChatIdsMatch(row.freeChatId ?? '', chatId));
     if (byDefault) return { ownerId: byDefault.ownerId, isDefault: true };
     const settings = await this.settings.find({ telegramChatId: { $ne: '' } }, { ownerId: 1, telegramChatId: 1 }).lean().exec();
     const bySetting = settings.find((row) => telegramChatIdsMatch(row.telegramChatId, chatId));
@@ -118,6 +121,9 @@ export class AlertReportService {
     const targets: Array<{ chatId: string; own: boolean }> = groups.length
       ? groups.map((chatId) => ({ chatId, own: true }))
       : channel?.telegramChatId ? [{ chatId: channel.telegramChatId, own: false }] : [];
+    // The free group: the whole day's report, once, unless it is already one of the groups.
+    const free = channel?.freeChatId ?? '';
+    if (free && !targets.some((target) => telegramChatIdsMatch(target.chatId, free))) targets.push({ chatId: free, own: false });
     if (!targets.length) {
       if (channel && !channel.reportError) {
         await this.channels.updateOne({ _id: channel._id }, { $set: { reportError: 'No Telegram group for the daily report. Set a default group.' } }).exec();
@@ -158,7 +164,7 @@ export function reportCaption(report: DailyReport): string {
     `📊 <b>India Index Options · Daily Report</b>`,
     escapeHtml(dayTitle(report.day)),
     '',
-    `${report.rupees >= 0 ? '✅' : '❌'} <b>${rupees}</b>  ·  ${sign(report.points)}${Math.abs(Math.round(report.points))} points  ·  ${report.trades} trade${report.trades === 1 ? '' : 's'}`,
+    `${report.rupees >= 0 ? '✅' : '❌'} <b>${rupees}</b>  ·  ${sign(report.points)}${Math.abs(Math.round(report.points))} points  ·  ${report.trades} trade${report.trades === 1 ? '' : 's'}  ·  1 lot each`,
     '',
     '<i>Not SEBI registered. Educational only — not investment advice.</i>',
   ].join('\n');

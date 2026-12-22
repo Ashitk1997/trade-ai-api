@@ -530,6 +530,9 @@ describe('India Index Strategies alerts', () => {
       expect(report.rows.map((row) => [row.time, row.result, row.points, row.rupees])).toEqual([
         ['9:30 AM', 'SL', -10, -650], ['10:00 AM', 'TP2 (TP1 ✓)', 23, 1495], ['11:00 AM', '3:15 exit', undefined, undefined],
       ]);
+      // Without a lot size of its own, NIFTY's 65.
+      const fallback = buildReport(day, [{ ...(await signals.findOne({ premiumEntry: 120 }).lean())!, lotSize: undefined }]);
+      expect(fallback.rows[0]).toMatchObject({ lotSize: 65, rupees: 23 * 65 });
       // Always 1 lot: the alert set to 2 lots counts 23 × 65, not 23 × 2 × 65.
       expect(report).toMatchObject({ trades: 3, wins: 1, points: 13, rupees: 845, cancelled: 1, unpriced: 1 });
     });
@@ -570,6 +573,17 @@ describe('India Index Strategies alerts', () => {
         .toEqual([['-100111', true, false], ['-100222', false, true]]);
       await reports().tick(ist('15:40'));
       expect(photos).toHaveLength(2);
+    });
+
+    it('the free group gets the whole day, the paid groups their own alerts', async () => {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: '-100777' });
+      await signal({ entryAt: at('10:00'), premiumEntry: 100, premiumAtExit: 110, exitReason: 'TARGET', lotSize: 65, paidChatId: '-100111' });
+      await signal({ entryAt: at('11:00'), premiumEntry: 100, premiumAtExit: 90, exitReason: 'STOP_LOSS', lotSize: 65, paidChatId: '-100222' });
+      await reports().tick(ist('15:17'));
+      expect(photos.map((photo) => photo.chat).sort()).toEqual(['-100111', '-100222', '-100777']);
+      expect(photos.find((photo) => photo.chat === '-100777')!.caption).toContain('2 trades');
+      expect(await reports().sendToChat('-100777', day)).toBe('SENT');
+      expect(photos[photos.length - 1].caption).toContain('2 trades');
     });
 
     it('a stuck open alert holds the report only until 3:31 PM, and a refused send is tried again', async () => {
