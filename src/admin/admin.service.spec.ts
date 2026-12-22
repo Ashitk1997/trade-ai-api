@@ -13,6 +13,8 @@ jest.mock('@nestjs/mongoose', () => ({
   SchemaFactory: { createForClass: () => ({ index: () => undefined }) },
 }));
 
+// The ban service pulls in the broker and Telegram modules; the tests pass their own.
+jest.mock('./account-ban.service', () => ({ AccountBanService: class AccountBanService {} }));
 import { AdminService } from './admin.service';
 import type { BillingService } from '../billing/billing.service';
 
