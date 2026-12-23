@@ -64,8 +64,8 @@ export class AlertEngineService {
     const active = await this.signals.find({ status: { $in: ['WAITING', 'OPEN'] } }).exec();
     if (!active.length) return;
     const keyOf = (signal: AlertSignal) => this.upstox.indexKey(signal.underlying as Underlying);
-    // Options followed for the free group are priced in the same call.
-    const optionKeys = active.filter(followsFree).map((signal) => signal.optionKey!);
+    // Open options are priced in the same call: their high for the report, and the free group's steps.
+    const optionKeys = active.filter((signal) => signal.status === 'OPEN' && signal.optionKey).map((signal) => signal.optionKey!);
     let prices: Map<string, number>;
     try {
       prices = await this.upstox.prices([...new Set([...active.map(keyOf), ...optionKeys])]);
@@ -76,7 +76,7 @@ export class AlertEngineService {
     for (const signal of active) {
       const spot = prices.get(keyOf(signal));
       if (signal.status === 'WAITING') await this.followWaiting(signal, spot, now);
-      else await this.followOpen(signal, spot, now, followsFree(signal) ? prices.get(signal.optionKey!) : undefined);
+      else await this.followOpen(signal, spot, now, signal.optionKey ? prices.get(signal.optionKey) : undefined);
     }
   }
 
@@ -102,6 +102,7 @@ export class AlertEngineService {
           lotSize: option.lotSize,
         } : {}),
         ...premiums,
+        ...(premiums.premiumEntry === undefined ? {} : { premiumHigh: premiums.premiumEntry }),
         ...(freeChatId ? { freeChatId } : {}),
       },
     }, { returnDocument: 'after' }).exec();
@@ -110,9 +111,10 @@ export class AlertEngineService {
 
   private async followOpen(signal: AlertSignalDocument, spot: number | undefined, now: number, optionLtp?: number) {
     const open = { _id: signal._id, status: 'OPEN' as const };
+    if (optionLtp !== undefined) await this.trackHigh(signal, optionLtp);
     const reason = decideExit(signal, spot, now);
     if (!reason) {
-      if (optionLtp !== undefined) await this.followFree(signal, optionLtp);
+      if (optionLtp !== undefined && followsFree(signal)) await this.followFree(signal, optionLtp);
       if (messageTargetReached(signal, spot)) {
         const done = await this.signals.findOneAndUpdate(
           { ...open, alertTarget1Done: false }, { $set: { alertTarget1Done: true } }, { returnDocument: 'after' },
@@ -136,11 +138,19 @@ export class AlertEngineService {
         ...(exitSpot === undefined ? {} : { spotAtExit: exitSpot, points: points(signal, exitSpot) }),
         ...(premiumAtExit === undefined ? {} : { premiumAtExit }),
       },
+      ...(premiumAtExit === undefined ? {} : { $max: { premiumHigh: premiumAtExit } }),
     }, { returnDocument: 'after' }).exec();
     if (done) await this.notify(done, alertText.exit(done));
     if (done?.exitReason === 'TARGET' && done.freeMessageId !== undefined && !done.freeDone) {
       await this.freeTarget(done, done.premiumAtExit ?? done.premiumTarget!);
     }
+  }
+
+  /** The highest option price of an open signal, kept for the daily report. Written only when it rises. */
+  private async trackHigh(signal: AlertSignalDocument, ltp: number): Promise<void> {
+    if (!(ltp > 0) || (signal.premiumHigh !== undefined && ltp <= signal.premiumHigh)) return;
+    await this.signals.updateOne({ _id: signal._id, status: 'OPEN' }, { $max: { premiumHigh: ltp } }).exec();
+    signal.premiumHigh = ltp;
   }
 
   /** The free group of the signal's user, when its setting sends entries there. */

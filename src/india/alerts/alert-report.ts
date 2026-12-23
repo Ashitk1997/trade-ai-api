@@ -15,6 +15,10 @@ export interface ReportRow {
   lotSize?: number;
   /** Points × one lot's size, whatever lots the alert was set to; undefined without a lot size or an option price. */
   rupees?: number;
+  /** Highest option price from the entry to the exit, and its points and 1-lot rupees; undefined for older alerts. */
+  high?: number;
+  highPoints?: number;
+  highRupees?: number;
 }
 
 export interface DailyReport {
@@ -25,6 +29,8 @@ export interface DailyReport {
   wins: number;
   points: number;
   rupees: number;
+  /** 1-lot rupees had every trade been sold at its high (rows with a high only); undefined when none has one. */
+  highRupees?: number;
   /** Rows without an option price: not in the totals. */
   unpriced: number;
 }
@@ -57,6 +63,9 @@ export function buildReport(day: string, signals: AlertSignal[]): DailyReport {
     const exit = exitPremium(s);
     const points = exit === undefined ? undefined : optionPoints(s, exit);
     const lotSize = s.lotSize ?? DEFAULT_LOT_SIZE[s.underlying];
+    const best = s.premiumEntry === undefined || s.premiumHigh === undefined ? undefined : Math.max(s.premiumHigh, exit ?? 0);
+    // Whole points, like the POINTS column.
+    const highPoints = best === undefined ? undefined : Math.max(0, Math.round(best - s.premiumEntry!));
     return {
       time: istTime(s.entryAt),
       code: tag(s),
@@ -67,8 +76,12 @@ export function buildReport(day: string, signals: AlertSignal[]): DailyReport {
       points,
       lotSize,
       rupees: points !== undefined && lotSize ? points * lotSize : undefined,
+      high: best === undefined ? undefined : Math.round(best),
+      highPoints,
+      highRupees: highPoints !== undefined && lotSize ? highPoints * lotSize : undefined,
     };
   });
+  const withHigh = rows.filter((row) => row.highRupees !== undefined);
   const priced = rows.filter((row) => row.points !== undefined);
   return {
     day,
@@ -78,6 +91,7 @@ export function buildReport(day: string, signals: AlertSignal[]): DailyReport {
     wins: priced.filter((row) => row.points! > 0).length,
     points: priced.reduce((sum, row) => sum + row.points!, 0),
     rupees: priced.reduce((sum, row) => sum + (row.rupees ?? 0), 0),
+    highRupees: withHigh.length ? withHigh.reduce((sum, row) => sum + row.highRupees!, 0) : undefined,
     unpriced: rows.length - priced.length,
   };
 }
@@ -92,7 +106,7 @@ const toneOf = (value?: number) => (value === undefined || value === 0 ? '#cbd5e
 
 /** The report as an SVG card (dark, like the Telegram alerts). */
 export function reportSvg(report: DailyReport, groupName = ''): string {
-  const W = 1200;
+  const W = 1520;
   const pad = 48;
   const rowH = 58;
   const tableTop = 330;
@@ -105,11 +119,12 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
 
   const tiles = [
     { label: 'TOTAL P&L · 1 LOT', value: inr(report.rupees), color: toneOf(report.rupees) },
+    { label: 'HIGH P&L · 1 LOT', value: report.highRupees === undefined ? '—' : inr(report.highRupees), color: toneOf(report.highRupees) },
     { label: 'OPTION POINTS', value: pts(report.points), color: toneOf(report.points) },
     { label: 'TRADES', value: String(report.trades), color: '#e2e8f0' },
     { label: 'WIN RATE', value: `${rate}%`, color: rate >= 50 ? GREEN : report.trades ? RED : '#e2e8f0' },
   ];
-  const tileW = (W - pad * 2 - 3 * 18) / 4;
+  const tileW = (W - pad * 2 - (tiles.length - 1) * 18) / tiles.length;
   const tileSvg = tiles.map((tile, i) => {
     const x = pad + i * (tileW + 18);
     return `<rect x="${x}" y="170" width="${tileW}" height="118" rx="16" fill="#111c2e" stroke="#22324a"/>
@@ -126,7 +141,9 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
     { label: 'EXIT', x: pad + 770, anchor: 'end' },
     { label: 'RESULT', x: pad + 795, anchor: 'start' },
     { label: 'POINTS', x: pad + 990, anchor: 'end' },
-    { label: 'P&L', x: W - pad - 20, anchor: 'end' },
+    { label: 'P&L', x: pad + 1110, anchor: 'end' },
+    { label: 'HIGH', x: pad + 1270, anchor: 'end' },
+    { label: 'HIGH P&L', x: W - pad - 20, anchor: 'end' },
   ];
   const head = `<rect x="${pad}" y="${tableTop}" width="${W - pad * 2}" height="44" rx="10" fill="#16233a"/>
     ${cols.map((c) => text(c.x, tableTop + 29, c.label, 15, '#8aa0bd', 700, c.anchor)).join('')}`;
@@ -144,7 +161,9 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
         ${text(cols[5].x, mid, row.exit === undefined ? '—' : `₹${row.exit}`, 19, '#cbd5e1', 400, 'end')}
         ${text(cols[6].x, mid, row.result, 19, resultColor, 600)}
         ${text(cols[7].x, mid, row.points === undefined ? '—' : pts(row.points), 19, toneOf(row.points), 700, 'end')}
-        ${text(cols[8].x, mid, row.rupees === undefined ? '—' : inr(row.rupees), 19, toneOf(row.rupees), 700, 'end')}`;
+        ${text(cols[8].x, mid, row.rupees === undefined ? '—' : inr(row.rupees), 19, toneOf(row.rupees), 700, 'end')}
+        ${text(cols[9].x, mid, row.high === undefined ? '—' : `₹${row.high} · ${pts(row.highPoints!)}`, 19, toneOf(row.highPoints), 600, 'end')}
+        ${text(cols[10].x, mid, row.highRupees === undefined ? '—' : inr(row.highRupees), 19, toneOf(row.highRupees), 700, 'end')}`;
     }).join('\n')
     : text(W / 2, tableTop + 52 + 36, 'No trade was entered on this day.', 19, '#8aa0bd', 400, 'middle');
 
@@ -152,6 +171,7 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
     report.cancelled ? `${report.cancelled} setup${report.cancelled === 1 ? '' : 's'} cancelled before the entry` : '',
     report.unpriced ? `${report.unpriced} without an option price (not in the totals)` : '',
     'P&L for 1 lot = option points × lot size',
+    'HIGH = best option price after the entry, before the exit',
   ].filter(Boolean).join('   ·   ');
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">

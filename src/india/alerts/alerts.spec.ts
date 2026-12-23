@@ -8,7 +8,7 @@ import { Bar, Setup, Strategy } from '../strategy/strategy.types';
 import { AlertAccessService } from './alert-access.service';
 import { AlertEngineService, points } from './alert-engine.service';
 import { ALERT_DISCLAIMER } from './alert-messages';
-import { buildReport } from './alert-report';
+import { buildReport, reportSvg } from './alert-report';
 import { AlertReportService } from './alert-report.service';
 import { AlertSender } from './alert-sender.service';
 import {
@@ -295,6 +295,31 @@ describe('India Index Strategies alerts', () => {
     });
   });
 
+  it('keeps the highest option price from the entry to the exit, for the report', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    const row = await addSetting();
+    market.bars = [bar('09:50', 99), bar('09:55', 102)];
+    await engine.tick(ist('10:00:05'));
+    market.spot = 101.5;
+    market.premium = 3;
+    await engine.tick(ist('10:02'));
+    const find = () => signals.findOne({ settingId: String(row._id) }).lean();
+    expect((await find())!.premiumHigh).toBe(3);
+
+    market.spot = 104;
+    market.premium = 9;
+    await engine.tick(ist('10:03'));
+    market.spot = 102;
+    market.premium = 5;
+    await engine.tick(ist('10:04'));
+    expect((await find())!.premiumHigh).toBe(9);
+
+    market.spot = 94;
+    market.premium = 1;
+    await engine.tick(ist('10:05'));
+    expect(await find()).toMatchObject({ status: 'CLOSED', exitReason: 'STOP_LOSS', premiumAtExit: 1, premiumHigh: 9 });
+  });
+
   it('a strategy without its own TP1 gets one in the message, with a TP1 HIT alert and no change to the stop', async () => {
     await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
     await addSetting({ strategyId: ONE_TARGET.id });
@@ -535,6 +560,29 @@ describe('India Index Strategies alerts', () => {
       expect(fallback.rows[0]).toMatchObject({ lotSize: 65, rupees: 23 * 65 });
       // Always 1 lot: the alert set to 2 lots counts 23 × 65, not 23 × 2 × 65.
       expect(report).toMatchObject({ trades: 3, wins: 1, points: 13, rupees: 845, cancelled: 1, unpriced: 1 });
+    });
+
+    it('shows each trade\'s high after the entry and its 1-lot P&L, and their total', async () => {
+      await signal({
+        strike: 100, optionType: 'CE', entryAt: at('09:30'), premiumEntry: 44, premiumStop: 21, premiumAtExit: 21,
+        premiumHigh: 58, exitReason: 'STOP_LOSS', lotSize: 65,
+      });
+      await signal({
+        strike: 100, optionType: 'CE', entryAt: at('10:00'), premiumEntry: 40, premiumTarget: 58, premiumAtExit: 60,
+        premiumHigh: 55, exitReason: 'TARGET', lotSize: 65,
+      });
+      // An alert from before the high was kept.
+      await signal({ strike: 100, optionType: 'CE', entryAt: at('11:00'), premiumEntry: 50, premiumAtExit: 45, exitReason: 'SQUARE_OFF', lotSize: 65 });
+      const report = buildReport(day, await signals.find().lean());
+      // The exit counts when it is above the kept high (60 > 55).
+      expect(report.rows.map((row) => [row.high, row.highPoints, row.highRupees])).toEqual([
+        [58, 14, 910], [60, 20, 1300], [undefined, undefined, undefined],
+      ]);
+      expect(report.highRupees).toBe(2210);
+      const svg = reportSvg(report);
+      expect(svg).toContain('HIGH P&amp;L');
+      expect(svg).toContain('₹58 · +14');
+      expect(buildReport(day, []).highRupees).toBeUndefined();
     });
 
     it('goes to the default group once, after 3:16 PM and only when every trade is closed', async () => {

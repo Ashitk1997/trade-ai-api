@@ -98,6 +98,11 @@ export class AlertSignal {
   @Prop() premiumTarget?: number;
   /** The option's real price when the signal closed. */
   @Prop() premiumAtExit?: number;
+  /**
+   * Highest option price seen from the entry to the exit (read every few seconds, so a spike between two reads can be
+   * missed). For the daily report: how far the trade went in favour before its exit.
+   */
+  @Prop() premiumHigh?: number;
   @Prop() entryAt?: Date;
   @Prop() spotAtEntry?: number;
   @Prop() target1At?: Date;
