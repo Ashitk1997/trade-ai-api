@@ -1,6 +1,7 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { AuthenticatedRequest } from '../../auth/auth.guard';
+import { isPlatformStaff } from '../../users/user-role';
 import { TradingAuditInterceptor } from '../../modules/audit/trading-audit.interceptor';
 import { IndiaGuard } from '../common/india.guard';
 import { AccountsService } from './accounts.service';
@@ -25,7 +26,7 @@ export class TradingController {
 
   @Get('overview')
   overview(@Req() req: AuthenticatedRequest) {
-    return this.trading.overview(req.user.id);
+    return this.trading.overview(req.user.id, isPlatformStaff(req.user.role));
   }
 
   @Post('account')
@@ -58,12 +59,12 @@ export class TradingController {
 
   @Post('deployments')
   create(@Req() req: AuthenticatedRequest, @Body() body: CreateDeploymentDto) {
-    return this.trading.create(req.user.id, body);
+    return this.trading.create(req.user.id, body, isPlatformStaff(req.user.role));
   }
 
   @Patch('deployments/:id')
   update(@Req() req: AuthenticatedRequest, @Param('id') id: string, @Body() body: UpdateDeploymentDto) {
-    return this.trading.update(req.user.id, id, body);
+    return this.trading.update(req.user.id, id, body, isPlatformStaff(req.user.role));
   }
 
   @Delete('deployments/:id')

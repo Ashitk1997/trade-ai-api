@@ -1,6 +1,6 @@
 import { IsBoolean, IsIn, ValidateIf, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { UNDERLYINGS } from '../broker/broker.types';
-import { STRATEGIES } from '../strategy/strategy.registry';
+import { tradingStrategies } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
 
 export class ConnectAccountDto {
@@ -30,7 +30,7 @@ export class BrokerSettingsDto {
 }
 
 export class CreateDeploymentDto {
-  @IsIn(STRATEGIES.map((strategy) => strategy.id)) strategyId!: string;
+  @IsIn(tradingStrategies().map((strategy) => strategy.id)) strategyId!: string;
   @IsIn([...UNDERLYINGS]) underlying!: string;
   @IsIn([...TIMEFRAMES]) timeframe!: number;
   @IsInt() @Min(1) @Max(1000) lots!: number;
@@ -43,6 +43,8 @@ export class CreateDeploymentDto {
   @IsNumber({}, { message: 'Enter how far the trailing stop stays behind, in R.' }) @Min(0.1) @Max(20) trailDistanceR?: number;
   /** Only with a trailing stop. */
   @IsOptional() @IsBoolean() trailRemoveTarget?: boolean;
+  /** Strategies with entry end times (India Fusion AI): "13:00" or "15:15". Checked in settingsProblem. */
+  @IsOptional() @Matches(/^\d{2}:\d{2}$/) entryUntil?: string;
 }
 
 export class UpdateDeploymentDto {
@@ -52,6 +54,7 @@ export class UpdateDeploymentDto {
   @IsOptional() @IsBoolean() confirmLive?: boolean;
   @IsOptional() @IsInt() @Min(1) @Max(1000) lots?: number;
   @IsOptional() @IsNumber() @Min(0) @Max(1000) slBufferPoints?: number;
+  @IsOptional() @Matches(/^\d{2}:\d{2}$/) entryUntil?: string;
 }
 
 /** Positions page: close every open trade now in profit, or in loss; PAPER or LIVE only, else both. */

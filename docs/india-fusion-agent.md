@@ -80,6 +80,27 @@ A backtest is queued (`india_fusion_backtests`, one running per user, the last 1
 
 Reports: a PDF (summary page, then every trade grouped by day), a PNG of the summary, or a CSV of every trade (`backtest/backtest-file.ts`). Strategy backtests have the same three downloads (`backtest/backtest-export.ts`).
 
+## Auto trade (strategy `FUSION_AI`)
+
+India Fusion AI can be added as a strategy under Indian Market → Auto trade, like the other India strategies. It trades
+through the user's connected broker with the normal India engine: paper by default, live only when `INDIA_LIVE` and the
+plan allow it and the user switches the strategy to live.
+
+- Needs the India plan or add-on with `india_fusion` (staff always). Without it the strategy is listed with a lock.
+- 5-minute candles only. Settings: indices, lots and "entries till" `13:00` (default) or `15:15`. No SL buffer.
+- Same rules as the Fusion backtest, so live matches it. Only the candle (technical) score is used, because the
+  backtest has no past option chains or news. The alerts on this page also use the option chain and news, so an
+  alert and an auto trade can differ.
+- After each 5-minute candle: a setup when the decision turns to BUY CE / BUY PE from the previous candle's decision,
+  from 09:30 to the entry end, at least 15 minutes after the last setup of the day.
+- Bought at once (entry type `MARKET`, the no-chasing rule does not apply). SL 1.5 × ATR (index limits), target 1:2,
+  where the whole quantity is sold. There is no half exit at 1:1.
+- The opposite call closes the open trade (exit `REVERSED`) and buys the other side. 15:15 squares off.
+- Not in India alerts or the strategy backtest; use the Fusion backtest on this page.
+
+Code: `src/india/strategy/fusion-ai.ts`; the engine passes it a `StrategyContext` (open side, last setup, expiry day).
+Tests: `fusion-ai.spec.ts` checks that it makes the same calls as `simulateFusion`.
+
 ## API
 
 Staff, and users whose plan includes `india_fusion`. Others get 403 `PLAN_FEATURE_REQUIRED`.

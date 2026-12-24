@@ -32,8 +32,9 @@ export function nextTrailStop(trade: Levels, best: number | undefined): number |
 const stopped = (trade: Levels, spot: number) =>
   (trade.side === 'BUY' ? spot <= currentStop(trade) : spot >= currentStop(trade));
 
-/** STOP: the index breaks through the entry. LIMIT: the index comes back to it. */
+/** STOP: the index breaks through the entry. LIMIT: the index comes back to it. MARKET: at once. */
 export function entryReached(trade: Pick<Levels, 'side' | 'entryType' | 'spotEntry'>, spot: number): boolean {
+  if (trade.entryType === 'MARKET') return true;
   if (trade.entryType === 'LIMIT') return trade.side === 'BUY' ? spot <= trade.spotEntry : spot >= trade.spotEntry;
   return reached(trade.side, spot, trade.spotEntry);
 }
@@ -58,7 +59,7 @@ export function entryChaseLimit(): number | undefined {
 /** The index level past which a breakout entry waits (see entryChaseLimit); undefined when the rule is off or for LIMIT. */
 export function entryChaseLevel(trade: Pick<Levels, 'side' | 'entryType' | 'spotEntry' | 'spotTarget'>): number | undefined {
   const limit = entryChaseLimit();
-  if (limit === undefined || trade.entryType === 'LIMIT') return undefined;
+  if (limit === undefined || trade.entryType === 'LIMIT' || trade.entryType === 'MARKET') return undefined;
   return trade.spotEntry + (trade.spotTarget - trade.spotEntry) * limit;
 }
 
@@ -74,20 +75,20 @@ export function decideWaiting(trade: Levels, spot: number | undefined, now: numb
   if (trade.tradingDay !== clock.day || clock.seconds >= SQUARE_OFF) return 'SESSION_END';
   if (spot === undefined) return 'WAIT';
   if (stopped(trade, spot)) return 'INVALIDATED';
-  // A limit order keeps waiting when the index runs away from it.
-  if (trade.entryType !== 'LIMIT' && reached(trade.side, spot, trade.spotTarget)) return 'MISSED';
+  // A limit order keeps waiting when the index runs away from it; a market order is bought at once.
+  if (trade.entryType !== 'LIMIT' && trade.entryType !== 'MARKET' && reached(trade.side, spot, trade.spotTarget)) return 'MISSED';
   if (chasing(trade, spot)) return 'WAIT';
   return entryReached(trade, spot) ? 'ENTER' : 'WAIT';
 }
 
 /** Why an open option must be sold now, or null to hold. Stop and target are index levels. */
 export function decideExit(
-  trade: Levels & Pick<Trade, 'exitRequested'>,
+  trade: Levels & Pick<Trade, 'exitRequested'> & Partial<Pick<Trade, 'reversed'>>,
   spot: number | undefined,
   now: number,
 ): ExitReason | null {
   const clock = istClock(now);
-  if (trade.exitRequested) return 'MANUAL';
+  if (trade.exitRequested) return trade.reversed ? 'REVERSED' : 'MANUAL';
   if (trade.tradingDay !== clock.day) return 'LATE_SQUARE_OFF';
   if (spot !== undefined && stopped(trade, spot)) {
     return trailing(trade) ? 'TRAILING_STOP' : trade.target1Done ? 'BREAKEVEN' : 'STOP_LOSS';

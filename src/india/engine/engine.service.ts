@@ -11,7 +11,7 @@ import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../market/session';
 import { findStrategy } from '../strategy/strategy.registry';
-import { Bar, Timeframe } from '../strategy/strategy.types';
+import { Bar, StrategyContext, Timeframe } from '../strategy/strategy.types';
 import { tokenExpiry } from './accounts.service';
 import { heldByOrders, LiveContext, LiveOrdersService } from './live-orders.service';
 import { decideExit, decideWaiting, firstTargetReached, nextTrailStop } from './rules';
@@ -305,6 +305,52 @@ export class EngineService {
     return Math.max(0, ...today.map((trade) => (trade.exitAt ?? trade.updatedAt).getTime() / 1000));
   }
 
+  /**
+   * For a strategy that reverses: its own trade still waiting or open, the last setup of today, and whether today is
+   * expiry day. Null when the broker could not say which expiry is the nearest.
+   */
+  private async reverseContext(
+    broker: BrokerAdapter, row: DeploymentDocument, bars: Bar[], now: number, retryKey: string,
+  ): Promise<{ context: StrategyContext; active?: TradeDocument } | null> {
+    const today = istClock(now).day;
+    const underlying = row.underlying as Underlying;
+    let expiryDay: boolean;
+    try {
+      expiryDay = (await broker.atmOption(underlying, bars[bars.length - 1].close, 'CE', today)).expiry === today;
+    } catch (error) {
+      this.logger.warn(`No option for ${row.underlying}: ${String(error)}`);
+      this.candleRetryAt.set(retryKey, now + 5);
+      return null;
+    }
+    const mine = await this.trades
+      .find({ deploymentId: String(row._id), $or: [{ tradingDay: today }, { status: { $in: ['WAITING', 'OPEN'] } }] })
+      .exec();
+    const active = mine.find((trade) => (trade.status === 'WAITING' || trade.status === 'OPEN') && !trade.exitRequested);
+    const todays = mine.filter((trade) => trade.tradingDay === today).map((trade) => trade.barTime);
+    return {
+      context: {
+        underlying, expiryDay, openSide: active?.side, ...(todays.length ? { lastSetupAt: Math.max(...todays) } : {}),
+      },
+      active,
+    };
+  }
+
+  /** The strategy turned to the other side: a waiting setup is cancelled, an open trade is sold (exit REVERSED). */
+  private async reverseTrade(trade: TradeDocument): Promise<void> {
+    if (trade.status === 'WAITING' && !trade.liveStep) {
+      await this.trades.updateOne(
+        { _id: trade._id, status: 'WAITING', liveStep: { $exists: false } },
+        { $set: { status: 'CANCELLED', exitReason: 'REVERSED' } },
+      ).exec();
+      return;
+    }
+    // Open, or a live buy order already sent: it is sold (or cancelled) on the next pass.
+    await this.trades.updateOne(
+      { _id: trade._id, status: { $in: ['WAITING', 'OPEN'] } },
+      { $set: { exitRequested: true, reversed: true } },
+    ).exec();
+  }
+
   private async evaluate(
     account: BrokerAccountDocument, broker: BrokerAdapter, row: DeploymentDocument, bars: Bar[], due: number, now: number, retryKey: string,
     liveAllowed = false,
@@ -331,9 +377,21 @@ export class EngineService {
     // A candle that arrived more than one candle late is marked as seen but not traded.
     const fresh = now - due < row.timeframe * 120;
     const strategy = findStrategy(row.strategyId);
+    if (fresh && strategy?.feature && !(await this.access.fusionAllowed(row.ownerId, Boolean(row.staff), PLAN_CHECK_MS))) {
+      await this.deployments.updateOne({ _id: row._id }, {
+        $set: { lastBarTime: due, lastError: `Your plan does not include ${strategy.name}.` },
+      }).exec();
+      return;
+    }
+    let reverse: { context: StrategyContext; active?: TradeDocument } | null = null;
+    if (fresh && strategy?.reverses) {
+      reverse = await this.reverseContext(broker, row, bars, now, retryKey);
+      // Not known whether today is expiry day: the candle is not marked as seen, so it is asked again.
+      if (!reverse) return;
+    }
     const freeFrom = strategy?.oneAtATime ? await this.freeFrom(String(row._id), now) : 0;
     let setup = fresh && freeFrom !== null
-      ? strategy?.evaluate(bars, { slBufferPoints: row.slBufferPoints }, freeFrom) ?? null
+      ? strategy?.evaluate(bars, { slBufferPoints: row.slBufferPoints, entryUntil: row.entryUntil }, freeFrom, reverse?.context) ?? null
       : null;
     if (setup && strategy?.expiryDayOnly?.some((one) => one === row.underlying)) {
       const today = istClock(now).day;
@@ -349,6 +407,7 @@ export class EngineService {
         return;
       }
     }
+    if (setup && reverse?.active) await this.reverseTrade(reverse.active);
     if (setup) {
       // Upsert on (deployment, candle): a restart in the middle cannot create the setup twice.
       await this.trades.updateOne({ deploymentId: String(row._id), barTime: setup.barTime }, {

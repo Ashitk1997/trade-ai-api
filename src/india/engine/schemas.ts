@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument } from 'mongoose';
+import { ENTRY_TYPES, EntryType } from '../strategy/strategy.types';
 
 @Schema({ collection: 'broker_accounts', timestamps: true })
 export class BrokerAccount {
@@ -53,6 +54,10 @@ export class Deployment {
   @Prop() trailStartR?: number;
   @Prop() trailDistanceR?: number;
   @Prop({ default: false }) trailRemoveTarget!: boolean;
+  /** Strategies with entryUntil (India Fusion AI): no new setup from this IST time ("HH:MM"). */
+  @Prop() entryUntil?: string;
+  /** Set by the API from the user's role: platform staff may use paid strategies without the plan feature. */
+  @Prop({ default: false }) staff!: boolean;
 }
 export const DeploymentSchema = SchemaFactory.createForClass(Deployment);
 DeploymentSchema.index({ ownerId: 1, strategyId: 1, underlying: 1, timeframe: 1 }, { unique: true });
@@ -61,7 +66,7 @@ export type TradeMode = 'PAPER' | 'LIVE';
 export type TradeStatus = 'WAITING' | 'OPEN' | 'CLOSED' | 'CANCELLED';
 export type ExitReason =
   | 'TARGET' | 'STOP_LOSS' | 'BREAKEVEN' | 'TRAILING_STOP' | 'SQUARE_OFF' | 'MANUAL' | 'LATE_SQUARE_OFF' | 'EXPIRED_NO_PRICE'
-  | 'INVALIDATED' | 'MISSED' | 'SESSION_END' | 'STOPPED' | 'PLAN_ENDED'
+  | 'INVALIDATED' | 'MISSED' | 'SESSION_END' | 'STOPPED' | 'PLAN_ENDED' | 'REVERSED'
   // Live only
   | 'DAILY_LOSS_LIMIT' | 'BROKER_STOP' | 'ORDER_REJECTED' | 'NOT_FILLED' | 'LIVE_BLOCKED' | 'NO_POSITION';
 
@@ -109,8 +114,8 @@ export class Trade {
   @Prop({ required: true }) barTime!: number;
   @Prop({ type: String, required: true, enum: ['WAITING', 'OPEN', 'CLOSED', 'CANCELLED'] }) status!: TradeStatus;
 
-  /** STOP: enter when the index breaks through the entry. LIMIT: when it comes back to it. */
-  @Prop({ type: String, default: 'STOP', enum: ['STOP', 'LIMIT'] }) entryType!: 'STOP' | 'LIMIT';
+  /** STOP: enter when the index breaks through the entry. LIMIT: when it comes back to it. MARKET: at once. */
+  @Prop({ type: String, default: 'STOP', enum: ENTRY_TYPES }) entryType!: EntryType;
   /** Index levels. */
   @Prop({ required: true }) spotEntry!: number;
   @Prop({ required: true }) spotStop!: number;
@@ -147,6 +152,8 @@ export class Trade {
   /** Rupees, before brokerage and taxes. */
   @Prop() pnl?: number;
   @Prop({ default: false }) exitRequested!: boolean;
+  /** With exitRequested: the strategy turned to the other side, so the exit is REVERSED, not MANUAL. */
+  @Prop() reversed?: boolean;
   /** The strategy's trailing settings when the setup was made, and the trailing stop as it moved (index level). */
   @Prop() trailStartR?: number;
   @Prop() trailDistanceR?: number;

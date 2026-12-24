@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
 import { AlertSignal } from '../alerts/alert.schemas';
@@ -9,7 +9,7 @@ import { INDIA_ENGINE_LEASE } from '../common/engine-lease';
 import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock, lastClosedBarStart } from '../market/session';
-import { settingsProblem, STRATEGIES } from '../strategy/strategy.registry';
+import { findStrategy, settingsProblem, STRATEGIES, tradingStrategies } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
 import { CreateDeploymentDto, PositionHistoryDto, UpdateDeploymentDto } from './dto';
@@ -43,8 +43,20 @@ export class TradingService {
     private readonly leases: LeaseLockService,
   ) {}
 
-  async overview(ownerId: string) {
-    const [account, planAllowed, liveAllowed, liveToday, engineLeases, deployments, active, history, stats] = await Promise.all([
+  /** A strategy that needs a plan feature besides India auto trade (India Fusion AI) throws without it. */
+  private async assertFeature(ownerId: string, strategyId: string, staff: boolean): Promise<void> {
+    const feature = findStrategy(strategyId)?.feature;
+    if (!feature || (await this.access.fusionAllowed(ownerId, staff))) return;
+    throw new ForbiddenException({
+      statusCode: 403,
+      code: 'PLAN_FEATURE_REQUIRED',
+      feature,
+      message: `Your plan does not include ${findStrategy(strategyId)!.name}. Buy the India plan or add-on under Billing.`,
+    });
+  }
+
+  async overview(ownerId: string, staff = false) {
+    const [account, planAllowed, liveAllowed, liveToday, engineLeases, deployments, active, history, stats, fusionAllowed] = await Promise.all([
       this.accounts.view(ownerId),
       this.access.check(ownerId, 15_000),
       this.access.liveAllowed(ownerId, 15_000),
@@ -67,6 +79,7 @@ export class TradingService {
           },
         },
       ]).exec(),
+      this.access.fusionAllowed(ownerId, staff, 15_000),
     ]);
     const today = istClock(Date.now() / 1000).day;
     return {
@@ -92,9 +105,16 @@ export class TradingService {
       engineRunning: engineLeases.some((lease) => lease.expiresAt.getTime() > Date.now()),
       options: {
         brokers: this.brokers.list(account?.brokerId),
-        strategies: STRATEGIES.map(({ id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly }) => (
-          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly }
-        )),
+        strategies: tradingStrategies().map((
+          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer },
+        ) => ({
+          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly,
+          reverses: Boolean(reverses), entryUntil: entryUntil ? [...entryUntil] : undefined, noSlBuffer: Boolean(noSlBuffer), feature,
+          /** Auto trade only: not in India alerts (India Fusion AI has its own alerts). */
+          tradeOnly: !STRATEGIES.some((one) => one.id === id),
+          /** Needs a plan feature this user does not have: shown with a lock, cannot be added. */
+          locked: Boolean(feature) && !fusionAllowed,
+        })),
         underlyings: UNDERLYINGS,
         timeframes: TIMEFRAMES,
       },
@@ -112,11 +132,16 @@ export class TradingService {
     };
   }
 
-  async create(ownerId: string, input: CreateDeploymentDto) {
+  async create(ownerId: string, input: CreateDeploymentDto, staff = false) {
     const problem = settingsProblem(input.strategyId, input.timeframe, input.lots, input);
     if (problem) throw new BadRequestException(problem);
+    await this.assertFeature(ownerId, input.strategyId, staff);
+    const strategy = findStrategy(input.strategyId);
+    const entryUntil = strategy?.entryUntil ? input.entryUntil ?? strategy.entryUntil[0] : undefined;
     try {
-      return await this.deployments.create({ ...input, ownerId, enabled: false });
+      return await this.deployments.create({
+        ...input, ...(strategy?.noSlBuffer ? { slBufferPoints: 0 } : {}), entryUntil, ownerId, enabled: false, staff,
+      });
     } catch (error) {
       if ((error as { code?: number }).code === 11000) {
         throw new ConflictException('This strategy is already added for this index and timeframe.');
@@ -125,10 +150,13 @@ export class TradingService {
     }
   }
 
-  async update(ownerId: string, id: string, input: UpdateDeploymentDto) {
+  async update(ownerId: string, id: string, input: UpdateDeploymentDto, staff = false) {
     const row = await this.findDeployment(ownerId, id);
-    const problem = input.lots === undefined ? null : settingsProblem(row.strategyId, row.timeframe, input.lots);
+    const problem = input.lots === undefined && input.entryUntil === undefined ? null
+      : settingsProblem(row.strategyId, row.timeframe, input.lots ?? row.lots, { entryUntil: input.entryUntil });
     if (problem) throw new BadRequestException(problem);
+    if (input.enabled) await this.assertFeature(ownerId, row.strategyId, staff);
+    row.staff = staff;
     const mode = input.mode ?? row.mode ?? 'PAPER';
     if (mode === 'LIVE') await this.assertLive(ownerId, input.lots ?? row.lots, row.mode !== 'LIVE' && !input.confirmLive);
     if (input.enabled) await this.access.assertAllowed(ownerId);
@@ -140,7 +168,8 @@ export class TradingService {
     if (input.enabled !== undefined) row.enabled = input.enabled;
     if (input.mode !== undefined) row.mode = input.mode;
     if (input.lots !== undefined) row.lots = input.lots;
-    if (input.slBufferPoints !== undefined) row.slBufferPoints = input.slBufferPoints;
+    if (input.slBufferPoints !== undefined && !findStrategy(row.strategyId)?.noSlBuffer) row.slBufferPoints = input.slBufferPoints;
+    if (input.entryUntil !== undefined) row.entryUntil = input.entryUntil;
     await row.save();
     if (input.enabled === false) await this.cancelWaiting({ ownerId, deploymentId: id });
     return row;
@@ -282,13 +311,13 @@ export class TradingService {
       rows: all,
       filters: {
         mode: query.mode, underlying: query.underlying, strategyId: query.strategyId, result: query.result,
-        strategyName: query.strategyId ? STRATEGIES.find((one) => one.id === query.strategyId)?.name ?? query.strategyId : undefined,
+        strategyName: query.strategyId ? findStrategy(query.strategyId)?.name ?? query.strategyId : undefined,
       },
     });
   }
 
   private strategyOptions(ids: string[]) {
-    return ids.map((id) => ({ id, name: STRATEGIES.find((one) => one.id === id)?.name ?? id })).sort((a, b) => a.name.localeCompare(b.name));
+    return ids.map((id) => ({ id, name: findStrategy(id)?.name ?? id })).sort((a, b) => a.name.localeCompare(b.name));
   }
 
   /** Every closed trade matching the filters, newest first, with its IST day. */

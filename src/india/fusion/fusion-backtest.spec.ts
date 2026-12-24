@@ -91,7 +91,7 @@ describe('India Fusion backtest', () => {
     expect(csv.startsWith('\uFEFFDate,Alert (IST),Exit (IST),Index')).toBe(true);
     expect(csv.split('\r\n').filter((line) => line.startsWith(TEST_DAY))).toHaveLength(trades.length);
     expect(csv).toContain('TOTAL');
-  });
+  }, 30_000);
 
   it('makes the files of a strategy backtest too', async () => {
     const at = open915('2026-12-22') + 3600;

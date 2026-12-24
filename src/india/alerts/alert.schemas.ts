@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument } from 'mongoose';
 import { ExitReason } from '../engine/schemas';
+import { ENTRY_TYPES, EntryType } from '../strategy/strategy.types';
 
 /** Where a user's alerts go when a strategy row has no chat of its own. */
 @Schema({ collection: 'alert_channels', timestamps: true })
@@ -59,7 +60,7 @@ export class AlertSignal {
   /** Start of the candle that completed the setup. */
   @Prop({ required: true }) barTime!: number;
   @Prop({ type: String, required: true, enum: ['WAITING', 'OPEN', 'CLOSED', 'CANCELLED'] }) status!: AlertStatus;
-  @Prop({ type: String, default: 'STOP', enum: ['STOP', 'LIMIT'] }) entryType!: 'STOP' | 'LIMIT';
+  @Prop({ type: String, default: 'STOP', enum: ENTRY_TYPES }) entryType!: EntryType;
   @Prop({ required: true }) spotEntry!: number;
   @Prop({ required: true }) spotStop!: number;
   @Prop() spotTarget1?: number;
