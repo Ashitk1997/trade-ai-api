@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { BillingPlanRecord } from './billing-plan.schema';
-import { DEFAULT_BILLING_PLANS } from './billing-plans.defaults';
+import { DEFAULT_BILLING_PLANS, INDIA_ADDON_ID, INDIA_FUSION_LINE, INDIA_PLAN_ID } from './billing-plans.defaults';
 import { isPlanFeature, PLAN_ID_PATTERN, type PlanKind } from './plan-features';
 import type { PlanId } from './subscription.schema';
 
@@ -116,6 +116,13 @@ export class BillingPlanService implements OnModuleInit {
       await this.plans.updateOne(
         { planId: seed.planId, featureAccess: { $exists: false } },
         { $set: { featureAccess: seed.featureAccess } },
+      );
+    }
+    // India Fusion AI came after the India plan and add-on were stored: added to them once.
+    for (const planId of [INDIA_PLAN_ID, INDIA_ADDON_ID]) {
+      await this.plans.updateOne(
+        { planId, seededFeatures: { $ne: 'india_fusion' }, featureAccess: { $type: 'array' } },
+        { $addToSet: { featureAccess: 'india_fusion', features: INDIA_FUSION_LINE, seededFeatures: 'india_fusion' } },
       );
     }
   }

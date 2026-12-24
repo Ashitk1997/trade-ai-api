@@ -1,8 +1,8 @@
-import { Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { AuthenticatedRequest } from '../../auth/auth.guard';
 import { IndiaGuard } from '../common/india.guard';
-import { CreateBacktestDto } from './backtest.dto';
+import { BacktestExportDto, CreateBacktestDto } from './backtest.dto';
 import { BacktestService } from './backtest.service';
 
 /** The page polls while a backtest runs, so only starting one is rate limited. */
@@ -32,6 +32,13 @@ export class BacktestController {
   @Get(':id/trades/:item')
   trades(@Req() req: AuthenticatedRequest, @Param('id') id: string, @Param('item', ParseIntPipe) item: number) {
     return this.backtests.trades(req.user.id, id, item);
+  }
+
+  /** The whole result as a PDF, PNG or CSV (base64 in JSON). */
+  @Get(':id/export')
+  @SkipThrottle({ default: false })
+  export(@Req() req: AuthenticatedRequest, @Param('id') id: string, @Query() query: BacktestExportDto) {
+    return this.backtests.export(req.user.id, id, query.format);
   }
 
   @Post()

@@ -4,6 +4,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { resolveEnvFiles } from '../config/env-files';
 import { validateEnvironment } from '../config/env.validation';
 import { BacktestRunner } from './backtest/backtest-runner.service';
+import { FusionBacktestRunner } from './fusion/fusion-backtest-runner.service';
 import { IndiaCoreModule } from './india-core.module';
 
 /** One backtest as its own process (src/india-backtest.ts). No engine, no HTTP and no forex module. */
@@ -19,6 +20,6 @@ import { IndiaCoreModule } from './india-core.module';
     }),
     IndiaCoreModule,
   ],
-  providers: [BacktestRunner],
+  providers: [BacktestRunner, FusionBacktestRunner],
 })
 export class IndiaBacktestModule {}

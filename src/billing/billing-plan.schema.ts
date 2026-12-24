@@ -56,6 +56,10 @@ export class BillingPlanRecord {
    */
   @Prop({ default: false })
   defaultForNewCustomers!: boolean;
+
+  /** Features added to this stored row once by an update (see upsertCatalogPlans), so an owner who removes one keeps it removed. */
+  @Prop({ type: [String], default: undefined })
+  seededFeatures?: string[];
 }
 
 export const BillingPlanSchema = SchemaFactory.createForClass(BillingPlanRecord);

@@ -8,8 +8,10 @@ import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock } from '../market/session';
 import { settingsProblem } from '../strategy/strategy.registry';
 import { CreateBacktestDto } from './backtest.dto';
+import { indiaBacktestModel } from './backtest-export';
+import { backtestFile, type DownloadFile, type FileFormat } from './backtest-file';
 import { Backtest, BacktestTrades, ended, itemsOf } from './backtest.schema';
-import type { BacktestUnit } from './report';
+import type { BacktestTrade, BacktestUnit } from './report';
 import { UPSTOX_FIRST_DAY, UpstoxIndex } from './upstox-index';
 
 const DAY_MS = 86_400_000;
@@ -57,6 +59,16 @@ export class BacktestService {
     // A backtest from before a run could have several items keeps its trades itself.
     const old = stored ? null : await this.backtests.findById(id).select('trades').lean().exec();
     return { trades: stored?.trades ?? old?.trades ?? [] };
+  }
+
+  /** A finished backtest, every item and trade, as a file. */
+  async export(ownerId: string, id: string, format: FileFormat): Promise<DownloadFile> {
+    const run = await this.get(ownerId, id);
+    if (run.status !== 'DONE') throw new BadRequestException('The backtest is not finished yet.');
+    const stored = await this.tradeRows.find({ backtestId: id }).lean().exec();
+    const old = stored.length ? null : await this.backtests.findById(id).select('trades').lean().exec();
+    const trades: BacktestTrade[][] = run.items.map((_, item) => stored.find((row) => row.item === item)?.trades ?? (item === 0 ? old?.trades ?? [] : []));
+    return backtestFile(indiaBacktestModel(run, run.items, trades), format);
   }
 
   async create(ownerId: string, input: CreateBacktestDto) {

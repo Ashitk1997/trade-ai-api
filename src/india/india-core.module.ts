@@ -15,7 +15,8 @@ import {
   BrokerAccount, BrokerAccountSchema, BrokerLogin, BrokerLoginSchema, Deployment, DeploymentSchema, Trade, TradeSchema,
 } from './engine/schemas';
 import {
-  IndiaFusionSetting, IndiaFusionSettingSchema, IndiaFusionSnapshot, IndiaFusionSnapshotSchema, IndiaFusionTrade, IndiaFusionTradeSchema,
+  IndiaFusionBacktest, IndiaFusionBacktestSchema, IndiaFusionSetting, IndiaFusionSettingSchema, IndiaFusionSnapshot, IndiaFusionSnapshotSchema,
+  IndiaFusionTrade, IndiaFusionTradeSchema,
 } from './fusion/fusion.schema';
 import { INDIA_CONNECTION, IndiaDatabaseModule } from './india-database.module';
 
@@ -37,6 +38,7 @@ import { INDIA_CONNECTION, IndiaDatabaseModule } from './india-database.module';
       { name: IndiaFusionSetting.name, schema: IndiaFusionSettingSchema },
       { name: IndiaFusionSnapshot.name, schema: IndiaFusionSnapshotSchema },
       { name: IndiaFusionTrade.name, schema: IndiaFusionTradeSchema },
+      { name: IndiaFusionBacktest.name, schema: IndiaFusionBacktestSchema },
     ], INDIA_CONNECTION),
   ],
   providers: [BrokerSettingsService, DhanInstruments, DhanAdapter, ZerodhaAdapter, AngelOneAdapter, BrokerRegistry, UpstoxIndex],

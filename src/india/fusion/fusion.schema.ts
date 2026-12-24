@@ -30,6 +30,8 @@ export class IndiaFusionSetting {
   @Prop({ default: '' }) lastError!: string;
   /** IST day whose paper-trade report was sent, so it goes once. */
   @Prop({ default: '' }) reportDay!: string;
+  /** Platform staff when the owner last opened or saved it: staff need no plan. Others need India Fusion AI in their plan or add-on. */
+  @Prop({ default: false }) staff!: boolean;
 }
 export const IndiaFusionSettingSchema = SchemaFactory.createForClass(IndiaFusionSetting);
 IndiaFusionSettingSchema.index({ ownerId: 1 }, { unique: true });
@@ -117,3 +119,40 @@ export class IndiaFusionTrade {
 export const IndiaFusionTradeSchema = SchemaFactory.createForClass(IndiaFusionTrade);
 IndiaFusionTradeSchema.index({ status: 1, underlying: 1 });
 IndiaFusionTradeSchema.index({ entryAt: -1 });
+
+export type FusionBacktestStatus = 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED';
+
+/**
+ * A backtest of the agent's alerts and paper trades on past index candles (technical part only). Runs in the India
+ * backtest process; the results are stored here.
+ */
+@Schema({ collection: 'india_fusion_backtests', timestamps: true })
+export class IndiaFusionBacktest {
+  @Prop({ required: true }) ownerId!: string;
+  /** YYYY-MM-DD, both included. */
+  @Prop({ required: true }) from!: string;
+  @Prop({ required: true }) to!: string;
+  @Prop({ type: [String], required: true }) underlyings!: string[];
+  @Prop({ type: String, default: DEFAULT_ALERT_UNTIL, enum: ALERT_UNTIL_OPTIONS }) alertUntil!: AlertUntil;
+  @Prop({ type: String, default: 'QUEUED', enum: ['QUEUED', 'RUNNING', 'DONE', 'FAILED', 'CANCELLED'] }) status!: FusionBacktestStatus;
+  /** True while queued or running. */
+  @Prop({ default: true }) active!: boolean;
+  /** 0 to 100. */
+  @Prop({ default: 0 }) progress!: number;
+  @Prop({ default: '' }) error!: string;
+  @Prop({ default: 0 }) attempts!: number;
+  /** Set while running; an old value means the process died. */
+  @Prop() heartbeatAt?: Date;
+  /** Today's lot size of each index, used for every trade. */
+  @Prop({ type: MongooseSchema.Types.Mixed }) lotSizes?: Record<string, number>;
+  @Prop({ type: MongooseSchema.Types.Mixed }) summary?: unknown;
+  @Prop({ type: MongooseSchema.Types.Mixed }) byIndex?: unknown;
+  @Prop({ type: MongooseSchema.Types.Mixed }) byHour?: unknown;
+  @Prop({ type: MongooseSchema.Types.Mixed }) months?: unknown;
+  @Prop({ type: MongooseSchema.Types.Mixed }) trades?: unknown[];
+}
+export const IndiaFusionBacktestSchema = SchemaFactory.createForClass(IndiaFusionBacktest);
+IndiaFusionBacktestSchema.index({ ownerId: 1, createdAt: -1 });
+IndiaFusionBacktestSchema.index({ status: 1, createdAt: 1 });
+IndiaFusionBacktestSchema.index({ ownerId: 1 }, { unique: true, name: 'one_active_per_owner', partialFilterExpression: { active: true } });
+export type IndiaFusionBacktestDocument = HydratedDocument<IndiaFusionBacktest>;

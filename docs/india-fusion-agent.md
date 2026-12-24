@@ -1,10 +1,10 @@
 # India Fusion AI agent
 
-Phase 1: the agent sends Telegram alerts and shows a dashboard. It never places orders. Only platform staff (admin, super_admin) can use it while it is being tested.
+Phase 1: the agent sends Telegram alerts and shows a dashboard. It never places orders. Platform staff (admin, super_admin) can always use it. Customers can use it when India is open to them (`INDIA_ACCESS=all`) and their paid plan or add-on includes the `india_fusion` feature (see Plan below).
 
 ## What it does
 
-The India worker scans NIFTY, BANKNIFTY and SENSEX once per finished 5-minute candle, 20 seconds after the candle closes. It scans only in market hours (09:15–15:30 IST), and only while at least one staff member has alerts switched on.
+The India worker scans NIFTY, BANKNIFTY and SENSEX once per finished 5-minute candle, 20 seconds after the candle closes. It scans only in market hours (09:15–15:30 IST), and only while at least one allowed user has alerts switched on.
 
 Each index gets a score from −100 to +100. The score combines three parts:
 
@@ -34,7 +34,7 @@ A scan sends an alert only when all of these are true:
 
 Only NIFTY and SENSEX are alerted by default. BANKNIFTY lost money in the backtest, so it is off by default. It is still scored on the dashboard and can be switched on.
 
-Alerts go to the chat set on the Fusion page. If no chat is set there, they go to the staff member's India alerts chat. Alerts never show lots.
+Alerts go to the chat set on the Fusion page. If no chat is set there, they go to the user's India alerts chat. Alerts never show lots.
 
 When `LLM_API_KEY` is set and "AI explanation" is on, each alert gets a short explanation from the LLM. The LLM is called only for alerts, never on every scan, because each call costs API usage.
 
@@ -56,11 +56,40 @@ Every alert is paper-traded. No order is placed.
 
 Data: `india_fusion_trades`. The rules are in `fusion-trades.ts`.
 
-## API (staff only)
+## Plan
+
+- Feature key `india_fusion` ("India Fusion AI agent"), separate from the forex `fusion_agent`.
+- It comes with the India Auto-Trade plan and the India Auto-Trade add-on. Rows stored before the feature existed get it once on API start (`seededFeatures` marks this, so an owner who removes it keeps it removed). The owner can also tick it on any plan in the plan editor.
+- It is sold separately like `india_auto_trade`: an old plan without a feature list does not get it, and a free trial never does (`paidFeatures`).
+- Staff never need a plan. For customers the worker reads the plan again every 5 minutes; alerts and the daily report stop when the plan ends.
+- Paper trades are the agent's, not a customer's: one per index, the same on every dashboard. Each user's alerts go to their own Telegram chat.
+- Without the feature the web page and the app screen show "Not in your plan" with a link to the plans.
+
+## Backtest
+
+The live rules replayed on past one-minute index candles from Upstox, every 5 minutes (`fusion-backtest.ts`):
+
+- a new BUY CE / BUY PE from 09:30 until the chosen alert end, at most every 15 minutes per index, only when the previous scan's decision was different;
+- one paper trade per index; a call on the open side is not taken, the opposite call closes the open trade as REVERSED first;
+- each minute the stop loss counts before TP2, TP1 is marked, 15:15 closes everything;
+- the ATM option's price is calculated from the index, India VIX and the days to expiry; today's lot size and charges; P&L of 1 lot after charges.
+
+Only the technical part (60% of the live score) can be backtested: past option chains and news are not available, so live calls can differ.
+
+A backtest is queued (`india_fusion_backtests`, one running per user, the last 10 kept) and runs in the India backtest process (`node india-backtest.js <id> fusion`), started by the same dispatcher as strategy backtests. Dates: at most 1 year, from 1 January 2022, ending before today.
+
+Reports: a PDF (summary page, then every trade grouped by day), a PNG of the summary, or a CSV of every trade (`backtest/backtest-file.ts`). Strategy backtests have the same three downloads (`backtest/backtest-export.ts`).
+
+## API
+
+Staff, and users whose plan includes `india_fusion`. Others get 403 `PLAN_FEATURE_REQUIRED`.
+
 
 - `GET /india/fusion` returns the settings, the newest scan of each index, today's score line, the last 30 alerts and `paper` (open trades, recent trades, stats).
 - `PUT /india/fusion/settings` takes `{ enabled, underlyings, telegramChatId, aiExplain, alertUntil }`. `alertUntil` is one of `13:00`, `15:15`, `15:30`.
 - `POST /india/fusion/refresh` scores every index now. The result is saved as a MANUAL scan and is never sent to Telegram.
+- `GET|POST /india/fusion/backtests` lists or queues a backtest (`{ from, to, underlyings, alertUntil }`); `GET /india/fusion/backtests/:id` returns it with its trades; `DELETE` cancels or removes it.
+- `GET /india/fusion/backtests/:id/export?format=pdf|png|csv` returns `{ filename, mimeType, data (base64), trades }`. The strategy backtest has the same: `GET /india/backtests/:id/export?format=…`.
 
 Data is stored in the India database:
 
@@ -72,4 +101,4 @@ Code: `src/india/fusion/`. The pure scores are in `fusion-scores.ts`. The scan, 
 ## Next phases
 
 - Live trading only after the owner approves.
-- Opening the agent to customers needs a paid India plan or add-on; it is never free.
+- The India plan and add-on stay hidden until the owner sets a price; the agent is never free.

@@ -8,6 +8,7 @@ import { premiumPlan } from '../alerts/alert-premium';
 import { AlertSender } from '../alerts/alert-sender.service';
 import { OptionChain, UpstoxIndex } from '../backtest/upstox-index';
 import { UNDERLYINGS, Underlying } from '../broker/broker.types';
+import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { isSessionOpen, istClock, lastClosedBarStart, SESSION_CLOSE } from '../market/session';
 import { fusionAlertText, fusionExitText, fusionReportText, fusionTarget1Text } from './fusion-messages';
@@ -18,22 +19,17 @@ import {
 import {
   AlertUntil, DEFAULT_ALERT_UNTIL, DEFAULT_FUSION_INDICES, FusionExitReason, IndiaFusionSetting, IndiaFusionSnapshot, IndiaFusionTrade,
 } from './fusion.schema';
+import { shouldAlert, untilSeconds } from './fusion-rules';
 import { indiaHeadlines } from './india-news';
 
-const at = (hour: number, minute: number) => (hour * 60 + minute) * 60;
+export { shouldAlert, untilSeconds };
+
 /** Scans wait this long after a 5-minute candle closes, so Upstox has its last minute. */
 const SCAN_DELAY_S = 20;
-/** Seconds after IST midnight of an "HH:MM" alert end (see ALERT_UNTIL_OPTIONS). */
-export const untilSeconds = (until: string) => {
-  const [hour, minute] = until.split(':').map(Number);
-  return at(hour, minute);
-};
-/** The first 15 minutes make the opening range; no alert before it is there. */
-const ALERT_FROM = at(9, 30);
-/** Two alerts of one index are at least this far apart. */
-const ALERT_GAP_S = 15 * 60;
 /** Open paper trades are checked this often. */
 const FOLLOW_S = 5;
+/** A customer's plan is read again after this long. */
+const PLAN_CHECK_MS = 5 * 60_000;
 
 export type FusionSnapshotData = Omit<IndiaFusionSnapshot, 'alerted' | 'source'>;
 
@@ -71,7 +67,16 @@ export class FusionService {
     private readonly upstox: UpstoxIndex,
     private readonly sender: AlertSender,
     @Optional() private readonly llm?: LlmService,
+    @Optional() private readonly access?: IndiaAccessService,
   ) {}
+
+  /** Owners who may get alerts now: staff, and customers whose plan includes India Fusion AI. */
+  private async allowed<T extends Pick<IndiaFusionSetting, 'ownerId' | 'staff'>>(owners: T[]): Promise<T[]> {
+    if (!this.access) return owners;
+    const out: T[] = [];
+    for (const owner of owners) if (await this.access.fusionAllowed(owner.ownerId, Boolean(owner.staff), PLAN_CHECK_MS)) out.push(owner);
+    return out;
+  }
 
   /**
    * Called every second by the India worker: follows open paper trades every 5 seconds, scans once per finished
@@ -91,7 +96,7 @@ export class FusionService {
     this.scanning = true;
     try {
       this.lastBar = bar;
-      const owners = await this.settings.find({ enabled: true }).lean().exec();
+      const owners = await this.allowed(await this.settings.find({ enabled: true }).lean().exec());
       if (!owners.length) return;
       const wanted = UNDERLYINGS.filter((underlying) => owners.some((owner) => owner.underlyings.includes(underlying)));
       for (const underlying of wanted) await this.scanOne(underlying, now, owners);
@@ -243,7 +248,7 @@ export class FusionService {
     if (this.reporting || clock.seconds < SESSION_CLOSE || clock.weekday === 0 || clock.weekday === 6) return;
     this.reporting = true;
     try {
-      const owners = await this.settings.find({ enabled: true, reportDay: { $ne: clock.day } }).lean().exec();
+      const owners = await this.allowed(await this.settings.find({ enabled: true, reportDay: { $ne: clock.day } }).lean().exec());
       if (!owners.length) return;
       if (await this.trades.exists({ tradingDay: clock.day, status: 'OPEN' })) return; // wait for the square-off
       const trades = await this.trades.find({ tradingDay: clock.day, status: 'CLOSED' }).sort({ entryAt: 1 }).lean().exec();
@@ -363,8 +368,8 @@ export class FusionService {
     };
   }
 
-  async saveSetting(ownerId: string, change: Partial<Omit<FusionSettingView, 'lastError'>>): Promise<FusionSettingView> {
-    const update: Record<string, unknown> = { ...change };
+  async saveSetting(ownerId: string, change: Partial<Omit<FusionSettingView, 'lastError'>>, staff?: boolean): Promise<FusionSettingView> {
+    const update: Record<string, unknown> = { ...change, ...(staff === undefined ? {} : { staff }) };
     if (change.underlyings) update.underlyings = UNDERLYINGS.filter((underlying) => change.underlyings!.includes(underlying));
     if (change.telegramChatId !== undefined) update.telegramChatId = change.telegramChatId.trim();
     await this.settings.updateOne({ ownerId }, { $set: { ...update, lastError: '' } }, { upsert: true }).exec();
@@ -372,7 +377,8 @@ export class FusionService {
   }
 
   /** The dashboard: the newest scan of each index, today's score line and today's alerts. */
-  async overview(ownerId: string, now = Math.floor(Date.now() / 1000)) {
+  async overview(ownerId: string, now = Math.floor(Date.now() / 1000), staff?: boolean) {
+    if (staff !== undefined) await this.settings.updateOne({ ownerId, staff: { $ne: staff } }, { $set: { staff } }).exec();
     const day = istClock(now).day;
     const latest = await Promise.all(UNDERLYINGS.map((underlying) =>
       this.snapshots.findOne({ underlying }).sort({ at: -1 }).lean().exec()));
@@ -438,16 +444,3 @@ function tradeView(row: IndiaFusionTrade & { _id?: unknown }) {
   return { id: String(_id ?? ''), ...rest, ...live };
 }
 
-/**
- * A scan is sent when it is a BUY CE / BUY PE that the previous scan of the index was not, inside alert hours
- * (09:30 to `until`, the owner's alert end), and the index's last alert is at least 15 minutes old.
- */
-export function shouldAlert(
-  data: Pick<FusionSnapshotData, 'decision' | 'expiryDay'>, previousDecision: string | undefined, lastAlertAt: number | undefined, now: number,
-  until: AlertUntil = '15:30',
-): boolean {
-  if (data.decision === 'WAIT' || data.decision === previousDecision) return false;
-  const seconds = istClock(now).seconds;
-  if (seconds < ALERT_FROM || seconds >= untilSeconds(until)) return false;
-  return lastAlertAt === undefined || now - lastAlertAt >= ALERT_GAP_S;
-}

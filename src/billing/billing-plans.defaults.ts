@@ -13,6 +13,8 @@ export const TELEGRAM_PLAN_ID = 'telegram';
 export const TELEGRAM_ADDON_ID = 'telegram_addon';
 export const INDIA_PLAN_ID = 'india';
 export const INDIA_ADDON_ID = 'india_addon';
+/** Pricing-card line of the India Fusion AI agent, on the India plan and add-on. */
+export const INDIA_FUSION_LINE = 'India Fusion AI agent: candles, option chain and news → BUY CE / BUY PE alerts';
 
 export type BillingPlanSeed = {
   planId: PlanId;
@@ -108,7 +110,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
   {
     planId: INDIA_PLAN_ID,
     kind: 'plan',
-    featureAccess: ['india_auto_trade'],
+    featureAccess: ['india_auto_trade', 'india_fusion'],
     active: false,
     name: 'India Auto-Trade',
     priceMonthlyInr: 0,
@@ -120,6 +122,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     features: [
       'Paper trading only: no real orders are placed',
       'Index setups → ATM options (NIFTY, BANKNIFTY, SENSEX)',
+      INDIA_FUSION_LINE,
       'India only, no forex. With a forex plan, buy the India add-on instead',
       '1 calendar month',
     ],
@@ -127,7 +130,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
   {
     planId: INDIA_ADDON_ID,
     kind: 'addon',
-    featureAccess: ['india_auto_trade'],
+    featureAccess: ['india_auto_trade', 'india_fusion'],
     active: false,
     name: 'India Auto-Trade Add-on',
     priceMonthlyInr: 0,
@@ -139,6 +142,7 @@ export const DEFAULT_BILLING_PLANS: BillingPlanSeed[] = [
     features: [
       'Paper trading only: no real orders are placed',
       'Index setups → ATM options, on top of your current plan',
+      INDIA_FUSION_LINE,
       '1 calendar month',
     ],
   },

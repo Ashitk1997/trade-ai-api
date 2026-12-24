@@ -2,6 +2,7 @@ import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { INDIA_ADDON_ID, INDIA_PLAN_ID } from '../../billing/billing-plans.defaults';
 import { BillingService } from '../../billing/billing.service';
+import { isIndiaOpen } from './india-open';
 
 /** A plan or add-on with India auto trade that a customer can buy now. */
 export interface IndiaOffer { id: string; name: string; priceMonthlyInr: number; features: string[] }
@@ -13,6 +14,8 @@ export class IndiaAccessService {
   private readonly cache = new Map<string, { at: number; allowed: boolean }>();
 
   private readonly ownerCache = new Map<string, { at: number; owner: boolean }>();
+
+  private readonly fusionCache = new Map<string, { at: number; allowed: boolean }>();
 
   constructor(private readonly billing: BillingService, private readonly config: ConfigService) {}
 
@@ -37,6 +40,25 @@ export class IndiaAccessService {
     }
     if (owner) return true;
     return mode === 'all' && (await this.check(ownerId, maxAgeMs)) === true;
+  }
+
+  /**
+   * May this user use India Fusion AI? Platform staff always; customers once India is open to them (INDIA_ACCESS=all) and
+   * their paid plan or add-on includes it (never a free trial). The answer is cached for `maxAgeMs`.
+   */
+  async fusionAllowed(ownerId: string, staff: boolean, maxAgeMs = 0): Promise<boolean> {
+    if (staff) return true;
+    if (!isIndiaOpen(this.config)) return false;
+    const known = this.fusionCache.get(ownerId);
+    if (known && Date.now() - known.at < maxAgeMs) return known.allowed;
+    try {
+      const allowed = await this.billing.hasPaidFeature(ownerId, 'india_fusion');
+      this.fusionCache.set(ownerId, { at: Date.now(), allowed });
+      return allowed;
+    } catch (error) {
+      this.logger.warn(`India Fusion plan check failed for ${ownerId}: ${error instanceof Error ? error.message : String(error)}`);
+      return known?.allowed ?? false;
+    }
   }
 
   /** Throws when the plan has no India auto trade. */

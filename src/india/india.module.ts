@@ -20,6 +20,7 @@ import { TokenReminderService } from './engine/token-reminder.service';
 import { TradeAlertService } from './engine/trade-alert.service';
 import { TradingController } from './engine/trading.controller';
 import { TradingService } from './engine/trading.service';
+import { FusionBacktestService } from './fusion/fusion-backtest.service';
 import { FusionController } from './fusion/fusion.controller';
 import { FusionService } from './fusion/fusion.service';
 import { IndiaCoreModule } from './india-core.module';
@@ -33,7 +34,7 @@ import { IndiaCoreModule } from './india-core.module';
   controllers: [TradingController, BacktestController, AlertsController, BrokerAdminController, FusionController],
   providers: [
     AccountsService, TradingService, IndiaAccessService, TokenReminderService, TradeAlertService, BacktestService,
-    AlertAccessService, AlertSender, AlertsService, AlertReportService, PositionReportService, FusionService,
+    AlertAccessService, AlertSender, AlertsService, AlertReportService, PositionReportService, FusionService, FusionBacktestService,
   ],
 })
 export class IndiaModule {}
