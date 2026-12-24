@@ -18,6 +18,26 @@ const BASE_V2 = 'https://api.upstox.com/v2';
 const WANTED_MS = 10_000;
 const PAUSE_MS = 5_000;
 
+/** One strike of the Upstox option chain: open interest now and at the last close, and the last price. */
+export interface ChainSide {
+  key: string;
+  ltp: number;
+  oi: number;
+  prevOi: number;
+}
+
+export interface ChainRow {
+  strike: number;
+  call?: ChainSide;
+  put?: ChainSide;
+}
+
+export interface OptionChain {
+  expiry: string;
+  spot: number;
+  rows: ChainRow[];
+}
+
 interface Quote {
   /** Missing when Upstox sent no price for this key. */
   price?: number;
@@ -40,6 +60,7 @@ export class UpstoxIndex {
   private failure?: { error: unknown; until: number };
   private readonly past = new Map<string, Promise<Bar[]>>();
   private readonly current = new Map<string, { now: number; bars: Promise<Bar[]> }>();
+  private readonly expiries = new Map<string, Promise<string[]>>();
 
   constructor(private readonly config: ConfigService) {}
 
@@ -155,6 +176,40 @@ export class UpstoxIndex {
   private async isHoliday(day: string): Promise<boolean> {
     const rows = await this.get<Array<{ closed_exchanges?: string[] }>>(`${BASE_V2}/market/holidays/${day}`, 'holidays', 10_000);
     return (rows ?? []).some((row) => row.closed_exchanges?.includes('NSE'));
+  }
+
+  /** Option expiries (YYYY-MM-DD, oldest first) of an index; read once a day. */
+  optionExpiries(underlying: Underlying, now: number): Promise<string[]> {
+    const key = `${underlying}:${istClock(now).day}`;
+    let found = this.expiries.get(key);
+    if (!found) {
+      for (const old of this.expiries.keys()) if (old.startsWith(`${underlying}:`)) this.expiries.delete(old);
+      found = this.get<Array<{ expiry?: string }>>(
+        `${BASE_V2}/option/contract?instrument_key=${encodeURIComponent(KEY[underlying])}`, 'option contracts', 15_000,
+      ).then((rows) => [...new Set((rows ?? []).map((row) => row.expiry ?? '').filter(Boolean))].sort());
+      this.expiries.set(key, found);
+      found.catch(() => this.expiries.delete(key));
+    }
+    return found;
+  }
+
+  /** The option chain of one expiry: every strike with its call and put open interest and price. */
+  async optionChain(underlying: Underlying, expiry: string): Promise<OptionChain> {
+    type Side = { instrument_key?: string; market_data?: { ltp?: number; oi?: number; prev_oi?: number } };
+    const data = await this.get<Array<{ strike_price?: number; underlying_spot_price?: number; call_options?: Side; put_options?: Side }>>(
+      `${BASE_V2}/option/chain?instrument_key=${encodeURIComponent(KEY[underlying])}&expiry_date=${expiry}`, 'option chain', 15_000,
+    );
+    const side = (row?: Side): ChainSide | undefined => row?.instrument_key ? {
+      key: row.instrument_key,
+      ltp: Number(row.market_data?.ltp ?? 0),
+      oi: Number(row.market_data?.oi ?? 0),
+      prevOi: Number(row.market_data?.prev_oi ?? 0),
+    } : undefined;
+    const rows = (data ?? [])
+      .filter((row) => Number.isFinite(row.strike_price))
+      .map((row) => ({ strike: Number(row.strike_price), call: side(row.call_options), put: side(row.put_options) }))
+      .sort((a, b) => a.strike - b.strike);
+    return { expiry, spot: Number(data?.[0]?.underlying_spot_price ?? 0), rows };
   }
 
   /** Accounts that ask in the same moment share one request. */

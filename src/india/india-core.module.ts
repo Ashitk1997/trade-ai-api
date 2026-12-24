@@ -14,6 +14,7 @@ import { ZerodhaAdapter } from './broker/zerodha/zerodha.adapter';
 import {
   BrokerAccount, BrokerAccountSchema, BrokerLogin, BrokerLoginSchema, Deployment, DeploymentSchema, Trade, TradeSchema,
 } from './engine/schemas';
+import { IndiaFusionSetting, IndiaFusionSettingSchema, IndiaFusionSnapshot, IndiaFusionSnapshotSchema } from './fusion/fusion.schema';
 import { INDIA_CONNECTION, IndiaDatabaseModule } from './india-database.module';
 
 /** Database models and brokers, used by both the API and the worker. */
@@ -31,6 +32,8 @@ import { INDIA_CONNECTION, IndiaDatabaseModule } from './india-database.module';
       { name: AlertSetting.name, schema: AlertSettingSchema },
       { name: AlertSignal.name, schema: AlertSignalSchema },
       { name: BrokerSetting.name, schema: BrokerSettingSchema },
+      { name: IndiaFusionSetting.name, schema: IndiaFusionSettingSchema },
+      { name: IndiaFusionSnapshot.name, schema: IndiaFusionSnapshotSchema },
     ], INDIA_CONNECTION),
   ],
   providers: [BrokerSettingsService, DhanInstruments, DhanAdapter, ZerodhaAdapter, AngelOneAdapter, BrokerRegistry, UpstoxIndex],

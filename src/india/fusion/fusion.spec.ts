@@ -1,0 +1,243 @@
+import type { OptionChain } from '../backtest/upstox-index';
+import type { Bar } from '../strategy/strategy.types';
+import { fusionAlertText, telegramSafe } from './fusion-messages';
+import {
+  atr, combine, ema, headlineTone, indexLevels, newsScore, optionScore, relevantHeadline, rsi, technicalScore,
+} from './fusion-scores';
+import { FusionService, shouldAlert } from './fusion.service';
+
+/** 2026-12-23 09:15 IST, a Wednesday. */
+const DAY1 = Date.parse('2026-12-23T03:45:00Z') / 1000;
+const DAY2 = DAY1 + 86_400;
+const ist = (day: number, hour: number, minute: number) => day + ((hour - 9) * 60 + (minute - 15)) * 60;
+
+/** `count` candles of `minutes` from `start`, the close moving `step` points each candle. */
+function bars(start: number, minutes: number, count: number, from: number, step: number): Bar[] {
+  return Array.from({ length: count }, (_, i) => {
+    const open = from + i * step;
+    const close = open + step;
+    return { time: start + i * minutes * 60, open, high: Math.max(open, close) + 2, low: Math.min(open, close) - 2, close };
+  });
+}
+
+function rising() {
+  const five = [...bars(DAY1, 5, 75, 25_000, 1), ...bars(DAY2, 5, 30, 25_080, 4)];
+  const fifteen = [...bars(DAY1, 15, 25, 25_000, 3), ...bars(DAY2, 15, 10, 25_080, 12)];
+  const hour = [...bars(DAY1, 60, 7, 25_000, 10), ...bars(DAY2, 60, 3, 25_080, 40)];
+  return { five, fifteen, hour };
+}
+
+function chain(spot: number, putHeavy: boolean): OptionChain {
+  const rows = [];
+  for (let strike = spot - 500; strike <= spot + 500; strike += 50) {
+    const callOi = putHeavy ? 1000 : 3000;
+    const putOi = putHeavy ? 3000 : 1000;
+    rows.push({
+      strike,
+      call: { key: `C${strike}`, ltp: Math.max(5, spot - strike + 100), oi: callOi, prevOi: putHeavy ? callOi : callOi - 500 },
+      put: { key: `P${strike}`, ltp: Math.max(5, strike - spot + 100), oi: putOi, prevOi: putHeavy ? putOi - 500 : putOi },
+    });
+  }
+  return { expiry: '2026-12-29', spot, rows };
+}
+
+describe('India Fusion scores', () => {
+  it('computes EMA, RSI and ATR', () => {
+    expect(ema([1, 2, 3], 1)).toEqual([1, 2, 3]);
+    expect(rsi(Array.from({ length: 30 }, (_, i) => 100 + i))).toBe(100);
+    expect(rsi(Array.from({ length: 30 }, (_, i) => 100 - i))).toBe(0);
+    expect(rsi([1, 2])).toBe(50);
+    expect(atr(bars(DAY1, 5, 20, 100, 1))).toBeCloseTo(5, 5);
+  });
+
+  it('scores a rising index as strongly bullish and a falling one as bearish', () => {
+    const { five, fifteen, hour } = rising();
+    const up = technicalScore(five, fifteen, hour);
+    expect(up.score).toBeGreaterThanOrEqual(70);
+    expect(up.reasons.join(' | ')).toContain('Above the opening range high');
+    expect(up.reasons.join(' | ')).toContain('Above the previous day high');
+
+    const flip = (rows: Bar[]) => rows.map((bar) => ({ ...bar, open: 50_000 - bar.open, close: 50_000 - bar.close, high: 50_000 - bar.low, low: 50_000 - bar.high }));
+    const down = technicalScore(flip(five), flip(fifteen), flip(hour));
+    expect(down.score).toBeLessThanOrEqual(-70);
+    expect(technicalScore([], [], []).score).toBe(0);
+  });
+
+  it('reads the option chain: PCR, open interest build-up and the walls', () => {
+    const bull = optionScore(chain(25_000, true), 25_010)!;
+    expect(bull.pcr).toBe(3);
+    expect(bull.score).toBeGreaterThan(50);
+    expect(bull.atmStrike).toBe(25_000);
+    expect(bull.reasons[0]).toContain('PCR 3.00');
+    const bear = optionScore(chain(25_000, false), 25_010)!;
+    expect(bear.score).toBeLessThan(-50);
+    expect(optionScore({ expiry: 'x', spot: 0, rows: [] }, 25_000)).toBeNull();
+  });
+
+  it('scores market headlines only, and bank news for BANKNIFTY', () => {
+    expect(headlineTone('Sensex, Nifty rally to record high')).toBe(1);
+    expect(headlineTone('Markets fall as FIIs sell')).toBe(-1);
+    expect(headlineTone('Nifty rises then falls')).toBe(0);
+    expect(relevantHeadline('Carlsberg India IPO lists at 20% premium', 'NIFTY')).toBe(false);
+    expect(relevantHeadline('PSU banks surge on RBI move', 'BANKNIFTY')).toBe(true);
+    const rows = ['Nifty jumps 1%', 'Sensex gains 500 points', 'Markets rally on FII inflows', 'Stock market slips', 'Carlsberg IPO soars']
+      .map((title) => ({ title, source: 'ET' }));
+    const news = newsScore(rows, 'NIFTY')!;
+    expect(news.headlines).toHaveLength(4);
+    expect(news.score).toBe(33); // (3 - 1) / 4 x 100 x 4/6
+    expect(newsScore([{ title: 'Carlsberg IPO soars', source: 'ET' }], 'NIFTY')).toBeNull();
+  });
+
+  it('combines the parts, leaves missing ones out and asks more on expiry day', () => {
+    expect(combine({ technical: 60, options: 40, news: 20 }, false)).toEqual({ score: 49, decision: 'BUY_CE', confidence: 49 });
+    expect(combine({ technical: -60, options: null, news: null }, false).decision).toBe('BUY_PE');
+    expect(combine({ technical: 40, options: 40, news: 20 }, true).decision).toBe('WAIT'); // 37 < 45 on expiry day
+    // A strong option score alone does not make a call against the candles.
+    expect(combine({ technical: 10, options: 100, news: 100 }, false).decision).toBe('WAIT');
+  });
+
+  it('sets index levels from the ATR within the index limits', () => {
+    expect(indexLevels('NIFTY', 'BUY_CE', 25_000, 20)).toEqual({ entry: 25_000, stop: 24_970, target1: 25_030, target2: 25_060, risk: 30 });
+    expect(indexLevels('NIFTY', 'BUY_PE', 25_000, 2)).toEqual({ entry: 25_000, stop: 25_015, target1: 24_985, target2: 24_970, risk: 15 });
+    expect(indexLevels('BANKNIFTY', 'BUY_CE', 55_000, 500)!.risk).toBe(150);
+    expect(indexLevels('SENSEX', 'WAIT', 80_000, 50)).toBeNull();
+  });
+
+  it('alerts a new BUY decision from 09:30 to the alert end, at most every 15 minutes', () => {
+    const noon = ist(DAY2, 12, 0);
+    const buy = { decision: 'BUY_CE' as const, expiryDay: false };
+    expect(shouldAlert(buy, 'WAIT', undefined, noon)).toBe(true);
+    expect(shouldAlert(buy, undefined, undefined, noon)).toBe(true);
+    expect(shouldAlert(buy, 'BUY_CE', undefined, noon)).toBe(false);
+    expect(shouldAlert({ decision: 'WAIT', expiryDay: false }, 'BUY_CE', undefined, noon)).toBe(false);
+    expect(shouldAlert(buy, 'WAIT', noon - 10 * 60, noon)).toBe(false);
+    expect(shouldAlert(buy, 'WAIT', noon - 15 * 60, noon)).toBe(true);
+    expect(shouldAlert(buy, 'WAIT', undefined, ist(DAY2, 9, 25))).toBe(false);
+    expect(shouldAlert(buy, 'WAIT', undefined, ist(DAY2, 15, 10), '15:15')).toBe(true);
+    expect(shouldAlert(buy, 'WAIT', undefined, ist(DAY2, 15, 15), '15:15')).toBe(false);
+    expect(shouldAlert({ ...buy, expiryDay: true }, 'WAIT', undefined, ist(DAY2, 15, 20), '15:15')).toBe(false);
+    expect(shouldAlert(buy, 'WAIT', undefined, ist(DAY2, 15, 20), '15:30')).toBe(true);
+    expect(shouldAlert(buy, 'WAIT', undefined, ist(DAY2, 12, 55), '13:00')).toBe(true);
+    expect(shouldAlert(buy, 'WAIT', undefined, ist(DAY2, 13, 0), '13:00')).toBe(false);
+  });
+
+  it('writes the Telegram alert without lots and with escaped text', () => {
+    expect(telegramSafe('M&amp;M <up> & down')).toBe('M&amp;M &lt;up&gt; &amp; down');
+    const text = fusionAlertText({
+      underlying: 'NIFTY', decision: 'BUY_PE', confidence: 52, score: -52, spot: 25_010.5, technical: -70, options: -40, news: undefined,
+      pcr: 0.62, support: 24_800, resistance: 25_100, expiryDay: true, expiry: '2026-12-29',
+      reasons: { technical: ['1h trend down'], options: ['Call writing near the money'], news: [], notes: ['Expiry day: careful'] },
+      plan: {
+        entry: 25_010.5, stop: 25_040.5, target1: 24_980.5, target2: 24_950.5, risk: 30, strike: 25_000, optionType: 'PE',
+        premiumEntry: 110, premiumStop: 95.5, premiumTarget1: 126, premiumTarget2: 143,
+      },
+      explanation: 'Sellers <dominate>',
+    });
+    expect(text).toContain('🔴 <b>BUY PE</b>');
+    expect(text).toContain('NIFTY 25000 PE (29 Dec) @ <b>₹110</b>');
+    expect(text).toContain('SL <b>25,040.5</b>');
+    expect(text).toContain('TP2 <b>₹143</b>');
+    expect(text).toContain('Options -40  ·  News —');
+    expect(text).toContain('⚠️ Expiry day: careful');
+    expect(text).toContain('🧠 Sellers &lt;dominate&gt;');
+    expect(text.toLowerCase()).not.toContain('lot');
+  });
+});
+
+describe('India Fusion service', () => {
+  function service(options: { chainFails?: boolean; owners?: Array<Record<string, unknown>> } = {}) {
+    const { five, fifteen, hour } = rising();
+    const spot = five[five.length - 1].close;
+    const upstox = {
+      configured: () => true,
+      indexKey: () => 'NSE_INDEX|Nifty 50',
+      prices: async () => new Map([['NSE_INDEX|Nifty 50', spot]]),
+      liveCandles: async (_u: string, timeframe: number) => (timeframe === 5 ? five : timeframe === 15 ? fifteen : hour),
+      optionExpiries: async () => ['2026-12-22', '2026-12-29'],
+      optionChain: async () => {
+        if (options.chainFails) throw new Error('down');
+        return chain(Math.round(spot / 50) * 50, true);
+      },
+    };
+    const saved: Record<string, unknown>[] = [];
+    const sent: Array<{ chat: string; text: string }> = [];
+    const query = (value: unknown) => ({ sort: () => ({ lean: () => ({ exec: async () => value }) }), lean: () => ({ exec: async () => value }) });
+    const snapshots = {
+      findOne: () => query(null),
+      create: async (row: Record<string, unknown>) => { saved.push(row); return { _id: `s${saved.length}`, ...row }; },
+      updateOne: (filter: { _id: string }, change: Record<string, unknown>) => ({
+        exec: async () => { Object.assign(saved[Number(filter._id.slice(1)) - 1], change); },
+      }),
+    };
+    const settings = {
+      find: () => query(options.owners ?? [{ ownerId: 'o1', enabled: true, underlyings: ['NIFTY'], telegramChatId: '', aiExplain: true }]),
+      updateOne: () => ({ exec: async () => undefined }),
+      updateMany: () => ({ exec: async () => undefined }),
+    };
+    const channels = { findOne: () => query({ telegramChatId: '-1001' }) };
+    const sender = { send: async (chat: string, text: string) => { sent.push({ chat, text }); return true; } };
+    const fusion = new FusionService(settings as never, snapshots as never, channels as never, upstox as never, sender as never);
+    fusion.headlines = async () => [{ title: 'Nifty, Sensex rally on FII buying', source: 'ET' }, { title: 'Bank Nifty gains', source: 'ET' }];
+    return { fusion, saved, sent, spot };
+  }
+
+  it('scores an index with its ATM option premiums', async () => {
+    const { fusion, spot } = service();
+    const data = await fusion.analyze('NIFTY', ist(DAY2, 11, 50));
+    expect(data.decision).toBe('BUY_CE');
+    expect(data.options).toBeGreaterThan(0);
+    expect(data.news).toBe(33);
+    expect(data.headlines).toHaveLength(2);
+    expect(data.expiry).toBe('2026-12-29');
+    expect(data.expiryDay).toBe(false);
+    expect(data.plan?.strike).toBe(Math.round(spot / 50) * 50);
+    expect(data.plan?.optionType).toBe('CE');
+    expect(data.plan?.premiumEntry).toBeGreaterThan(0);
+    expect(data.plan!.premiumTarget2!).toBeGreaterThan(data.plan!.premiumEntry!);
+    expect(data.plan!.premiumStop!).toBeLessThan(data.plan!.premiumEntry!);
+  });
+
+  it('still scores when the option chain fails', async () => {
+    const { fusion } = service({ chainFails: true });
+    const data = await fusion.analyze('NIFTY', ist(DAY2, 11, 50));
+    expect(data.options).toBeUndefined();
+    expect(data.reasons?.notes).toContain('Option chain not available, scored without it.');
+    expect(data.plan?.strike).toBeUndefined();
+  });
+
+  it('scans once per 5-minute candle and sends a new BUY to the India alerts chat', async () => {
+    const { fusion, saved, sent } = service();
+    const now = ist(DAY2, 11, 55) + 25;
+    await fusion.tick(now - 10); // 15 s after the close: too early
+    expect(saved).toHaveLength(0);
+    await fusion.tick(now);
+    await fusion.tick(now + 5); // same candle
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ source: 'SCAN', decision: 'BUY_CE', alerted: true });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].chat).toBe('-1001');
+    expect(sent[0].text).toContain('India Fusion AI · NIFTY');
+    await fusion.tick(ist(DAY2, 16, 0)); // market closed
+    expect(saved).toHaveLength(1);
+  });
+
+  it("sends only to owners whose alert end is still ahead", async () => {
+    const owners = [
+      { ownerId: 'early', enabled: true, underlyings: ['NIFTY'], telegramChatId: '-1', aiExplain: false, alertUntil: '13:00' },
+      { ownerId: 'late', enabled: true, underlyings: ['NIFTY'], telegramChatId: '-2', aiExplain: false, alertUntil: '15:15' },
+    ];
+    const { fusion, saved, sent } = service({ owners });
+    await fusion.tick(ist(DAY2, 13, 30) + 25);
+    expect(sent.map((row) => row.chat)).toEqual(['-2']);
+    expect(saved[0]).toMatchObject({ alerted: true });
+
+    const morning = service({ owners });
+    await morning.fusion.tick(ist(DAY2, 11, 0) + 25);
+    expect(morning.sent.map((row) => row.chat)).toEqual(['-1', '-2']);
+
+    const closing = service({ owners: owners.slice(0, 1) });
+    await closing.fusion.tick(ist(DAY2, 13, 30) + 25);
+    expect(closing.sent).toHaveLength(0);
+    expect(closing.saved[0]).toMatchObject({ alerted: false });
+  });
+});

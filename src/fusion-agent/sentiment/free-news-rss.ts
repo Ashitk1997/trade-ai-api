@@ -39,7 +39,7 @@ function extractTag(block: string, tag: string): string {
   return plain[1].replace(/<[^>]+>/g, '').trim();
 }
 
-function parseRss(xml: string, source: string, limit: number): RssNewsRow[] {
+export function parseRss(xml: string, source: string, limit: number): RssNewsRow[] {
   const parts = xml.split(/<item\b/i).slice(1);
   const out: RssNewsRow[] = [];
   for (const block of parts) {

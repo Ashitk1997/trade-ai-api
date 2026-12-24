@@ -10,6 +10,7 @@ import { Subscription, SubscriptionSchema } from '../billing/subscription.schema
 import { BrokerAccount, BrokerAccountSchema } from '../brokers/broker-account.schema';
 import { resolveEnvFiles } from '../config/env-files';
 import { validateEnvironment } from '../config/env.validation';
+import { FusionAgentLlmModule } from '../fusion-agent/llm/llm.module';
 import { PlatformModule } from '../modules/platform/platform.module';
 import { StrategyAssignment, StrategyAssignmentSchema } from '../strategies/strategy-assignment.schema';
 import { User, UserSchema } from '../users/user.schema';
@@ -21,6 +22,7 @@ import { BacktestDispatcher } from './backtest/backtest-dispatcher.service';
 import { IndiaAccessService } from './common/india-access.service';
 import { EngineService } from './engine/engine.service';
 import { LiveOrdersService } from './engine/live-orders.service';
+import { FusionService } from './fusion/fusion.service';
 import { IndiaCoreModule } from './india-core.module';
 import { IndiaWorkerService } from './india-worker.service';
 
@@ -37,6 +39,7 @@ import { IndiaWorkerService } from './india-worker.service';
     }),
     PlatformModule,
     IndiaCoreModule,
+    FusionAgentLlmModule,
     MongooseModule.forFeature([
       { name: Subscription.name, schema: SubscriptionSchema },
       { name: BrokerAccount.name, schema: BrokerAccountSchema },
@@ -69,6 +72,7 @@ import { IndiaWorkerService } from './india-worker.service';
     AlertSender,
     AlertEngineService,
     AlertReportService,
+    FusionService,
     BacktestDispatcher,
     IndiaWorkerService,
   ],

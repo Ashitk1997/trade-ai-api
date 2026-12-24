@@ -7,6 +7,7 @@ import { BacktestDispatcher } from './backtest/backtest-dispatcher.service';
 import { indiaEncryptionKey } from './common/encryption';
 import { INDIA_ENGINE_LEASE } from './common/engine-lease';
 import { EngineService } from './engine/engine.service';
+import { FusionService } from './fusion/fusion.service';
 
 const TICK_MS = 1_000;
 const LEASE_MS = 15_000;
@@ -26,6 +27,7 @@ export class IndiaWorkerService implements OnApplicationBootstrap, OnApplication
     private readonly backtests: BacktestDispatcher,
     private readonly alerts: AlertEngineService,
     private readonly reports: AlertReportService,
+    private readonly fusion: FusionService,
     private readonly leases: LeaseLockService,
     private readonly config: ConfigService,
   ) {}
@@ -51,6 +53,7 @@ export class IndiaWorkerService implements OnApplicationBootstrap, OnApplication
         // Alerts never wait for, or hold up, the paper trades.
         void this.alerts.tick().catch((error) => this.logger.warn(`Alerts: ${String(error)}`));
         void this.reports.tick().catch((error) => this.logger.warn(`Daily reports: ${String(error)}`));
+        void this.fusion.tick().catch((error) => this.logger.warn(`India Fusion: ${String(error)}`));
         void this.backtests.tick().catch((error) => this.logger.warn(`Backtests: ${String(error)}`));
       }
     } catch (error) {

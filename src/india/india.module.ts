@@ -3,6 +3,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { AutoTradeSession, AutoTradeSessionSchema } from '../auto-trade/auto-trade.schema';
 import { AuthModule } from '../auth/auth.module';
 import { BillingModule } from '../billing/billing.module';
+import { FusionAgentLlmModule } from '../fusion-agent/llm/llm.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { AlertAccessService } from './alerts/alert-access.service';
 import { AlertReportService } from './alerts/alert-report.service';
@@ -19,18 +20,20 @@ import { TokenReminderService } from './engine/token-reminder.service';
 import { TradeAlertService } from './engine/trade-alert.service';
 import { TradingController } from './engine/trading.controller';
 import { TradingService } from './engine/trading.service';
+import { FusionController } from './fusion/fusion.controller';
+import { FusionService } from './fusion/fusion.service';
 import { IndiaCoreModule } from './india-core.module';
 
 /** HTTP side (/india/*). It never trades: the engine runs only in the India worker process. */
 @Module({
   imports: [
-    AuthModule, BillingModule, NotificationsModule, IndiaCoreModule,
+    AuthModule, BillingModule, NotificationsModule, IndiaCoreModule, FusionAgentLlmModule,
     MongooseModule.forFeature([{ name: AutoTradeSession.name, schema: AutoTradeSessionSchema }]),
   ],
-  controllers: [TradingController, BacktestController, AlertsController, BrokerAdminController],
+  controllers: [TradingController, BacktestController, AlertsController, BrokerAdminController, FusionController],
   providers: [
     AccountsService, TradingService, IndiaAccessService, TokenReminderService, TradeAlertService, BacktestService,
-    AlertAccessService, AlertSender, AlertsService, AlertReportService, PositionReportService,
+    AlertAccessService, AlertSender, AlertsService, AlertReportService, PositionReportService, FusionService,
   ],
 })
 export class IndiaModule {}
