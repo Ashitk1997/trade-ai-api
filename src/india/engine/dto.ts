@@ -71,6 +71,15 @@ export class PositionHistoryDto {
   @IsOptional() @Matches(/^[1-9]\d{0,4}$/) page?: string;
 }
 
+export class PositionExportDto extends PositionHistoryDto {
+  @IsIn(['pdf', 'csv']) format!: 'pdf' | 'csv';
+}
+
+/** Sends the history report (summary picture and PDF) to one of the user's own Telegram chats. */
+export class PositionTelegramDto extends PositionHistoryDto {
+  @IsString() @MaxLength(64) chatId!: string;
+}
+
 /** Live trading limits. */
 export class LiveLimitsDto {
   @IsOptional() @IsInt() @Min(1) @Max(50) maxLots?: number;

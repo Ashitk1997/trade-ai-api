@@ -13,6 +13,7 @@ import { settingsProblem, STRATEGIES } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
 import { CreateDeploymentDto, PositionHistoryDto, UpdateDeploymentDto } from './dto';
+import { buildPositionReport, historyInsights, type HistoryRow, type PositionReport } from './position-report';
 import { closedView, positionSide, positionView, waitingView } from './positions';
 import { Deployment, Trade } from './schemas';
 
@@ -223,6 +224,53 @@ export class TradingService {
    * first, HISTORY_PAGE a page. The summary and the day totals cover every matching trade, not only the page.
    */
   async positionHistory(ownerId: string, query: PositionHistoryDto) {
+    const { from, to, oldest, all, strategyIds } = await this.historyRows(ownerId, query);
+    const round = (value: number) => Math.round(value * 100) / 100;
+    const totals = (list: HistoryRow[]) => {
+      const pnl = round(list.reduce((sum, row) => sum + (row.pnl ?? 0), 0));
+      const charges = round(list.reduce((sum, row) => sum + (row.charges ?? 0), 0));
+      return { trades: list.length, wins: list.filter((row) => (row.pnl ?? 0) > 0).length, pnl, charges, netPnl: round(pnl - charges) };
+    };
+    const byDay = new Map<string, HistoryRow[]>();
+    all.forEach((row) => byDay.set(row.tradingDay, [...(byDay.get(row.tradingDay) ?? []), row]));
+    const pages = Math.max(1, Math.ceil(all.length / HISTORY_PAGE));
+    const page = Math.min(Number(query.page ?? 1), pages);
+    const summary = totals(all);
+    return {
+      from,
+      to,
+      oldest,
+      page,
+      pages,
+      total: all.length,
+      rows: all.slice((page - 1) * HISTORY_PAGE, page * HISTORY_PAGE),
+      days: [...byDay.entries()].map(([day, list]) => ({ day, ...totals(list) })),
+      summary: { ...summary, winRate: summary.trades ? Math.round((summary.wins / summary.trades) * 100) : 0 },
+      insights: historyInsights(all),
+      strategies: this.strategyOptions(strategyIds),
+    };
+  }
+
+  /** The same trades as the history (every page), as a report for the PDF, CSV and Telegram. */
+  async positionReport(ownerId: string, query: PositionHistoryDto): Promise<PositionReport> {
+    const { from, to, all } = await this.historyRows(ownerId, query);
+    return buildPositionReport({
+      from,
+      to,
+      rows: all,
+      filters: {
+        mode: query.mode, underlying: query.underlying, strategyId: query.strategyId, result: query.result,
+        strategyName: query.strategyId ? STRATEGIES.find((one) => one.id === query.strategyId)?.name ?? query.strategyId : undefined,
+      },
+    });
+  }
+
+  private strategyOptions(ids: string[]) {
+    return ids.map((id) => ({ id, name: STRATEGIES.find((one) => one.id === id)?.name ?? id })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** Every closed trade matching the filters, newest first, with its IST day. */
+  private async historyRows(ownerId: string, query: PositionHistoryDto) {
     const today = istClock(Date.now() / 1000).day;
     const oldest = shiftDay(today, -HISTORY_DAYS);
     const from = query.from < oldest ? oldest : query.from;
@@ -240,33 +288,8 @@ export class TradingService {
       this.trades.find(filter).sort({ exitAt: -1 }).lean().exec(),
       this.trades.distinct('strategyId', { ownerId, status: 'CLOSED' }).exec() as Promise<string[]>,
     ]);
-    const all = rows.map(closedView);
-    const round = (value: number) => Math.round(value * 100) / 100;
-    const totals = (list: typeof all) => {
-      const pnl = round(list.reduce((sum, row) => sum + (row.pnl ?? 0), 0));
-      const charges = round(list.reduce((sum, row) => sum + (row.charges ?? 0), 0));
-      return { trades: list.length, wins: list.filter((row) => (row.pnl ?? 0) > 0).length, pnl, charges, netPnl: round(pnl - charges) };
-    };
-    const byDay = new Map<string, typeof all>();
-    rows.forEach((trade, i) => byDay.set(trade.tradingDay, [...(byDay.get(trade.tradingDay) ?? []), all[i]]));
-    const pages = Math.max(1, Math.ceil(all.length / HISTORY_PAGE));
-    const page = Math.min(Number(query.page ?? 1), pages);
-    const summary = totals(all);
-    return {
-      from,
-      to,
-      oldest,
-      page,
-      pages,
-      total: all.length,
-      rows: all.slice((page - 1) * HISTORY_PAGE, page * HISTORY_PAGE).map((row, i) => ({
-        ...row, tradingDay: rows[(page - 1) * HISTORY_PAGE + i].tradingDay,
-      })),
-      days: [...byDay.entries()].map(([day, list]) => ({ day, ...totals(list) })),
-      summary: { ...summary, winRate: summary.trades ? Math.round((summary.wins / summary.trades) * 100) : 0 },
-      strategies: strategyIds.map((id) => ({ id, name: STRATEGIES.find((one) => one.id === id)?.name ?? id }))
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    };
+    const all: HistoryRow[] = rows.map((trade) => ({ ...closedView(trade), tradingDay: trade.tradingDay }));
+    return { from, to, oldest, all, strategyIds };
   }
 
   /** The alert engine's estimated entry premium for the same setup (any alert row of that strategy, index and candle). */

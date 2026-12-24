@@ -40,6 +40,30 @@ export class AlertSender {
     }
   }
 
+  /** Sends a file (a PDF report) with a caption (HTML). False when it could not be sent. */
+  async sendDocument(chatId: string, file: Buffer, filename: string, mimeType: string, caption = ''): Promise<boolean> {
+    const token = this.token();
+    const target = telegramBotCanonicalChatId(chatId);
+    if (!token || !target) return false;
+    const form = new FormData();
+    form.append('chat_id', target);
+    if (caption) {
+      form.append('caption', caption.slice(0, 1024));
+      form.append('parse_mode', 'HTML');
+    }
+    form.append('document', new Blob([new Uint8Array(file)], { type: mimeType }), filename);
+    try {
+      const response = await telegramFetch(`https://api.telegram.org/bot${token}/sendDocument`, { method: 'POST', body: form }, 'India positions report', 120_000);
+      if (!response) return false;
+      const body = (await response.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+      if (!body.ok) this.logger.warn(`Telegram refused a report file: ${body.description ?? response.status}`);
+      return Boolean(body.ok);
+    } catch (error) {
+      this.logger.warn(`Telegram error: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
   /** False when it could not be sent; the reason is logged, never the token. */
   async send(chatId: string, text: string): Promise<boolean> {
     return (await this.post(chatId, text)) !== null;

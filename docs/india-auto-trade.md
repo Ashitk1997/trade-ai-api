@@ -69,6 +69,13 @@ filter):
   (same sum as the live daily loss limit).
 - Closed positions: trades closed today (IST) by default, or any days of the last year (yesterday, 7 or 30 days, this
   month, custom), filtered by index, strategy and profit or loss, with totals, a net P&L per day and 50 a page.
+  Above the trades: net P&L, win rate, profit factor, average win and loss, best and worst trade, max drawdown, a daily
+  net chart and totals per strategy and index (`insights`, over every matching trade, not only the page).
+  Report (`engine/position-report.ts`), for the same filters: `GET /india/positions/history/export?format=pdf|csv`
+  (base64 in JSON; the PDF is pages drawn by sharp as images, at most 600 trades, the CSV has all) and
+  `POST /india/positions/history/telegram` (summary picture plus the PDF). Telegram goes only to a chat the user already
+  set (India alerts default or strategy chat, or an MT5 auto-trade session chat: `GET /india/positions/report-chats`),
+  so the bot never posts to someone else's group.
 - Waiting for entry: setups not bought yet, never closed by the buttons.
 
 Every row has its capital (entry premium × the whole quantity bought) and estimated brokerage and taxes

@@ -777,6 +777,21 @@ describe('India paper trading', () => {
     expect((await history('from=2026-12-17&to=2026-12-16')).status).toBe(400);
     expect((await history('from=16-12-2026&to=2026-12-16')).status).toBe(400);
     expect((await history(`${day}&result=WIN`)).status).toBe(400);
+    expect(found.insights).toMatchObject({ losses: 0, best: { id: found.rows[0].id }, daily: [expect.objectContaining({ day: '2026-12-16', trades: 1 })] });
+
+    // The same trades as a CSV or PDF (base64), and the Telegram chats a report may go to.
+    const csv = (await call('GET', `/india/positions/history/export?${day}&format=csv`)).body;
+    expect(csv).toMatchObject({ filename: 'india-positions-2026-12-16.csv', mimeType: 'text/csv', trades: 1 });
+    expect(Buffer.from(csv.data, 'base64').toString('utf8')).toContain(found.rows[0].contract);
+    const pdf = (await call('GET', `/india/positions/history/export?${day}&format=pdf`)).body;
+    expect(Buffer.from(pdf.data, 'base64').subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect((await call('GET', `/india/positions/history/export?${day}&format=xls`)).status).toBe(400);
+    expect(Buffer.from((await call('GET', `/india/positions/history/export?${day}&format=csv`, undefined, OTHER)).body.data, 'base64').toString('utf8'))
+      .not.toContain(found.rows[0].contract);
+    expect((await call('GET', '/india/positions/report-chats')).body.chats).toEqual([]);
+    // Never to a chat that is not the user's own.
+    const sent = await call('POST', '/india/positions/history/telegram', { from: '2026-12-16', to: '2026-12-16', chatId: '-100123' });
+    expect([400, 503]).toContain(sent.status);
   });
 
   it('keeps users apart, hides the token and refuses customers until access is opened', async () => {

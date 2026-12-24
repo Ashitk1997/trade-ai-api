@@ -4,7 +4,11 @@ import type { AuthenticatedRequest } from '../../auth/auth.guard';
 import { TradingAuditInterceptor } from '../../modules/audit/trading-audit.interceptor';
 import { IndiaGuard } from '../common/india.guard';
 import { AccountsService } from './accounts.service';
-import { ClosePositionsDto, ConnectAccountDto, PositionHistoryDto, CreateDeploymentDto, FinishLoginDto, LiveLimitsDto, StartLoginDto, UpdateDeploymentDto } from './dto';
+import {
+  ClosePositionsDto, ConnectAccountDto, PositionExportDto, PositionHistoryDto, PositionTelegramDto, CreateDeploymentDto, FinishLoginDto,
+  LiveLimitsDto, StartLoginDto, UpdateDeploymentDto,
+} from './dto';
+import { PositionReportService } from './position-report.service';
 import { TradingService } from './trading.service';
 
 /** The page refreshes every 3 seconds, so only the broker login is rate limited. */
@@ -16,6 +20,7 @@ export class TradingController {
   constructor(
     private readonly accounts: AccountsService,
     private readonly trading: TradingService,
+    private readonly reports: PositionReportService,
   ) {}
 
   @Get('overview')
@@ -79,6 +84,25 @@ export class TradingController {
   @Get('positions/history')
   positionHistory(@Req() req: AuthenticatedRequest, @Query() query: PositionHistoryDto) {
     return this.trading.positionHistory(req.user.id, query);
+  }
+
+  /** The filtered history as a PDF or CSV (base64 in JSON). */
+  @Get('positions/history/export')
+  @SkipThrottle({ default: false })
+  exportHistory(@Req() req: AuthenticatedRequest, @Query() query: PositionExportDto) {
+    return this.reports.export(req.user.id, query);
+  }
+
+  /** The user's own Telegram chats a report can go to. */
+  @Get('positions/report-chats')
+  reportChats(@Req() req: AuthenticatedRequest) {
+    return this.reports.chats(req.user.id);
+  }
+
+  @Post('positions/history/telegram')
+  @SkipThrottle({ default: false })
+  sendHistory(@Req() req: AuthenticatedRequest, @Body() body: PositionTelegramDto) {
+    return this.reports.sendToTelegram(req.user.id, body);
   }
 
   @Post('positions/close')
