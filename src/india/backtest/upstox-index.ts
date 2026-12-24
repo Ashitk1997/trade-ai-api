@@ -60,7 +60,7 @@ export class UpstoxIndex {
   private failure?: { error: unknown; until: number };
   private readonly past = new Map<string, Promise<Bar[]>>();
   private readonly current = new Map<string, { now: number; bars: Promise<Bar[]> }>();
-  private readonly expiries = new Map<string, Promise<string[]>>();
+  private readonly contracts = new Map<string, Promise<{ expiries: string[]; lotSize?: number }>>();
 
   constructor(private readonly config: ConfigService) {}
 
@@ -179,16 +179,31 @@ export class UpstoxIndex {
   }
 
   /** Option expiries (YYYY-MM-DD, oldest first) of an index; read once a day. */
-  optionExpiries(underlying: Underlying, now: number): Promise<string[]> {
+  async optionExpiries(underlying: Underlying, now: number): Promise<string[]> {
+    return (await this.optionContracts(underlying, now)).expiries;
+  }
+
+  /** Lot size of the index's options today; undefined when Upstox did not say. */
+  async optionLotSize(underlying: Underlying, now: number): Promise<number | undefined> {
+    return (await this.optionContracts(underlying, now)).lotSize;
+  }
+
+  private optionContracts(underlying: Underlying, now: number): Promise<{ expiries: string[]; lotSize?: number }> {
     const key = `${underlying}:${istClock(now).day}`;
-    let found = this.expiries.get(key);
+    let found = this.contracts.get(key);
     if (!found) {
-      for (const old of this.expiries.keys()) if (old.startsWith(`${underlying}:`)) this.expiries.delete(old);
-      found = this.get<Array<{ expiry?: string }>>(
+      for (const old of this.contracts.keys()) if (old.startsWith(`${underlying}:`)) this.contracts.delete(old);
+      found = this.get<Array<{ expiry?: string; lot_size?: number }>>(
         `${BASE_V2}/option/contract?instrument_key=${encodeURIComponent(KEY[underlying])}`, 'option contracts', 15_000,
-      ).then((rows) => [...new Set((rows ?? []).map((row) => row.expiry ?? '').filter(Boolean))].sort());
-      this.expiries.set(key, found);
-      found.catch(() => this.expiries.delete(key));
+      ).then((rows) => {
+        const list = rows ?? [];
+        const expiries = [...new Set(list.map((row) => row.expiry ?? '').filter(Boolean))].sort();
+        const nearest = list.filter((row) => row.expiry === expiries.find((day) => day >= istClock(now).day));
+        const lotSize = Number(nearest[0]?.lot_size ?? list[0]?.lot_size);
+        return { expiries, ...(lotSize > 0 ? { lotSize } : {}) };
+      });
+      this.contracts.set(key, found);
+      found.catch(() => this.contracts.delete(key));
     }
     return found;
   }

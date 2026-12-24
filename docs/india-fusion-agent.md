@@ -38,9 +38,27 @@ Alerts go to the chat set on the Fusion page. If no chat is set there, they go t
 
 When `LLM_API_KEY` is set and "AI explanation" is on, each alert gets a short explanation from the LLM. The LLM is called only for alerts, never on every scan, because each call costs API usage.
 
+## Paper trades (phase 2)
+
+Every alert is paper-traded. No order is placed.
+
+- **Entry:** the alert's ATM option at its real price from Upstox at that moment. The P&L is for 1 lot of the option's current lot size. Lots never appear in Telegram.
+- **One trade per index:** while a trade is open, a new call on the same side is not sent. A call on the opposite side first closes the open trade (exit reason REVERSED), then alerts and opens the new one.
+- **Exits:** the worker checks the index and option prices every 5 seconds. It uses the backtest's rules on index levels:
+  - stop loss first, then TP2 (1:2);
+  - TP1 (1:1) only sends a reply and the stop stays;
+  - 15:15 closes whatever is still open;
+  - a trade left open from an earlier day closes at its last price.
+  - The exit premium is the option's last price.
+- **Alerts until:** after the "Alerts until" time no new trade opens, but open trades run to 15:15.
+- **Telegram:** TP1 and the exit are sent as replies to the alert. The exit reply shows option points, HIGH and the P&L net of estimated charges. After 15:30 each owner gets a summary of that day's trades for their indices, once, and only on days with trades.
+- **Dashboard:** open trades with their result so far, the last 50 closed trades, and totals for today, the last 30 days and all time.
+
+Data: `india_fusion_trades`. The rules are in `fusion-trades.ts`.
+
 ## API (staff only)
 
-- `GET /india/fusion` returns the settings, the newest scan of each index, today's score line and the last 30 alerts.
+- `GET /india/fusion` returns the settings, the newest scan of each index, today's score line, the last 30 alerts and `paper` (open trades, recent trades, stats).
 - `PUT /india/fusion/settings` takes `{ enabled, underlyings, telegramChatId, aiExplain, alertUntil }`. `alertUntil` is one of `13:00`, `15:15`, `15:30`.
 - `POST /india/fusion/refresh` scores every index now. The result is saved as a MANUAL scan and is never sent to Telegram.
 
@@ -53,6 +71,5 @@ Code: `src/india/fusion/`. The pure scores are in `fusion-scores.ts`. The scan, 
 
 ## Next phases
 
-- **Phase 2:** paper-trade the alerts and report their results.
 - Live trading only after the owner approves.
 - Opening the agent to customers needs a paid India plan or add-on; it is never free.

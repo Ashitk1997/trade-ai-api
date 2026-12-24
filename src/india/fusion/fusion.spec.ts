@@ -4,6 +4,7 @@ import { fusionAlertText, telegramSafe } from './fusion-messages';
 import {
   atr, combine, ema, headlineTone, indexLevels, newsScore, optionScore, relevantHeadline, rsi, technicalScore,
 } from './fusion-scores';
+import { fusionExit, fusionResult, fusionStats } from './fusion-trades';
 import { FusionService, shouldAlert } from './fusion.service';
 
 /** 2026-12-23 09:15 IST, a Wednesday. */
@@ -144,14 +145,74 @@ describe('India Fusion scores', () => {
   });
 });
 
+describe('India Fusion paper-trade rules', () => {
+  const put = { optionType: 'PE' as const, spotStop: 25_030, spotTarget1: 24_970, spotTarget2: 24_940, tradingDay: '2026-12-24', target1Done: false };
+  const noon = ist(DAY2, 12, 0);
+  it('exits a PE at the stop, TP2 or 15:15, and flags TP1 once', () => {
+    expect(fusionExit(put, 25_000, noon)).toEqual({});
+    expect(fusionExit(put, 25_030, noon)).toEqual({ exit: 'STOP_LOSS' });
+    expect(fusionExit(put, 24_940, noon)).toEqual({ exit: 'TARGET' });
+    expect(fusionExit(put, 24_965, noon)).toEqual({ target1: true });
+    expect(fusionExit({ ...put, target1Done: true }, 24_965, noon)).toEqual({});
+    expect(fusionExit(put, undefined, noon)).toEqual({});
+    expect(fusionExit(put, 25_000, ist(DAY2, 15, 15))).toEqual({ exit: 'SQUARE_OFF' });
+    expect(fusionExit(put, 25_000, noon + 86_400)).toEqual({ exit: 'SQUARE_OFF' }); // left open from another day
+  });
+
+  it('counts points, rupees of one lot, charges and totals', () => {
+    const win = fusionResult('NIFTY', 65, 100, 140);
+    expect(win).toMatchObject({ points: 40, pnl: 2600 });
+    expect(win.charges).toBeGreaterThan(0);
+    expect(win.netPnl).toBeCloseTo(2600 - win.charges, 2);
+    const loss = fusionResult('NIFTY', 65, 100, 90);
+    expect(fusionStats([{ ...win, exitReason: 'TARGET' }, { ...loss, exitReason: 'STOP_LOSS' }])).toMatchObject({
+      trades: 2, wins: 1, winRate: 50, points: 30, pnl: 1950, targets: 1, stops: 1,
+    });
+    expect(fusionStats([]).winRate).toBe(0);
+  });
+});
+
 describe('India Fusion service', () => {
-  function service(options: { chainFails?: boolean; owners?: Array<Record<string, unknown>> } = {}) {
+  type Row = Record<string, any>;
+  /** In-memory stand-in for the paper-trade collection: just what the service uses. */
+  function tradeModel(rows: Row[]) {
+    const matches = (row: Row, filter: Row) => Object.entries(filter).every(([key, value]) => row[key] === value);
+    const apply = (row: Row, update: Row) => {
+      const { $set, $max, ...plain } = update;
+      Object.assign(row, plain, $set ?? {});
+      for (const [key, value] of Object.entries($max ?? {})) row[key] = Math.max(row[key] ?? -Infinity, value as number);
+    };
+    const result = (value: unknown) => {
+      const done = { exec: async () => value, lean: () => done, sort: () => done, limit: () => done };
+      return done;
+    };
+    return {
+      rows,
+      findOne: (filter: Row) => result(rows.find((row) => matches(row, filter)) ?? null),
+      find: (filter: Row) => result(rows.filter((row) => matches(row, filter)).map((row) => ({ ...row }))),
+      exists: (filter: Row) => ({ exec: async () => rows.some((row) => matches(row, filter)) }).exec(),
+      create: async (row: Row) => { const made = { _id: `t${rows.length + 1}`, ...row }; rows.push(made); return made; },
+      updateOne: (filter: Row, update: Row) => ({ exec: async () => { const row = rows.find((one) => matches(one, filter)); if (row) apply(row, update); } }),
+      findOneAndUpdate: (filter: Row, update: Row) => {
+        const row = rows.find((one) => matches(one, filter));
+        if (row) apply(row, update);
+        return result(row ? { ...row } : null);
+      },
+    };
+  }
+
+  function service(options: { chainFails?: boolean; owners?: Array<Record<string, unknown>>; trades?: Row[] } = {}) {
     const { five, fifteen, hour } = rising();
     const spot = five[five.length - 1].close;
+    const strike = Math.round(spot / 50) * 50;
+    const market = { spot, ltp: 100 as number | undefined };
     const upstox = {
       configured: () => true,
       indexKey: () => 'NSE_INDEX|Nifty 50',
-      prices: async () => new Map([['NSE_INDEX|Nifty 50', spot]]),
+      prices: async () => new Map<string, number>([
+        ['NSE_INDEX|Nifty 50', market.spot], ...(market.ltp === undefined ? [] : [[`C${strike}`, market.ltp] as [string, number]]),
+      ]),
+      optionLotSize: async () => 65,
       liveCandles: async (_u: string, timeframe: number) => (timeframe === 5 ? five : timeframe === 15 ? fifteen : hour),
       optionExpiries: async () => ['2026-12-22', '2026-12-29'],
       optionChain: async () => {
@@ -175,10 +236,19 @@ describe('India Fusion service', () => {
       updateMany: () => ({ exec: async () => undefined }),
     };
     const channels = { findOne: () => query({ telegramChatId: '-1001' }) };
-    const sender = { send: async (chat: string, text: string) => { sent.push({ chat, text }); return true; } };
-    const fusion = new FusionService(settings as never, snapshots as never, channels as never, upstox as never, sender as never);
+    const replies: Array<{ chat: string; text: string; replyTo?: number }> = [];
+    const sender = {
+      send: async (chat: string, text: string) => { sent.push({ chat, text }); return true; },
+      post: async (chat: string, text: string, replyTo?: number) => {
+        if (replyTo) replies.push({ chat, text, replyTo });
+        else sent.push({ chat, text });
+        return 500 + sent.length;
+      },
+    };
+    const trades = tradeModel(options.trades ?? []);
+    const fusion = new FusionService(settings as never, snapshots as never, channels as never, trades as never, upstox as never, sender as never);
     fusion.headlines = async () => [{ title: 'Nifty, Sensex rally on FII buying', source: 'ET' }, { title: 'Bank Nifty gains', source: 'ET' }];
-    return { fusion, saved, sent, spot };
+    return { fusion, saved, sent, spot, strike, market, trades, replies, settings };
   }
 
   it('scores an index with its ATM option premiums', async () => {
@@ -239,5 +309,76 @@ describe('India Fusion service', () => {
     await closing.fusion.tick(ist(DAY2, 13, 30) + 25);
     expect(closing.sent).toHaveLength(0);
     expect(closing.saved[0]).toMatchObject({ alerted: false });
+  });
+
+  it('paper-trades an alert: buys the ATM option, replies at TP1, exits at TP2 and reports the day', async () => {
+    const { fusion, trades, replies, market, strike, sent } = service();
+    const start = ist(DAY2, 11, 55) + 25;
+    await fusion.tick(start);
+    expect(trades.rows).toHaveLength(1);
+    const trade = trades.rows[0];
+    expect(trade).toMatchObject({
+      status: 'OPEN', optionType: 'CE', strike, optionKey: `C${strike}`, premiumEntry: 100, lotSize: 65, messages: [{ chatId: '-1001', messageId: 501 }],
+    });
+    const risk = trade.spotTarget1 - trade.spotEntry;
+    expect(trade.spotTarget2 - trade.spotEntry).toBeCloseTo(2 * risk, 5);
+
+    market.spot = trade.spotTarget1 + 1;
+    market.ltp = 118;
+    await fusion.tick(start + 6);
+    expect(trades.rows[0]).toMatchObject({ target1Done: true, status: 'OPEN', premiumHigh: 118 });
+    expect(replies[0]).toMatchObject({ chat: '-1001', replyTo: 501 });
+    expect(replies[0].text).toContain('TP1 hit');
+
+    market.spot = trade.spotEntry + risk * 1.5;
+    market.ltp = 131;
+    await fusion.tick(start + 12);
+    market.spot = trade.spotTarget2 + 1;
+    market.ltp = 140;
+    await fusion.tick(start + 18);
+    expect(trades.rows[0]).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET', premiumExit: 140, points: 40, pnl: 2600, premiumHigh: 140 });
+    expect(trades.rows[0].netPnl).toBeLessThan(2600);
+    expect(trades.rows[0].netPnl).toBeGreaterThan(2400);
+    expect(replies[1].text).toContain('TP2 hit');
+    expect(replies[1].text).toContain('+40 pts');
+    expect(replies[1].text.toLowerCase()).not.toContain('lot');
+
+    const before = sent.length;
+    await fusion.tick(ist(DAY2, 15, 31));
+    expect(sent).toHaveLength(before + 1);
+    expect(sent[before].text).toContain('paper trades');
+    expect(sent[before].text).toContain('1 trade  ·  1 won');
+  });
+
+  it('closes an open paper trade at 15:15 at its last price', async () => {
+    const { fusion, trades, market, replies } = service();
+    await fusion.tick(ist(DAY2, 11, 55) + 25);
+    market.ltp = 90;
+    await fusion.tick(ist(DAY2, 13, 0));
+    market.ltp = undefined; // no price at the square-off
+    await fusion.tick(ist(DAY2, 15, 15) + 1);
+    expect(trades.rows[0]).toMatchObject({ status: 'CLOSED', exitReason: 'SQUARE_OFF', premiumExit: 90, points: -10, pnl: -650 });
+    expect(replies.at(-1)!.text).toContain('3:15 square-off');
+  });
+
+  it('keeps one paper trade per index: the same side is not sent again, the opposite side reverses', async () => {
+    const open = (optionType: 'CE' | 'PE') => ({
+      _id: 'old', snapshotId: 'x', underlying: 'NIFTY', tradingDay: '2026-12-24', optionType, strike: 25_000, expiry: '2026-12-29',
+      optionKey: 'OLD', lotSize: 65, status: 'OPEN', entryAt: 0, spotEntry: 25_000, spotStop: optionType === 'CE' ? 1 : 99_999,
+      spotTarget1: optionType === 'CE' ? 99_998 : 2, spotTarget2: optionType === 'CE' ? 99_999 : 1, premiumEntry: 80, lastPrice: 70,
+      target1Done: false, messages: [{ chatId: '-1001', messageId: 7 }],
+    });
+    const same = service({ trades: [open('CE')] });
+    await same.fusion.tick(ist(DAY2, 11, 55) + 25);
+    expect(same.sent).toHaveLength(0);
+    expect(same.saved[0]).toMatchObject({ decision: 'BUY_CE', alerted: false });
+    expect(same.trades.rows).toHaveLength(1);
+
+    const opposite = service({ trades: [open('PE')] });
+    await opposite.fusion.tick(ist(DAY2, 11, 55) + 25);
+    expect(opposite.trades.rows[0]).toMatchObject({ status: 'CLOSED', exitReason: 'REVERSED', premiumExit: 70, points: -10 });
+    expect(opposite.replies[0]).toMatchObject({ replyTo: 7 });
+    expect(opposite.trades.rows[1]).toMatchObject({ status: 'OPEN', optionType: 'CE' });
+    expect(opposite.sent).toHaveLength(1);
   });
 });

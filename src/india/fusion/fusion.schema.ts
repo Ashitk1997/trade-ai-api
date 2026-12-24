@@ -28,6 +28,8 @@ export class IndiaFusionSetting {
   @Prop({ default: true }) aiExplain!: boolean;
   @Prop({ type: String, default: DEFAULT_ALERT_UNTIL, enum: ALERT_UNTIL_OPTIONS }) alertUntil!: AlertUntil;
   @Prop({ default: '' }) lastError!: string;
+  /** IST day whose paper-trade report was sent, so it goes once. */
+  @Prop({ default: '' }) reportDay!: string;
 }
 export const IndiaFusionSettingSchema = SchemaFactory.createForClass(IndiaFusionSetting);
 IndiaFusionSettingSchema.index({ ownerId: 1 }, { unique: true });
@@ -57,7 +59,7 @@ export class IndiaFusionSnapshot {
   @Prop({ type: MongooseSchema.Types.Mixed }) headlines?: Array<{ title: string; source: string; url?: string; tone: number }>;
   @Prop({ type: MongooseSchema.Types.Mixed }) plan?: {
     entry: number; stop: number; target1: number; target2: number; risk: number;
-    strike?: number; optionType?: 'CE' | 'PE'; premiumEntry?: number; premiumStop?: number;
+    strike?: number; optionType?: 'CE' | 'PE'; optionKey?: string; premiumEntry?: number; premiumStop?: number;
     premiumTarget1?: number; premiumTarget2?: number;
   };
   @Prop({ default: '' }) explanation!: string;
@@ -69,3 +71,49 @@ IndiaFusionSnapshotSchema.index({ underlying: 1, at: -1 });
 IndiaFusionSnapshotSchema.index({ tradingDay: 1, alerted: 1 });
 IndiaFusionSnapshotSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 86_400 });
 export type IndiaFusionSnapshotDocument = HydratedDocument<IndiaFusionSnapshot>;
+
+export type FusionExitReason = 'TARGET' | 'STOP_LOSS' | 'SQUARE_OFF' | 'REVERSED';
+
+/**
+ * Phase 2: the paper trade of one Fusion alert, on the ATM option at its real price (Upstox). One open trade per index.
+ * Exits at TP2, the stop loss or 15:15, whichever comes first, from index levels like the backtest; TP1 is a message only.
+ * Never orders anything.
+ */
+@Schema({ collection: 'india_fusion_trades', timestamps: true })
+export class IndiaFusionTrade {
+  @Prop({ required: true }) snapshotId!: string;
+  @Prop({ required: true, index: true }) underlying!: string;
+  @Prop({ required: true, index: true }) tradingDay!: string;
+  @Prop({ type: String, required: true, enum: ['CE', 'PE'] }) optionType!: 'CE' | 'PE';
+  @Prop({ required: true }) strike!: number;
+  @Prop({ required: true }) expiry!: string;
+  @Prop({ required: true }) optionKey!: string;
+  /** P&L is for one lot of this size. Never shown in Telegram. */
+  @Prop({ required: true }) lotSize!: number;
+  @Prop({ type: String, required: true, enum: ['OPEN', 'CLOSED'] }) status!: 'OPEN' | 'CLOSED';
+  /** Epoch seconds. */
+  @Prop({ required: true }) entryAt!: number;
+  @Prop({ required: true }) spotEntry!: number;
+  @Prop({ required: true }) spotStop!: number;
+  @Prop({ required: true }) spotTarget1!: number;
+  @Prop({ required: true }) spotTarget2!: number;
+  @Prop({ required: true }) premiumEntry!: number;
+  @Prop() premiumHigh?: number;
+  @Prop() lastPrice?: number;
+  @Prop() lastSpot?: number;
+  @Prop({ default: false }) target1Done!: boolean;
+  @Prop() exitAt?: number;
+  @Prop() spotExit?: number;
+  @Prop() premiumExit?: number;
+  @Prop({ type: String, enum: ['TARGET', 'STOP_LOSS', 'SQUARE_OFF', 'REVERSED'] }) exitReason?: FusionExitReason;
+  /** Option points (exit - entry), rupees for one lot before and after estimated charges. */
+  @Prop() points?: number;
+  @Prop() pnl?: number;
+  @Prop() charges?: number;
+  @Prop() netPnl?: number;
+  /** The alert message in each chat, so the updates are replies to it. */
+  @Prop({ type: [{ chatId: String, messageId: Number, _id: false }], default: [] }) messages!: Array<{ chatId: string; messageId: number }>;
+}
+export const IndiaFusionTradeSchema = SchemaFactory.createForClass(IndiaFusionTrade);
+IndiaFusionTradeSchema.index({ status: 1, underlying: 1 });
+IndiaFusionTradeSchema.index({ entryAt: -1 });

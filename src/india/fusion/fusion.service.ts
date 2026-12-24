@@ -3,18 +3,20 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { LlmService } from '../../fusion-agent/llm/llm.service';
 import { AlertChannel } from '../alerts/alert.schemas';
+import { DEFAULT_LOT_SIZE } from '../alerts/alert-report';
 import { premiumPlan } from '../alerts/alert-premium';
 import { AlertSender } from '../alerts/alert-sender.service';
 import { OptionChain, UpstoxIndex } from '../backtest/upstox-index';
 import { UNDERLYINGS, Underlying } from '../broker/broker.types';
 import { INDIA_CONNECTION } from '../india-database.module';
-import { isSessionOpen, istClock, lastClosedBarStart } from '../market/session';
-import { fusionAlertText } from './fusion-messages';
+import { isSessionOpen, istClock, lastClosedBarStart, SESSION_CLOSE } from '../market/session';
+import { fusionAlertText, fusionExitText, fusionReportText, fusionTarget1Text } from './fusion-messages';
+import { fusionExit, fusionResult, fusionStats } from './fusion-trades';
 import {
   atr, combine, indexLevels, newsScore, NewsPart, optionScore, OptionPart, technicalScore,
 } from './fusion-scores';
 import {
-  AlertUntil, DEFAULT_ALERT_UNTIL, DEFAULT_FUSION_INDICES, IndiaFusionSetting, IndiaFusionSnapshot,
+  AlertUntil, DEFAULT_ALERT_UNTIL, DEFAULT_FUSION_INDICES, FusionExitReason, IndiaFusionSetting, IndiaFusionSnapshot, IndiaFusionTrade,
 } from './fusion.schema';
 import { indiaHeadlines } from './india-news';
 
@@ -30,6 +32,8 @@ export const untilSeconds = (until: string) => {
 const ALERT_FROM = at(9, 30);
 /** Two alerts of one index are at least this far apart. */
 const ALERT_GAP_S = 15 * 60;
+/** Open paper trades are checked this often. */
+const FOLLOW_S = 5;
 
 export type FusionSnapshotData = Omit<IndiaFusionSnapshot, 'alerted' | 'source'>;
 
@@ -53,6 +57,9 @@ export class FusionService {
   private readonly logger = new Logger(FusionService.name);
   private lastBar = 0;
   private scanning = false;
+  private following = false;
+  private followedAt = 0;
+  private reporting = false;
   /** Where headlines come from; tests replace it. */
   headlines: (nowMs: number) => Promise<Array<{ title: string; source: string; url?: string; publishedAt?: string }>> = indiaHeadlines;
 
@@ -60,14 +67,25 @@ export class FusionService {
     @InjectModel(IndiaFusionSetting.name, INDIA_CONNECTION) private readonly settings: Model<IndiaFusionSetting>,
     @InjectModel(IndiaFusionSnapshot.name, INDIA_CONNECTION) private readonly snapshots: Model<IndiaFusionSnapshot>,
     @InjectModel(AlertChannel.name, INDIA_CONNECTION) private readonly channels: Model<AlertChannel>,
+    @InjectModel(IndiaFusionTrade.name, INDIA_CONNECTION) private readonly trades: Model<IndiaFusionTrade>,
     private readonly upstox: UpstoxIndex,
     private readonly sender: AlertSender,
     @Optional() private readonly llm?: LlmService,
   ) {}
 
-  /** Called every second by the India worker; scans once per finished 5-minute candle. */
+  /**
+   * Called every second by the India worker: follows open paper trades every 5 seconds, scans once per finished
+   * 5-minute candle, and sends the day's paper-trade report after the close.
+   */
   async tick(now = Math.floor(Date.now() / 1000)): Promise<void> {
-    if (this.scanning || !isSessionOpen(now) || !this.upstox.configured()) return;
+    if (!this.upstox.configured()) return;
+    await this.followTrades(now).catch((error) => this.logger.warn(`Fusion paper trades: ${String(error)}`));
+    await this.scan(now);
+    await this.sendReports(now).catch((error) => this.logger.warn(`Fusion report: ${String(error)}`));
+  }
+
+  private async scan(now: number): Promise<void> {
+    if (this.scanning || !isSessionOpen(now)) return;
     const bar = lastClosedBarStart(now, 5);
     if (bar === null || bar === this.lastBar || now < bar + 300 + SCAN_DELAY_S) return;
     this.scanning = true;
@@ -98,21 +116,146 @@ export class FusionService {
     const seconds = istClock(now).seconds;
     const targets = owners.filter((owner) => owner.underlyings.includes(underlying)
       && seconds < untilSeconds(owner.alertUntil ?? DEFAULT_ALERT_UNTIL));
-    const alert = targets.length > 0 && shouldAlert(data, previous?.decision, lastAlert?.at, now);
+    // One paper trade per index: a call on the side already open is not sent; the opposite call closes it first.
+    const open = await this.trades.findOne({ underlying, status: 'OPEN' }).lean().exec();
+    const side = data.decision === 'BUY_CE' ? 'CE' : 'PE';
+    const alert = targets.length > 0 && shouldAlert(data, previous?.decision, lastAlert?.at, now) && open?.optionType !== side;
     if (alert && targets.some((owner) => owner.aiExplain)) data.explanation = await this.explain(data);
     const saved = await this.snapshots.create({ ...data, source: 'SCAN', alerted: false });
     if (!alert) return;
-    let sent = false;
+    if (open) await this.closeTrade(open, 'REVERSED', now);
+    const messages: Array<{ chatId: string; messageId: number }> = [];
     const text = fusionAlertText(data);
     for (const owner of targets) {
-      const chat = owner.telegramChatId || (await this.channels.findOne({ ownerId: owner.ownerId }).lean().exec())?.telegramChatId || '';
-      const ok = chat ? await this.sender.send(chat, text) : false;
-      sent ||= ok;
+      const chat = await this.chatOf(owner);
+      const messageId = chat ? await this.sender.post(chat, text) : null;
+      if (chat && messageId !== null) messages.push({ chatId: chat, messageId });
       await this.settings.updateOne({ ownerId: owner.ownerId }, {
-        lastError: ok ? '' : chat ? 'Telegram did not take the alert.' : 'No Telegram chat: set one here or in India alerts.',
+        lastError: messageId !== null ? '' : chat ? 'Telegram did not take the alert.' : 'No Telegram chat: set one here or in India alerts.',
       }).exec();
     }
-    if (sent) await this.snapshots.updateOne({ _id: saved._id }, { alerted: true }).exec();
+    if (messages.length) await this.snapshots.updateOne({ _id: saved._id }, { alerted: true }).exec();
+    await this.openTrade(data, String(saved._id), messages, now);
+  }
+
+  private async chatOf(owner: Pick<IndiaFusionSetting, 'ownerId' | 'telegramChatId'>): Promise<string> {
+    return owner.telegramChatId || (await this.channels.findOne({ ownerId: owner.ownerId }).lean().exec())?.telegramChatId || '';
+  }
+
+  /** Paper-buys the alert's ATM option at its price now. Without an option or a price there is no trade. */
+  private async openTrade(
+    data: FusionSnapshotData, snapshotId: string, messages: Array<{ chatId: string; messageId: number }>, now: number,
+  ): Promise<void> {
+    const plan = data.plan;
+    if (!plan?.strike || !plan.optionType || !plan.optionKey || !data.expiry) {
+      this.logger.warn(`Fusion ${data.underlying}: no option in the plan, no paper trade.`);
+      return;
+    }
+    let premium = plan.premiumEntry;
+    try {
+      premium = (await this.upstox.prices([plan.optionKey])).get(plan.optionKey) ?? premium;
+    } catch { /* the chain's price from the scan */ }
+    if (!premium || premium <= 0) {
+      this.logger.warn(`Fusion ${data.underlying}: no option price, no paper trade.`);
+      return;
+    }
+    let lotSize = DEFAULT_LOT_SIZE[data.underlying];
+    try {
+      lotSize = (await this.upstox.optionLotSize(data.underlying as Underlying, now)) ?? lotSize;
+    } catch { /* the usual lot size */ }
+    await this.trades.create({
+      snapshotId, underlying: data.underlying, tradingDay: data.tradingDay, optionType: plan.optionType, strike: plan.strike,
+      expiry: data.expiry, optionKey: plan.optionKey, lotSize, status: 'OPEN', entryAt: now, spotEntry: data.spot,
+      spotStop: plan.stop, spotTarget1: plan.target1, spotTarget2: plan.target2, premiumEntry: premium, premiumHigh: premium,
+      lastPrice: premium, lastSpot: data.spot, target1Done: false, messages,
+    });
+  }
+
+  /** Every 5 seconds: the index and option price of each open paper trade, TP1, and the exit. */
+  private async followTrades(now: number): Promise<void> {
+    if (this.following || Math.abs(now - this.followedAt) < FOLLOW_S) return;
+    this.following = true;
+    this.followedAt = now;
+    try {
+      const open = await this.trades.find({ status: 'OPEN' }).lean().exec();
+      if (!open.length) return;
+      const keys = [...new Set(open.flatMap((trade) => [this.upstox.indexKey(trade.underlying as Underlying), trade.optionKey]))];
+      let prices = new Map<string, number>();
+      try {
+        prices = await this.upstox.prices(keys);
+      } catch (error) {
+        this.logger.warn(`Fusion prices: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      for (const trade of open) {
+        const spot = prices.get(this.upstox.indexKey(trade.underlying as Underlying));
+        const ltp = prices.get(trade.optionKey);
+        if (ltp !== undefined || spot !== undefined) {
+          await this.trades.updateOne({ _id: trade._id }, {
+            $set: { ...(ltp !== undefined ? { lastPrice: ltp } : {}), ...(spot !== undefined ? { lastSpot: spot } : {}) },
+            ...(ltp !== undefined ? { $max: { premiumHigh: ltp } } : {}),
+          }).exec();
+        }
+        const step = fusionExit(trade, spot, now);
+        if (step.exit) {
+          await this.closeTrade({ ...trade, lastPrice: ltp ?? trade.lastPrice, lastSpot: spot ?? trade.lastSpot }, step.exit, now);
+        } else if (step.target1) {
+          const marked = await this.trades.findOneAndUpdate({ _id: trade._id, target1Done: false }, { target1Done: true }).exec();
+          if (marked) await this.reply(trade.messages, fusionTarget1Text({ ...trade, lastPrice: ltp ?? trade.lastPrice }));
+        }
+      }
+    } finally {
+      this.following = false;
+    }
+  }
+
+  /** Closes a paper trade at its last option price, once, and replies to its alert. */
+  private async closeTrade(trade: IndiaFusionTrade & { _id: unknown }, reason: FusionExitReason, now: number): Promise<void> {
+    let price = trade.lastPrice;
+    let spot = trade.lastSpot;
+    if (reason === 'REVERSED') {
+      try {
+        const indexKey = this.upstox.indexKey(trade.underlying as Underlying);
+        const prices = await this.upstox.prices([trade.optionKey, indexKey]);
+        price = prices.get(trade.optionKey) ?? price;
+        spot = prices.get(indexKey) ?? spot;
+      } catch { /* the last price known */ }
+    }
+    const exit = price ?? trade.premiumEntry;
+    const result = fusionResult(trade.underlying as Underlying, trade.lotSize, trade.premiumEntry, exit);
+    const closed = await this.trades.findOneAndUpdate(
+      { _id: trade._id, status: 'OPEN' },
+      {
+        $set: { status: 'CLOSED', exitAt: now, exitReason: reason, premiumExit: exit, spotExit: spot, ...result },
+        $max: { premiumHigh: exit },
+      },
+      { new: true },
+    ).lean().exec();
+    if (closed) await this.reply(closed.messages, fusionExitText(closed));
+  }
+
+  private async reply(messages: Array<{ chatId: string; messageId: number }>, text: string): Promise<void> {
+    for (const { chatId, messageId } of messages) await this.sender.post(chatId, text, messageId);
+  }
+
+  /** After 15:30, once a day per owner: that day's paper trades of the owner's indices. Nothing on a day without trades. */
+  private async sendReports(now: number): Promise<void> {
+    const clock = istClock(now);
+    if (this.reporting || clock.seconds < SESSION_CLOSE || clock.weekday === 0 || clock.weekday === 6) return;
+    this.reporting = true;
+    try {
+      const owners = await this.settings.find({ enabled: true, reportDay: { $ne: clock.day } }).lean().exec();
+      if (!owners.length) return;
+      if (await this.trades.exists({ tradingDay: clock.day, status: 'OPEN' })) return; // wait for the square-off
+      const trades = await this.trades.find({ tradingDay: clock.day, status: 'CLOSED' }).sort({ entryAt: 1 }).lean().exec();
+      for (const owner of owners) {
+        const mine = trades.filter((trade) => owner.underlyings.includes(trade.underlying));
+        const chat = mine.length ? await this.chatOf(owner) : '';
+        if (chat) await this.sender.send(chat, fusionReportText(clock.day, mine));
+        await this.settings.updateOne({ ownerId: owner.ownerId }, { reportDay: clock.day }).exec();
+      }
+    } finally {
+      this.reporting = false;
+    }
   }
 
   /** Scores one index now. Fails only without candles; the option chain and the news are left out when missing. */
@@ -165,6 +308,8 @@ export class FusionService {
       if (row && expiry) {
         plan.strike = row.strike;
         plan.optionType = optionType;
+        const key = optionType === 'CE' ? row.call?.key : row.put?.key;
+        if (key) plan.optionKey = key;
         if (ltp && ltp > 0) {
           try {
             const premiums = premiumPlan(
@@ -234,6 +379,9 @@ export class FusionService {
     const today = await this.snapshots.find({ tradingDay: day, source: 'SCAN' })
       .select({ underlying: 1, at: 1, score: 1, decision: 1 }).sort({ at: 1 }).lean().exec();
     const alerts = await this.snapshots.find({ alerted: true }).sort({ at: -1 }).limit(30).lean().exec();
+    const open = await this.trades.find({ status: 'OPEN' }).sort({ entryAt: -1 }).lean().exec();
+    const closed = await this.trades.find({ status: 'CLOSED' }).sort({ entryAt: -1 }).limit(500).lean().exec();
+    const monthAgo = istClock(now - 30 * 86_400).day;
     return {
       setting: await this.setting(ownerId),
       aiAvailable: Boolean(this.llm?.enabled),
@@ -244,6 +392,15 @@ export class FusionService {
         underlying, today.filter((row) => row.underlying === underlying).map((row) => ({ at: row.at, score: row.score, decision: row.decision })),
       ])),
       alerts: alerts.map(view),
+      paper: {
+        open: open.map(tradeView),
+        recent: closed.slice(0, 50).map(tradeView),
+        stats: {
+          today: fusionStats(closed.filter((trade) => trade.tradingDay === day)),
+          month: fusionStats(closed.filter((trade) => trade.tradingDay >= monthAgo)),
+          all: fusionStats(closed),
+        },
+      },
     };
   }
 
@@ -268,6 +425,17 @@ function view(row: IndiaFusionSnapshot & { _id?: unknown; createdAt?: Date }) {
   const { _id, ...rest } = row as IndiaFusionSnapshot & { _id?: unknown; __v?: number };
   delete (rest as { __v?: number }).__v;
   return { id: String(_id ?? ''), ...rest };
+}
+
+/** A paper trade for the dashboard, without the Telegram message ids; an open one has its result so far. */
+function tradeView(row: IndiaFusionTrade & { _id?: unknown }) {
+  const { _id, messages, ...rest } = row as IndiaFusionTrade & { _id?: unknown; __v?: number };
+  void messages;
+  delete (rest as { __v?: number }).__v;
+  const live = rest.status === 'OPEN' && rest.lastPrice !== undefined
+    ? { livePoints: Math.round((rest.lastPrice - rest.premiumEntry) * 100) / 100, livePnl: Math.round((rest.lastPrice - rest.premiumEntry) * rest.lotSize) }
+    : {};
+  return { id: String(_id ?? ''), ...rest, ...live };
 }
 
 /**

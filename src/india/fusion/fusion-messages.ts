@@ -51,6 +51,58 @@ export function fusionAlertText(snapshot: FusionAlert): string {
   for (const reason of reasons) lines.push(`• ${telegramSafe(reason)}`);
   for (const note of snapshot.reasons?.notes ?? []) lines.push(`⚠️ ${telegramSafe(note)}`);
   if (snapshot.explanation) lines.push('', `🧠 ${telegramSafe(snapshot.explanation)}`);
-  lines.push('', '<i>Alert only — not investment advice. Test phase.</i>');
+  lines.push('', '<i>Alert only — not investment advice. Paper-traded for testing.</i>');
+  return lines.join('\n');
+}
+
+type TradeView = Pick<import('./fusion.schema').IndiaFusionTrade,
+  'underlying' | 'strike' | 'optionType' | 'premiumEntry' | 'premiumHigh' | 'premiumExit' | 'spotTarget1' | 'lastPrice'
+  | 'exitReason' | 'points' | 'netPnl'>;
+
+const name = (trade: TradeView) => `${trade.underlying} ${trade.strike} ${trade.optionType}`;
+const money = (value: number) => `${value < 0 ? '−' : '+'}₹${Math.abs(Math.round(value)).toLocaleString('en-IN')}`;
+const pts = (value: number) => `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(Math.round(value * 10) / 10)} pts`;
+
+/** Reply when the index reaches TP1 (1:1). Only a message: the trade runs on to TP2 or the stop loss. */
+export function fusionTarget1Text(trade: TradeView): string {
+  const now = trade.lastPrice ? `  ·  premium <b>${rs(trade.lastPrice)}</b>` : '';
+  return `✅ <b>TP1 hit</b> · ${name(trade)}\nIndex ${num(trade.spotTarget1)}${now}\n<i>Paper trade runs on to TP2 or SL.</i>`;
+}
+
+const EXIT_LABEL: Record<string, string> = {
+  TARGET: '🎯 <b>TP2 hit</b>', STOP_LOSS: '🛑 <b>Stop loss</b>', SQUARE_OFF: '⏰ <b>3:15 square-off</b>', REVERSED: '🔁 <b>Closed for the opposite call</b>',
+};
+
+/** Reply when a paper trade ends: premium in and out, option points, HIGH and the net result. No lots. */
+export function fusionExitText(trade: TradeView): string {
+  const high = Math.max(trade.premiumHigh ?? 0, trade.premiumExit ?? 0);
+  const lines = [
+    `${EXIT_LABEL[trade.exitReason ?? ''] ?? trade.exitReason} · ${name(trade)}`,
+    `Premium ${rs(trade.premiumEntry)} → <b>${rs(trade.premiumExit ?? trade.premiumEntry)}</b>  <b>${pts(trade.points ?? 0)}</b>`,
+  ];
+  if (high > trade.premiumEntry) lines.push(`🚀 HIGH <b>${rs(high)}</b>  <b>${pts(high - trade.premiumEntry)}</b>`);
+  lines.push(`💰 P&amp;L <b>${money(trade.netPnl ?? 0)}</b> (net of charges)`, '<i>Paper trade — no order placed.</i>');
+  return lines.join('\n');
+}
+
+const REPORT_REASON = { TARGET: 'TP2', STOP_LOSS: 'SL', SQUARE_OFF: '3:15', REVERSED: 'reversed' };
+
+/** The day's paper trades, sent once after the close. */
+export function fusionReportText(day: string, trades: TradeView[]): string {
+  const total = trades.reduce((sum, trade) => sum + (trade.netPnl ?? 0), 0);
+  const points = trades.reduce((sum, trade) => sum + (trade.points ?? 0), 0);
+  const wins = trades.filter((trade) => (trade.netPnl ?? 0) > 0).length;
+  const lines = [
+    `📒 <b>India Fusion AI · paper trades · ${shortDay(day)}</b>`,
+    `${trades.length} ${trades.length === 1 ? 'trade' : 'trades'}  ·  ${wins} won  ·  <b>${pts(points)}</b>  ·  <b>${money(total)}</b>`,
+    '',
+  ];
+  for (const trade of trades) {
+    const icon = (trade.netPnl ?? 0) > 0 ? '🟢' : (trade.netPnl ?? 0) < 0 ? '🔴' : '⚪';
+    const reason = (REPORT_REASON as Record<string, string>)[trade.exitReason ?? ''] ?? '';
+    lines.push(`${icon} ${name(trade)}  ${rs(trade.premiumEntry)} → ${rs(trade.premiumExit ?? trade.premiumEntry)}  ${pts(trade.points ?? 0)}  ${money(trade.netPnl ?? 0)}  <i>${reason}</i>`);
+  }
+  if (!trades.length) lines.push('No paper trade today.');
+  lines.push('', '<i>P&amp;L net of estimated charges. Paper trades — no orders.</i>');
   return lines.join('\n');
 }
