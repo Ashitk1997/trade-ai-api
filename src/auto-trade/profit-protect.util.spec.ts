@@ -1,5 +1,6 @@
 import { createManagedTradePlan, resolveAutoTradeRisk } from './auto-trade-trailing.util';
 import {
+  noteFavorablePrice,
   positionCloseMarkPrice,
   profitProtectLevel,
   resolveProfitProtectMinMfe,
@@ -21,6 +22,15 @@ describe('profit-protect.util', () => {
     entryPrice: 4101,
     symbol: 'XAUUSD',
     risk,
+  });
+
+  it('keeps the HIGH even when profit protect resets the best price', () => {
+    const fresh = createManagedTradePlan({ ticket: 2, side: 'SELL', entryPrice: 4100, symbol: 'XAUUSD', risk });
+    const moved = noteFavorablePrice(fresh, 4090);
+    expect(moved).toMatchObject({ maxFavorablePrice: 4090, highPrice: 4090 });
+    // Profit protect books a part and starts the best price again from the mark.
+    const reset = noteFavorablePrice({ ...moved, maxFavorablePrice: 4095 }, 4096);
+    expect(reset).toMatchObject({ maxFavorablePrice: 4095, highPrice: 4090 });
   });
 
   it('books profit after price gives back half of the best move, still above entry', () => {

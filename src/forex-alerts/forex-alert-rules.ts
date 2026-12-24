@@ -121,6 +121,20 @@ export function target1Reached(signal: ForexAlertSignal, tick: Tick): boolean {
 }
 
 /** The price in the trade's favour now (what closing would get). */
+/** HIGH: the best price in the trade's favour (to the exit) and its pips over the entry (0 or more). */
+export function forexHigh(s: Pick<ForexAlertSignal, 'side' | 'entry' | 'symbol' | 'pipSize' | 'priceHigh' | 'exitPrice'>): { high?: number; highPips?: number } {
+  if (s.priceHigh === undefined) return {};
+  const prices = [s.priceHigh, ...(s.exitPrice === undefined ? [] : [s.exitPrice])];
+  const high = s.side === 'BUY' ? Math.max(...prices) : Math.min(...prices);
+  return { high, highPips: Math.max(0, pipsOf(s, high)) };
+}
+
+/** The new HIGH when `mark` beats it, else undefined. */
+export function betterHigh(s: Pick<ForexAlertSignal, 'side' | 'entry' | 'priceHigh'>, mark: number): number | undefined {
+  const now = s.priceHigh ?? s.entry;
+  return (s.side === 'BUY' ? mark > now : mark < now) ? mark : undefined;
+}
+
 export function markOf(signal: Pick<ForexAlertSignal, 'side'>, tick: Tick): number {
   return signal.side === 'BUY' ? tick.bid : tick.ask;
 }

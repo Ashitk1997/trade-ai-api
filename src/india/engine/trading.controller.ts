@@ -5,7 +5,7 @@ import { TradingAuditInterceptor } from '../../modules/audit/trading-audit.inter
 import { IndiaGuard } from '../common/india.guard';
 import { AccountsService } from './accounts.service';
 import {
-  ClosePositionsDto, ConnectAccountDto, PositionExportDto, PositionHistoryDto, PositionTelegramDto, CreateDeploymentDto, FinishLoginDto,
+  CancelWaitingDto, ClosePositionsDto, ConnectAccountDto, PositionExportDto, PositionHistoryDto, PositionTelegramDto, CreateDeploymentDto, FinishLoginDto,
   LiveLimitsDto, StartLoginDto, UpdateDeploymentDto,
 } from './dto';
 import { PositionReportService } from './position-report.service';
@@ -74,6 +74,18 @@ export class TradingController {
   @Post('trades/:id/close')
   close(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
     return this.trading.requestClose(req.user.id, id);
+  }
+
+  /** Cancels one setup waiting for entry. */
+  @Post('trades/:id/cancel')
+  cancelWaiting(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.trading.cancelWaitingSetups(req.user.id, { id });
+  }
+
+  /** Cancels every setup waiting for entry (on the paper/live filter). */
+  @Post('positions/cancel-waiting')
+  cancelAllWaiting(@Req() req: AuthenticatedRequest, @Body() body: CancelWaitingDto) {
+    return this.trading.cancelWaitingSetups(req.user.id, { mode: body.mode });
   }
 
   @Get('positions')

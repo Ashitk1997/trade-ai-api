@@ -164,6 +164,28 @@ export class TradingService {
   }
 
   /**
+   * Cancels setups waiting for entry (one, or all on the paper/live filter). The strategy keeps running and looks for
+   * the next setup. A live buy order already sent is not cancelled here: when it fills, the option is sold at once.
+   */
+  async cancelWaitingSetups(ownerId: string, which: { id?: string; mode?: 'ALL' | 'PAPER' | 'LIVE' }) {
+    const filter: Record<string, unknown> = { ownerId, status: 'WAITING' };
+    if (which.id !== undefined) {
+      if (!isValidObjectId(which.id) || !(await this.trades.exists({ _id: which.id, ownerId, status: 'WAITING' }).exec())) {
+        throw new NotFoundException('Waiting setup not found.');
+      }
+      filter._id = which.id;
+    }
+    if (which.mode && which.mode !== 'ALL') filter.mode = which.mode;
+    const cancelled = await this.trades
+      .updateMany({ ...filter, liveStep: { $exists: false } }, { $set: { status: 'CANCELLED', exitReason: 'MANUAL' } })
+      .exec();
+    const ordered = await this.trades
+      .updateMany({ ...filter, liveStep: 'ENTERING', exitRequested: { $ne: true } }, { $set: { exitRequested: true } })
+      .exec();
+    return { ok: true, cancelled: cancelled.modifiedCount, closing: ordered.modifiedCount };
+  }
+
+  /**
    * Positions page, like a broker's: open trades with their profit or loss now, trades closed today, and setups not
    * bought yet. Each has the capital it uses and the estimated brokerage and taxes.
    */

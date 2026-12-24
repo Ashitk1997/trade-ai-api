@@ -220,7 +220,9 @@ describe('Forex Strategies alerts', () => {
     market.tick = { bid: 2695, ask: 2695.2 };
     await engine.tick(utc('10:05:00'));
     expect(first(1)).toBe('🛡️ SL HIT AT ENTRY  ·  #PDM');
-    expect(await signals.findOne().lean()).toMatchObject({ status: 'CLOSED', exitReason: 'STOP_LOSS', exitPrice: 2695 });
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'CLOSED', exitReason: 'STOP_LOSS', exitPrice: 2695, priceHigh: 2650 });
+    // HIGH: the best price for the SELL (lowest ask), 450 pips from the entry.
+    expect(sent[1].text).toContain('🚀 HIGH 2650.00  +450 pips');
     expect(forexAlertStrategies().find((s) => s.id === 'PDH_PDL_MID_SWEEP')).toMatchObject({ code: 'PDM', symbols: ['XAUUSD'], timeframes: [15] });
   });
 

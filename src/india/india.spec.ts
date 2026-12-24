@@ -704,6 +704,22 @@ describe('India paper trading', () => {
     expect((await only()).status).toBe('WAITING');
   });
 
+  it('cancels a setup waiting for entry, one or all, and the strategy keeps running', async () => {
+    await run(ist('10:30:03'));
+    dhan.prices.NSE_FNO = {};
+    await run(ist('10:32:00'));
+    const id = String((await only())._id);
+    expect((await call('POST', `/india/trades/${id}/cancel`, undefined, OTHER)).status).toBe(404);
+    expect((await call('POST', '/india/positions/cancel-waiting', { mode: 'LIVE' })).body).toEqual({ ok: true, cancelled: 0, closing: 0 });
+    expect((await call('POST', `/india/trades/${id}/cancel`)).body).toEqual({ ok: true, cancelled: 1, closing: 0 });
+    expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'MANUAL' });
+    expect((await call('POST', `/india/trades/${id}/cancel`)).status).toBe(404);
+    expect((await call('GET', '/india/positions')).body.waiting).toEqual([]);
+    expect((await deployments.findOne().lean())!.enabled).toBe(true);
+    await trades.updateOne({ _id: id }, { $set: { status: 'WAITING' }, $unset: { exitReason: '' } });
+    expect((await call('POST', '/india/positions/cancel-waiting', {})).body).toEqual({ ok: true, cancelled: 1, closing: 0 });
+  });
+
   it('closes on request and stops everything with the kill switch', async () => {
     await open();
     expect((await call('POST', '/india/stop-all')).body).toEqual({ ok: true, closing: 1 });
@@ -732,6 +748,13 @@ describe('India paper trading', () => {
     expect(row.capital).toBe(Math.round(entry * quantity * 100) / 100);
     expect(row.charges).toBeGreaterThan(40);
     expect(row.netPnl).toBe(Math.round((row.pnl - row.charges) * 100) / 100);
+    // HIGH: the best option price since the entry, on the whole quantity.
+    expect(row).toMatchObject({ premiumHigh: entry + 10, highPoints: 10, highPnl: 10 * quantity });
+    dhan.prices.NSE_FNO[102] = entry + 4;
+    await run(ist('10:33:20'));
+    expect((await call('GET', '/india/positions')).body.open[0]).toMatchObject({ points: 4, premiumHigh: entry + 10, highPoints: 10 });
+    dhan.prices.NSE_FNO[102] = entry + 10;
+    await run(ist('10:33:40'));
     expect(page.body.summary.openTotals).toEqual({ pnl: row.pnl, charges: row.charges, netPnl: row.netPnl, capital: row.capital });
     expect(page.body.summary).toMatchObject({ open: 1, profitable: 1, losing: 0, pnl: 10 * quantity, livePnl: 0 });
 

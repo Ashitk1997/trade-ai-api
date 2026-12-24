@@ -22,6 +22,8 @@ export type ManagedTradePlan = {
   setupKey?: string;
   /** Best price seen while the trade was open (high for buys, low for sells). */
   maxFavorablePrice?: number;
+  /** Best price since the entry, never reset (profit protect resets maxFavorablePrice): the HIGH in the trade report. */
+  highPrice?: number;
   /** Opening broker SL — step trail ratchets from this level. */
   baselineStopLoss?: number;
   /** Completed point-step triggers already applied to the broker SL. */

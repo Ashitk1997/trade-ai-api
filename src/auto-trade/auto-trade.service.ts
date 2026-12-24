@@ -1781,6 +1781,7 @@ export class AutoTradeService {
               takeProfit2: plan.takeProfit2,
               strategyId: session.strategyId,
               ...hits,
+              highPrice: plan.highPrice ?? plan.maxFavorablePrice,
             });
             this.syncRangeTradeClose(session, {
               ticket: position.ticket,
@@ -1866,6 +1867,7 @@ export class AutoTradeService {
               takeProfit2: plan.takeProfit2,
               strategyId: session.strategyId,
               ...hits,
+              highPrice: plan.highPrice ?? plan.maxFavorablePrice,
             });
             this.syncRangeTradeClose(session, {
               ticket: position.ticket,
@@ -2526,6 +2528,7 @@ export class AutoTradeService {
         takeProfit2: plan.takeProfit2,
         strategyId: session.strategyId,
         ...hits,
+        highPrice: plan.highPrice ?? plan.maxFavorablePrice,
       });
       this.syncRangeTradeClose(session, { ticket: plan.ticket, exitPrice, exitReason: reason });
       this.appendLog(session, 'CLOSE', `Ticket ${plan.ticket} closed on broker · ${reason} @ ${exitPrice}`);
@@ -2612,6 +2615,7 @@ export class AutoTradeService {
       takeProfit2: plan.takeProfit2,
       strategyId: session.strategyId,
       ...levelHits(plan),
+      highPrice: plan.highPrice ?? plan.maxFavorablePrice,
     });
     this.syncRangeTradeClose(session, {
       ticket: position.ticket,
@@ -2723,6 +2727,7 @@ export class AutoTradeService {
       takeProfit2: plan.takeProfit2,
       strategyId: session.strategyId,
       ...levelHits(plan),
+      highPrice: plan.highPrice ?? plan.maxFavorablePrice,
     });
     this.syncRangeTradeClose(session, { ticket: position.ticket, exitPrice: markPrice, exitReason: 'LOSS_GUARD' });
     session.managedTickets = (session.managedTickets ?? []).filter((t) => t !== position.ticket);
@@ -3948,6 +3953,7 @@ export class AutoTradeService {
           takeProfit2: plan.takeProfit2,
           strategyId: session.strategyId,
           ...hits,
+          highPrice: plan.highPrice ?? plan.maxFavorablePrice,
         });
         this.syncRangeTradeClose(session, {
           ticket: position.ticket,

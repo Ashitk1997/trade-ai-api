@@ -95,6 +95,8 @@ export class TradeJournalService {
     takeProfit1?: number;
     takeProfit2?: number;
     strategyId?: string;
+    /** Best price seen while open (the managed plan's HIGH). */
+    highPrice?: number;
   }) {
     const existing = await this.journals.findOne({
       ownerId: new Types.ObjectId(input.ownerId),
@@ -105,6 +107,12 @@ export class TradeJournalService {
     const points = signedPoints(input.side, input.entryPrice, input.exitPrice);
     const pips = pricePointsToPips(points, input.symbol);
     const usd = pricePointsToUsd(points, input.volume);
+    const high = input.highPrice === undefined || !(input.highPrice > 0) ? undefined
+      : input.side === 'BUY' ? Math.max(input.highPrice, input.exitPrice) : Math.min(input.highPrice, input.exitPrice);
+    const highPoints = high === undefined ? undefined : Math.max(0, signedPoints(input.side, input.entryPrice, high));
+    const highFields = high === undefined || input.entryPrice <= 0 ? {} : {
+      highPrice: high, highPoints, highPips: pricePointsToPips(highPoints!, input.symbol), highUsd: pricePointsToUsd(highPoints!, input.volume),
+    };
     await this.journals.findOneAndUpdate(
       { ownerId: new Types.ObjectId(input.ownerId), ticket: input.ticket },
       {
@@ -131,6 +139,7 @@ export class TradeJournalService {
           points,
           pips,
           usd,
+          ...highFields,
           closedAt: new Date(),
         },
       },
@@ -238,6 +247,8 @@ export class TradeJournalService {
     const trades = rows.map((row) => this.toRow(row, usdInr));
     const totalPips = trades.reduce((sum, row) => sum + row.pips, 0);
     const totalUsd = trades.reduce((sum, row) => sum + row.usd, 0);
+    const withHigh = trades.filter((row) => row.highUsd !== undefined);
+    const highUsd = withHigh.reduce((sum, row) => sum + row.highUsd!, 0);
     const byStrategyMap = new Map<string, {
     strategyId: string;
     trades: number;
@@ -285,6 +296,14 @@ export class TradeJournalService {
         pips: round2(totalPips),
         usd: round2(totalUsd),
         inr: round2(totalUsd * usdInr),
+        /** Over the trades that have a HIGH; missed = HIGH − what they made. */
+        high: withHigh.length ? {
+          trades: withHigh.length,
+          pips: round2(withHigh.reduce((sum, row) => sum + row.highPips!, 0)),
+          usd: round2(highUsd),
+          inr: round2(highUsd * usdInr),
+          missedUsd: round2(highUsd - withHigh.reduce((sum, row) => sum + row.usd, 0)),
+        } : undefined,
       },
     };
   }
@@ -310,6 +329,11 @@ export class TradeJournalService {
       pips: round2(row.pips ?? 0),
       usd: round2(usd),
       inr: round2(usd * usdInr),
+      highPrice: row.highPrice,
+      highPoints: row.highPoints === undefined ? undefined : round2(row.highPoints),
+      highPips: row.highPips === undefined ? undefined : round2(row.highPips),
+      highUsd: row.highUsd === undefined ? undefined : round2(row.highUsd),
+      highInr: row.highUsd === undefined ? undefined : round2(row.highUsd * usdInr),
       openedAt: row.openedAt,
       closedAt: row.closedAt,
     };

@@ -131,6 +131,8 @@ export class Trade {
   @Prop() entryPrice?: number;
   @Prop() entryAt?: Date;
   @Prop() lastPrice?: number;
+  /** Best option price since the entry (kept with $max at every price), for the HIGH points and P&L. */
+  @Prop() premiumHigh?: number;
   /** Index price at the last update of an open trade, for the page's SL-to-target bar. */
   @Prop() lastSpot?: number;
   @Prop({ default: false }) target1Done!: boolean;

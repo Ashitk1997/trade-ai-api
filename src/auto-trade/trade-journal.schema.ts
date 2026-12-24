@@ -70,6 +70,19 @@ export class TradeJournal {
   @Prop()
   usd?: number;
 
+  /** Best price in the trade's favour while it was open, and what it would have made there. */
+  @Prop()
+  highPrice?: number;
+
+  @Prop()
+  highPoints?: number;
+
+  @Prop()
+  highPips?: number;
+
+  @Prop()
+  highUsd?: number;
+
   @Prop({ type: Date, required: true })
   openedAt!: Date;
 

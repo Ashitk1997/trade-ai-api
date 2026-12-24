@@ -20,7 +20,9 @@ export function pricePointsToUsd(points: number, volumeLots: number): number {
 export function noteFavorablePrice(plan: ManagedTradePlan, markPrice: number): ManagedTradePlan {
   const current = plan.maxFavorablePrice ?? plan.entryPrice;
   const maxFavorablePrice = plan.side === 'BUY' ? Math.max(current, markPrice) : Math.min(current, markPrice);
-  return { ...plan, maxFavorablePrice };
+  const high = plan.highPrice ?? plan.entryPrice;
+  const highPrice = plan.side === 'BUY' ? Math.max(high, maxFavorablePrice) : Math.min(high, maxFavorablePrice);
+  return { ...plan, maxFavorablePrice, highPrice };
 }
 
 export function favorablePointsFromEntry(plan: ManagedTradePlan): number {

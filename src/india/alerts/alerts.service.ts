@@ -8,7 +8,8 @@ import { findStrategy, STRATEGIES, strategyCode } from '../strategy/strategy.reg
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AlertAccessService } from './alert-access.service';
 import { istClock } from '../market/session';
-import { alertText, sampleAlerts, sampleFreeAlerts } from './alert-messages';
+import { alertHigh, alertText, exitPremium, optionPoints, sampleAlerts, sampleFreeAlerts } from './alert-messages';
+import { DEFAULT_LOT_SIZE } from './alert-report';
 import { AlertSender } from './alert-sender.service';
 import { AlertChannel, AlertSetting, AlertSignal } from './alert.schemas';
 import { CreateAlertSettingDto, TestAlertDto, UpdateAlertChannelDto, UpdateAlertSettingDto } from './alerts.dto';
@@ -64,6 +65,7 @@ export class AlertsService {
         stats: stats.get(String(row._id)) ?? { closed: 0, wins: 0, points: 0 },
       })),
       signals: recent.map((signal) => ({
+        ...premiumView(signal),
         id: String(signal._id), settingId: signal.settingId, strategyId: signal.strategyId,
         strategyName: findStrategy(signal.strategyId)?.name ?? signal.strategyId, underlying: signal.underlying,
         timeframe: signal.timeframe, side: signal.side, status: signal.status, tradingDay: signal.tradingDay,
@@ -199,4 +201,20 @@ export class AlertsService {
     if (!row) throw new NotFoundException('Alert not found.');
     return row;
   }
+}
+
+/** Option prices of an alert for the app: entry, exit, option points, and HIGH with its rupees for 1 lot. */
+function premiumView(signal: AlertSignal) {
+  const exit = signal.status === 'CLOSED' ? exitPremium(signal) : undefined;
+  const { high, highPoints } = alertHigh(signal);
+  const lotSize = signal.lotSize ?? DEFAULT_LOT_SIZE[signal.underlying];
+  return {
+    premiumEntry: signal.premiumEntry === undefined ? undefined : Math.round(signal.premiumEntry),
+    premiumExit: exit === undefined ? undefined : Math.round(exit),
+    optionPoints: exit === undefined ? undefined : optionPoints(signal, exit),
+    premiumHigh: high === undefined ? undefined : Math.round(high),
+    highPoints,
+    highPnl: highPoints !== undefined && lotSize ? highPoints * lotSize : undefined,
+    lotSize,
+  };
 }

@@ -75,6 +75,8 @@ export class ForexAlertSignal {
   @Prop() entryAt?: Date;
   @Prop() exitAt?: Date;
   @Prop() exitPrice?: number;
+  /** Best price in the trade's favour since the entry (highest bid for a BUY, lowest ask for a SELL), for HIGH. */
+  @Prop() priceHigh?: number;
   @Prop({ type: String }) exitReason?: ForexExitReason;
   /** Pips for or against at the exit. */
   @Prop() pips?: number;

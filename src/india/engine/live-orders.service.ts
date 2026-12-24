@@ -167,7 +167,7 @@ export class LiveOrdersService {
   private async hold(trade: TradeDocument, entry: LiveOrder, ctx: LiveContext) {
     await this.trades.updateOne({ _id: trade._id, liveStep: 'ENTERING' }, {
       $set: {
-        status: 'OPEN', liveStep: 'HOLDING', entryPrice: entry.averagePrice, lastPrice: entry.averagePrice,
+        status: 'OPEN', liveStep: 'HOLDING', entryPrice: entry.averagePrice, lastPrice: entry.averagePrice, premiumHigh: entry.averagePrice,
         quantity: entry.filled, openQuantity: entry.filled, entryAt: new Date(ctx.now * 1000), liveError: '',
       },
     }).exec();
@@ -195,6 +195,7 @@ export class LiveOrdersService {
     if (price !== trade.lastPrice || trailStop !== undefined || spotMoved) {
       await this.trades.updateOne({ _id: trade._id, liveStep: 'HOLDING' }, {
         $set: { lastPrice: price, ...(spotMoved ? { lastSpot: spot } : {}), ...(trailStop === undefined ? {} : { trailStop }) },
+        $max: { premiumHigh: price },
       }).exec();
     }
   }

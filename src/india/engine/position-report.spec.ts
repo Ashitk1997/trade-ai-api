@@ -15,9 +15,9 @@ const row = (over: Partial<HistoryRow> & { id: string; tradingDay: string; pnl: 
 
 // Newest first, like the history.
 const rows: HistoryRow[] = [
-  row({ id: 'a', tradingDay: '2026-12-23', pnl: 33_600, strategyId: 'RANGE', strategyName: '15m Range Retest (50% SL)', underlying: 'SENSEX', contract: 'SENSEX 82800 CE', exitReason: 'TARGET', target1Done: true, target1Price: 300 }),
+  row({ id: 'a', tradingDay: '2026-12-23', pnl: 33_600, strategyId: 'RANGE', strategyName: '15m Range Retest (50% SL)', underlying: 'SENSEX', contract: 'SENSEX 82800 CE', exitReason: 'TARGET', target1Done: true, target1Price: 300, premiumHigh: 330, highPoints: 170, highPnl: 34_000 }),
   row({ id: 'b', tradingDay: '2026-12-23', pnl: -3_120, exitReason: 'STOP_LOSS', mode: 'LIVE' }),
-  row({ id: 'c', tradingDay: '2026-12-22', pnl: 1_890 }),
+  row({ id: 'c', tradingDay: '2026-12-22', pnl: 1_890, premiumHigh: 165, highPoints: 5, highPnl: 3_250 }),
   row({ id: 'd', tradingDay: '2026-12-21', pnl: -5_000, exitReason: 'STOP_LOSS' }),
 ];
 
@@ -36,6 +36,8 @@ describe('India positions report', () => {
     expect(k.maxDrawdown).toBe(6_530);
     expect(k.byStrategy[0]).toMatchObject({ id: 'RANGE', trades: 1, wins: 1, winRate: 100, netPnl: 33_500 });
     expect(k.byIndex.map((g) => g.id)).toEqual(['SENSEX', 'NIFTY']);
+    // HIGH only over the trades that have one (a and c): missed = HIGH P&L − P&L.
+    expect(k.high).toEqual({ trades: 2, points: 175, pnl: 37_250, missed: 37_250 - 33_600 - 1_890 });
     expect(k.exits).toEqual(expect.arrayContaining([{ reason: 'STOP_LOSS', label: 'Stop loss', count: 2 }]));
   });
 
@@ -52,6 +54,9 @@ describe('India positions report', () => {
     expect(lines).toHaveLength(1 + rows.length + 2);
     expect(lines[1]).toContain('SENSEX 82800 CE');
     expect(lines[1]).toContain('15m Range Retest (50% SL)');
+    expect(lines[0].endsWith('High price,High points,High P&L')).toBe(true);
+    expect(lines[1].endsWith('330,170,34000')).toBe(true);
+    expect(lines[lines.length - 1].endsWith('175,37250')).toBe(true);
     expect(lines[lines.length - 1]).toContain(String(report.summary.netPnl));
     expect(reportFilename(report, 'csv')).toBe('india-positions-2026-12-21_to_2026-12-23.csv');
   });
@@ -72,6 +77,7 @@ describe('India positions report', () => {
     const caption = reportCaption(report);
     expect(caption).toContain('India Closed Positions');
     expect(caption).toContain(`Trades <b>${report.rows.length}</b>`);
+    expect(caption).toContain('HIGH P&amp;L +₹37,250');
     expect(caption.length).toBeLessThanOrEqual(1024);
     if (process.env.REPORT_SAMPLE_DIR) {
       writeFileSync(join(process.env.REPORT_SAMPLE_DIR, 'sample.pdf'), pdf);

@@ -98,6 +98,16 @@ export function optionPoints(s: AlertSignal, exit: number): number | undefined {
   return whole(out - whole(s.premiumEntry));
 }
 
+/**
+ * HIGH: the best option price after the entry (to the exit), and its whole points over the entry (0 or more).
+ * Undefined before the option had a price.
+ */
+export function alertHigh(s: AlertSignal): { high?: number; highPoints?: number } {
+  if (s.premiumEntry === undefined || s.premiumHigh === undefined) return {};
+  const high = Math.max(s.premiumHigh, exitPremium(s) ?? 0);
+  return { high, highPoints: Math.max(0, Math.round(high - s.premiumEntry)) };
+}
+
 const CANCEL_TEXT: Record<string, string> = {
   INVALIDATED: 'Stop loss came before the entry',
   MISSED: 'Target came before the entry',
@@ -232,6 +242,10 @@ export const alertText = {
       ...(price !== undefined ? [`${s.premiumEntry === undefined ? '' : `${rs(s.premiumEntry)} → `}<b>${rs(price)}</b>`] : []),
       ...(s.exitReason === 'LATE_SQUARE_OFF' ? ['<i>The server was down at 3:15 PM.</i>'] : []),
       ...(result ? ['', result] : []),
+      ...(() => {
+        const { high, highPoints } = alertHigh(s);
+        return high === undefined ? [] : [`🚀 HIGH <b>${rs(high)}</b>  <b>${signed(highPoints!, 'pts')}</b>`];
+      })(),
     ]);
   },
   cancelled: (s: AlertSignal) => reply([

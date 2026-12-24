@@ -318,6 +318,8 @@ describe('India Index Strategies alerts', () => {
     market.premium = 1;
     await engine.tick(ist('10:05'));
     expect(await find()).toMatchObject({ status: 'CLOSED', exitReason: 'STOP_LOSS', premiumAtExit: 1, premiumHigh: 9 });
+    // The exit message shows the HIGH: ₹9, 6 points over the ₹3 entry.
+    expect(sent[sent.length - 1].html).toContain('🚀 HIGH <b>₹9</b>  <b>+6 pts</b>');
   });
 
   it('a strategy without its own TP1 gets one in the message, with a TP1 HIT alert and no change to the stop', async () => {

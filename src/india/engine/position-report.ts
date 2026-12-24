@@ -21,6 +21,8 @@ export type HistoryInsights = {
   maxDrawdown: number;
   expectancy: number;
   capital: number;
+  /** HIGH over the trades that have one (newer trades): rupees if each had been held to its best price. */
+  high: { trades: number; points: number; pnl: number; missed: number };
   best?: TradeRef;
   worst?: TradeRef;
   byStrategy: Group[];
@@ -115,6 +117,7 @@ export function historyInsights(rows: HistoryRow[]): HistoryInsights {
     maxDrawdown: round2(maxDrawdown),
     expectancy: rows.length ? round2(total / rows.length) : 0,
     capital: round2(rows.reduce((sum, row) => sum + (row.capital ?? 0), 0)),
+    high: highTotals(rows),
     best: byNet.length && netOf(byNet[0]) > 0 ? ref(byNet[0]) : undefined,
     worst: byNet.length && netOf(byNet[byNet.length - 1]) < 0 ? ref(byNet[byNet.length - 1]) : undefined,
     byStrategy: groups(rows, (row) => row.strategyId, (row) => row.strategyName),
@@ -123,6 +126,18 @@ export function historyInsights(rows: HistoryRow[]): HistoryInsights {
     exits: [...exitMap.entries()]
       .map(([reason, count]) => ({ reason, label: EXIT_LABEL[reason] ?? reason, count }))
       .sort((a, b) => b.count - a.count),
+  };
+}
+
+/** HIGH totals; `missed` = HIGH P&L − the P&L made, on the same trades. */
+function highTotals(rows: HistoryRow[]) {
+  const withHigh = rows.filter((row) => row.highPnl !== undefined);
+  const pnl = withHigh.reduce((sum, row) => sum + row.highPnl!, 0);
+  return {
+    trades: withHigh.length,
+    points: round2(withHigh.reduce((sum, row) => sum + (row.highPoints ?? 0), 0)),
+    pnl: round2(pnl),
+    missed: round2(pnl - withHigh.reduce((sum, row) => sum + (row.pnl ?? 0), 0)),
   };
 }
 
@@ -192,15 +207,17 @@ const csvCell = (value: unknown) => {
 export function positionsCsv(report: PositionReport): string {
   const head = [
     'Date', 'Entry time (IST)', 'Exit time (IST)', 'Mode', 'Index', 'Contract', 'Strategy', 'Timeframe (min)', 'Lots', 'Quantity',
-    'Buy price', 'Sell price', 'TP1 price', 'Points', 'Capital', 'P&L', 'Charges', 'Net P&L', 'Exit',
+    'Buy price', 'Sell price', 'TP1 price', 'Points', 'Capital', 'P&L', 'Charges', 'Net P&L', 'Exit', 'High price', 'High points', 'High P&L',
   ];
   const lines = report.rows.map((row) => [
     row.tradingDay, istClockText(row.entryAt), istClockText(row.exitAt), row.mode, row.underlying, row.contract, row.strategyName,
     row.timeframe, row.lots, row.quantity, row.entryPrice, row.exitPrice, row.target1Done ? row.target1Price : '', row.points,
     row.capital, row.pnl, row.charges, row.netPnl, EXIT_LABEL[row.exitReason ?? ''] ?? row.exitReason ?? '',
+    row.premiumHigh, row.highPoints, row.highPnl,
   ]);
   const s = report.summary;
-  const total = ['TOTAL', '', '', '', '', `${s.trades} trades`, `Win rate ${s.winRate}%`, '', '', '', '', '', '', '', '', s.pnl, s.charges, s.netPnl, ''];
+  const total = ['TOTAL', '', '', '', '', `${s.trades} trades`, `Win rate ${s.winRate}%`, '', '', '', '', '', '', '', '', s.pnl, s.charges, s.netPnl, '', '',
+    report.insights.high.trades ? report.insights.high.points : '', report.insights.high.trades ? report.insights.high.pnl : ''];
   return `\uFEFF${[head, ...lines, [], total].map((line) => line.map(csvCell).join(',')).join('\r\n')}\r\n`;
 }
 
@@ -290,6 +307,10 @@ function summaryPage(report: PositionReport): { svg: string; bottom: number } {
     { label: 'WORST TRADE', value: k.worst ? inr(k.worst.netPnl) : '—', sub: k.worst ? `${k.worst.contract} · ${dayShort(k.worst.tradingDay)}` : '', color: RED },
     { label: 'MAX DRAWDOWN', value: k.maxDrawdown ? inr(-k.maxDrawdown) : '—', color: k.maxDrawdown ? RED : STRONG },
     { label: 'AVG PER TRADE', value: s.trades ? inr(k.expectancy) : '—', color: tone(k.expectancy) },
+    { label: 'HIGH P&L', value: k.high.trades ? inr(k.high.pnl) : '—', sub: k.high.trades ? 'if held to the best price' : '', color: tone(k.high.pnl) },
+    { label: 'HIGH POINTS', value: k.high.trades ? `${k.high.points > 0 ? '+' : ''}${round2(k.high.points)}` : '—', sub: k.high.trades ? `${k.high.trades} trades` : '', color: GOLD },
+    { label: 'MISSED PROFIT', value: k.high.trades ? inr(k.high.missed, false) : '—', sub: k.high.trades ? 'HIGH P&L − P&L' : '', color: GOLD },
+    { label: 'CAPITAL USED', value: k.capital ? inr(k.capital, false) : '—', sub: 'sum of entries', color: STRONG },
   ];
   const cols = 4;
   const gap = 18;
@@ -303,18 +324,18 @@ function summaryPage(report: PositionReport): { svg: string; bottom: number } {
       ${t(x + 22, ty + 84, tile.value, 32, tile.color, 700)}
       ${tile.sub ? t(x + 22, ty + 110, cut(tile.sub, 30), 13, MUTED) : ''}`;
   }).join('');
-  y += tileH * 2 + gap + 40;
+  y += tileH * 3 + gap * 2 + 36;
 
   // Daily net P&L bars with the running net as a line.
-  const chartH = 330;
+  const chartH = 300;
   const chart = dailyChart(k.daily, PAD, y, W - PAD * 2, chartH);
   y += chartH + 36;
 
   // Strategy and index breakdown, side by side.
   const leftW = (W - PAD * 2 - 24) * 0.64;
-  const left = breakdown('BY STRATEGY', k.byStrategy, PAD, y, leftW, 7);
-  const right = breakdown('BY INDEX', k.byIndex, PAD + leftW + 24, y, W - PAD * 2 - 24 - leftW, 7);
-  const tall = 70 + Math.max(1, Math.min(7, k.byStrategy.length), Math.min(7, k.byIndex.length)) * 58 + 10;
+  const left = breakdown('BY STRATEGY', k.byStrategy, PAD, y, leftW, 5);
+  const right = breakdown('BY INDEX', k.byIndex, PAD + leftW + 24, y, W - PAD * 2 - 24 - leftW, 5);
+  const tall = 70 + Math.max(1, Math.min(5, k.byStrategy.length), Math.min(5, k.byIndex.length)) * 58 + 10;
   return { svg: `${header(report, 'Closed Positions Report')}${hero}${tileSvg}${chart}${left}${right}`, bottom: y + tall };
 }
 
@@ -399,10 +420,11 @@ function tradesPage(report: PositionReport, lines: Line[]): string {
   const cols = [
     { label: 'TIME', x: PAD + 18, anchor: 'start' },
     { label: 'CONTRACT', x: PAD + 110, anchor: 'start' },
-    { label: 'STRATEGY', x: PAD + 360, anchor: 'start' },
-    { label: 'QTY', x: PAD + 640, anchor: 'end' },
-    { label: 'BUY → SELL', x: PAD + 820, anchor: 'end' },
-    { label: 'P&L', x: PAD + 950, anchor: 'end' },
+    { label: 'STRATEGY', x: PAD + 320, anchor: 'start' },
+    { label: 'QTY', x: PAD + 560, anchor: 'end' },
+    { label: 'BUY → SELL', x: PAD + 720, anchor: 'end' },
+    { label: 'P&L', x: PAD + 860, anchor: 'end' },
+    { label: 'HIGH', x: PAD + 985, anchor: 'end' },
     { label: 'NET', x: W - PAD - 18, anchor: 'end' },
   ];
   const top = 180;
@@ -426,7 +448,7 @@ function tradesPage(report: PositionReport, lines: Line[]): string {
       ${t(cols[0].x, ry + 37, istClockText(row.entryAt) ? `in ${istClockText(row.entryAt)}` : '', 11, '#64748b')}
       ${t(cols[1].x, ry + 22, cut(row.contract, 22), 15, STRONG, 700)}
       ${t(cols[1].x, ry + 37, `${row.mode === 'LIVE' ? 'LIVE' : 'PAPER'} · ${cut(exit, 20)}`, 11, row.mode === 'LIVE' ? GOLD : '#64748b', 600)}
-      ${t(cols[2].x, ry + 22, cut(row.strategyName, 30), 14, '#cbd5e1')}
+      ${t(cols[2].x, ry + 22, cut(row.strategyName, 22), 14, '#cbd5e1')}
       ${t(cols[2].x, ry + 37, `${row.timeframe}m${row.target1Done ? ` · TP1 ₹${num(row.target1Price)}` : ''}`, 11, '#64748b')}
       ${t(cols[3].x, ry + 22, `${row.lots} lot${row.lots === 1 ? '' : 's'}`, 14, '#cbd5e1', 400, 'end')}
       ${t(cols[3].x, ry + 37, `${row.quantity ?? '—'} qty`, 11, '#64748b', 400, 'end')}
@@ -434,7 +456,9 @@ function tradesPage(report: PositionReport, lines: Line[]): string {
       ${t(cols[4].x, ry + 37, row.points === undefined ? '' : `${row.points > 0 ? '+' : row.points < 0 ? '−' : ''}${Math.abs(row.points)} pts`, 11, tone(row.points), 600, 'end')}
       ${t(cols[5].x, ry + 22, row.pnl === undefined ? '—' : inr(row.pnl), 15, tone(row.pnl), 600, 'end')}
       ${t(cols[5].x, ry + 37, row.charges ? `chg ${inr(-row.charges)}` : '', 11, '#64748b', 400, 'end')}
-      ${t(cols[6].x, ry + 28, net === undefined ? '—' : inr(net), 17, tone(net), 800, 'end')}
+      ${t(cols[6].x, ry + 22, row.premiumHigh === undefined ? '—' : `₹${num(row.premiumHigh)} · ${row.highPoints! > 0 ? '+' : ''}${row.highPoints}`, 13, GOLD, 600, 'end')}
+      ${t(cols[6].x, ry + 37, row.highPnl === undefined ? '' : inr(row.highPnl), 11, tone(row.highPnl), 600, 'end')}
+      ${t(cols[7].x, ry + 28, net === undefined ? '—' : inr(net), 17, tone(net), 800, 'end')}
       <line x1="${PAD + 12}" y1="${ry + rowH}" x2="${W - PAD - 12}" y2="${ry + rowH}" stroke="#15233a"/>`;
   }).join('');
   return `${header(report, 'Trades')}${head}${body}`;
@@ -539,6 +563,7 @@ export function reportCaption(report: PositionReport): string {
     `Gross ${escapeHtml(inr(s.pnl))}  ·  Charges ${escapeHtml(inr(-s.charges))}`,
     `Trades <b>${s.trades}</b>  ·  Win rate <b>${s.winRate}%</b> (${s.wins}W / ${k.losses}L)`,
     k.profitFactor === null ? '' : `Profit factor <b>${k.profitFactor}</b>`,
+    k.high.trades ? `🚀 HIGH P&amp;L ${escapeHtml(inr(k.high.pnl))} (${k.high.points > 0 ? '+' : ''}${round2(k.high.points)} pts)` : '',
     k.best ? `🏆 Best ${escapeHtml(inr(k.best.netPnl))} · ${escapeHtml(k.best.contract)}` : '',
     k.worst ? `⚠️ Worst ${escapeHtml(inr(k.worst.netPnl))} · ${escapeHtml(k.worst.contract)}` : '',
   ];

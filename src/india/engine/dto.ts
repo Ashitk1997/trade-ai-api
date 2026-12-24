@@ -60,6 +60,10 @@ export class ClosePositionsDto {
   @IsOptional() @IsIn(['ALL', 'PAPER', 'LIVE']) mode?: 'ALL' | 'PAPER' | 'LIVE';
 }
 
+export class CancelWaitingDto {
+  @IsOptional() @IsIn(['ALL', 'PAPER', 'LIVE']) mode?: 'ALL' | 'PAPER' | 'LIVE';
+}
+
 /** Positions page history: trades closed between two IST days (at most a year back), with filters. Query strings. */
 export class PositionHistoryDto {
   @Matches(/^\d{4}-\d{2}-\d{2}$/) from!: string;

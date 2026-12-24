@@ -76,7 +76,15 @@ filter):
   `POST /india/positions/history/telegram` (summary picture plus the PDF). Telegram goes only to a chat the user already
   set (India alerts default or strategy chat, or an MT5 auto-trade session chat: `GET /india/positions/report-chats`),
   so the bot never posts to someone else's group.
-- Waiting for entry: setups not bought yet, never closed by the buttons.
+- Waiting for entry: setups not bought yet, never closed by the close buttons. Each can be cancelled
+  (`POST /india/trades/:id/cancel`), or all on the paper/live filter (`POST /india/positions/cancel-waiting`); the
+  strategy keeps running. A live buy order already sent is sold as soon as it fills (`exitRequested`).
+
+HIGH: every trade keeps its best option price since the entry (`premiumHigh`, `$max` at each price, paper and live).
+Open and closed rows show it with its points and the rupees on the whole quantity bought (`highPnl`, as if all of it
+had been held to that price); the history adds HIGH P&L and missed profit (HIGH P&L − P&L) over the trades that have
+one. Trades from before it was kept show none. Alerts show HIGH too (exit message, recent list, daily report); forex
+alerts keep `priceHigh` in pips, and MT5 auto-trade journal rows keep `highPrice`/`highUsd` (Trade report).
 
 Every row has its capital (entry premium × the whole quantity bought) and estimated brokerage and taxes
 (`backtest/charges.ts`, today's rates; an open trade counts the sale at its price now), so a net P&L. Dhan's own charges

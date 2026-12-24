@@ -1,7 +1,7 @@
 import { formatPriceString } from '../candlestick-strategies/core/pip-calculation.util';
 import { ALERT_DISCLAIMER, escapeHtml } from '../india/alerts/alert-messages';
 import { findForexAlertStrategy, strategyCodeOf } from './forex-alert-strategies';
-import { freeStepPips, messageTarget1, pipSizeOf, pipsOf } from './forex-alert-rules';
+import { forexHigh, freeStepPips, messageTarget1, pipSizeOf, pipsOf } from './forex-alert-rules';
 import { ForexAlertSignal } from './forex-alert.schemas';
 
 /**
@@ -92,6 +92,10 @@ export const forexText = {
       `${dot(s)} <b>${s.symbol}  ${s.side}</b>`,
       ...(s.exitPrice === undefined ? [] : [`${price(s, s.entry)} → <b>${price(s, s.exitPrice)}</b>`]),
       ...(pips === undefined ? [] : ['', `${pips > 0 ? '✅' : pips < 0 ? '❌' : '➖'} <b>${pipsText(pips)}</b>`]),
+      ...(() => {
+        const { high, highPips } = forexHigh(s);
+        return high === undefined ? [] : [`🚀 HIGH <b>${price(s, high)}</b>  <b>${pipsText(highPips!)}</b>`];
+      })(),
       ...footer(s.exitAt),
     ]);
   },

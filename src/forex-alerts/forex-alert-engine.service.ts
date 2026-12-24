@@ -18,7 +18,7 @@ import { StrategyId } from '../strategies/strategy.types';
 import { ForexAlertAccess } from './forex-alert-access.service';
 import { forexFreeText, forexText } from './forex-alert-messages';
 import {
-  decideOpen, decideWaiting, freeStepPips, isMarketOpen, markOf, messageTarget1, pipSizeOf, pipsOf, planFromEvaluation,
+  betterHigh, decideOpen, decideWaiting, freeStepPips, isMarketOpen, markOf, messageTarget1, pipSizeOf, pipsOf, planFromEvaluation,
   roundPrice, target1Reached, Tick,
 } from './forex-alert-rules';
 import { breakevenAfterTarget1, findForexAlertStrategy } from './forex-alert-strategies';
@@ -132,7 +132,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
     }
     const freeChatId = await this.freeChat(signal);
     const done = await this.signals.findOneAndUpdate(
-      waiting, { $set: { status: 'OPEN', entryAt: new Date(now * 1000), ...(freeChatId ? { freeChatId } : {}) } }, { returnDocument: 'after' },
+      waiting, { $set: { status: 'OPEN', entryAt: new Date(now * 1000), priceHigh: signal.entry, ...(freeChatId ? { freeChatId } : {}) } }, { returnDocument: 'after' },
     ).exec();
     if (!done) return;
     await this.notify(done, forexText.active(done));
@@ -140,6 +140,13 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async followOpen(signal: ForexAlertSignalDocument, tick: Tick, now: number) {
+    if (isMarketOpen(now)) {
+      const high = betterHigh(signal, markOf(signal, tick));
+      if (high !== undefined) {
+        await this.signals.updateOne({ _id: signal._id, status: 'OPEN' }, { [signal.side === 'BUY' ? '$max' : '$min']: { priceHigh: high } }).exec();
+        signal.priceHigh = high;
+      }
+    }
     if (signal.freeChatId && !signal.freeDone && isMarketOpen(now)) await this.followFree(signal, tick);
     const exit = decideOpen(signal, tick, now);
     if (!exit) {

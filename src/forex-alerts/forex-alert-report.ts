@@ -3,6 +3,7 @@ import { formatPriceString } from '../candlestick-strategies/core/pip-calculatio
 import { dayTitle } from '../india/alerts/alert-report';
 import { escapeHtml } from '../india/alerts/alert-messages';
 import { FOREX_EXIT_SHORT, forexTag } from './forex-alert-messages';
+import { forexHigh } from './forex-alert-rules';
 import { ForexAlertSignal } from './forex-alert.schemas';
 
 /** One entered signal in the daily report. No lots or money: the alerts show pips only. */
@@ -15,6 +16,8 @@ export interface ForexReportRow {
   exit?: string;
   result: string;
   pips?: number;
+  high?: string;
+  highPips?: number;
 }
 
 export interface ForexDailyReport {
@@ -24,6 +27,8 @@ export interface ForexDailyReport {
   trades: number;
   wins: number;
   pips: number;
+  /** HIGH pips over the trades that have one. */
+  highPips?: number;
   /** Still open when the report was made: not in the totals. */
   open: number;
 }
@@ -38,6 +43,10 @@ export function buildForexReport(day: string, signals: ForexAlertSignal[]): Fore
     .filter((s) => s.entryAt && (s.status === 'OPEN' || s.status === 'CLOSED'))
     .sort((a, b) => a.entryAt!.getTime() - b.entryAt!.getTime());
   const rows = entered.map((s): ForexReportRow => ({
+    ...(() => {
+      const { high, highPips } = forexHigh(s);
+      return high === undefined ? {} : { high: formatPriceString(s.symbol, high), highPips };
+    })(),
     time: istTime(s.entryAt),
     code: forexTag(s),
     symbol: s.symbol,
@@ -56,6 +65,10 @@ export function buildForexReport(day: string, signals: ForexAlertSignal[]): Fore
     wins: closed.filter((row) => row.pips! > 0).length,
     pips: Math.round(closed.reduce((sum, row) => sum + row.pips!, 0) * 10) / 10,
     open: rows.length - closed.length,
+    ...(() => {
+      const withHigh = rows.filter((row) => row.highPips !== undefined);
+      return withHigh.length ? { highPips: Math.round(withHigh.reduce((sum, row) => sum + row.highPips!, 0) * 10) / 10 } : {};
+    })(),
   };
 }
 
@@ -68,7 +81,7 @@ const toneOf = (value?: number) => (value === undefined || value === 0 ? '#cbd5e
 
 /** The report as an SVG card (dark, like the India report). */
 export function forexReportSvg(report: ForexDailyReport): string {
-  const W = 1200;
+  const W = 1360;
   const pad = 48;
   const rowH = 58;
   const tableTop = 330;
@@ -84,8 +97,9 @@ export function forexReportSvg(report: ForexDailyReport): string {
     { label: 'TRADES', value: String(report.trades), color: '#e2e8f0' },
     { label: 'WINS', value: `${report.wins} / ${closed}`, color: '#e2e8f0' },
     { label: 'WIN RATE', value: `${rate}%`, color: rate >= 50 ? GREEN : closed ? RED : '#e2e8f0' },
+    { label: 'HIGH PIPS', value: report.highPips === undefined ? '—' : signed(report.highPips), color: GOLD },
   ];
-  const tileW = (W - pad * 2 - 3 * 18) / 4;
+  const tileW = (W - pad * 2 - (tiles.length - 1) * 18) / tiles.length;
   const tileSvg = tiles.map((tile, i) => {
     const x = pad + i * (tileW + 18);
     return `<rect x="${x}" y="170" width="${tileW}" height="118" rx="16" fill="#111c2e" stroke="#22324a"/>
@@ -96,10 +110,11 @@ export function forexReportSvg(report: ForexDailyReport): string {
   const cols = [
     { label: 'TIME', x: pad + 20, anchor: 'start' },
     { label: 'STRATEGY', x: pad + 150, anchor: 'start' },
-    { label: 'TRADE', x: pad + 290, anchor: 'start' },
-    { label: 'ENTRY', x: pad + 640, anchor: 'end' },
-    { label: 'EXIT', x: pad + 790, anchor: 'end' },
-    { label: 'RESULT', x: pad + 820, anchor: 'start' },
+    { label: 'TRADE', x: pad + 270, anchor: 'start' },
+    { label: 'ENTRY', x: pad + 560, anchor: 'end' },
+    { label: 'EXIT', x: pad + 690, anchor: 'end' },
+    { label: 'RESULT', x: pad + 715, anchor: 'start' },
+    { label: 'HIGH', x: pad + 1080, anchor: 'end' },
     { label: 'PIPS', x: W - pad - 20, anchor: 'end' },
   ];
   const head = `<rect x="${pad}" y="${tableTop}" width="${W - pad * 2}" height="44" rx="10" fill="#16233a"/>
@@ -116,7 +131,8 @@ export function forexReportSvg(report: ForexDailyReport): string {
         ${text(cols[3].x, mid, row.entry, 19, '#cbd5e1', 400, 'end')}
         ${text(cols[4].x, mid, row.exit ?? '—', 19, '#cbd5e1', 400, 'end')}
         ${text(cols[5].x, mid, row.result, 19, resultColor, 600)}
-        ${text(cols[6].x, mid, row.pips === undefined ? '—' : signed(row.pips), 19, toneOf(row.pips), 700, 'end')}`;
+        ${text(cols[6].x, mid, row.high === undefined ? '—' : `${row.high} · ${signed(row.highPips!)}`, 19, GOLD, 600, 'end')}
+        ${text(cols[7].x, mid, row.pips === undefined ? '—' : signed(row.pips), 19, toneOf(row.pips), 700, 'end')}`;
     }).join('\n')
     : text(W / 2, tableTop + 52 + 36, 'No trade was entered on this day.', 19, '#8aa0bd', 400, 'middle');
 
@@ -124,6 +140,7 @@ export function forexReportSvg(report: ForexDailyReport): string {
     report.cancelled ? `${report.cancelled} setup${report.cancelled === 1 ? '' : 's'} cancelled before the entry` : '',
     report.open ? `${report.open} still open (not in the totals)` : '',
     'Gold: 1 pip = 0.10',
+    'HIGH = best price after the entry, before the exit',
   ].filter(Boolean).join('   ·   ');
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">

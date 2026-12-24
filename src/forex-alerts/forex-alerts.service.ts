@@ -11,6 +11,7 @@ import { CandlestickStrategyConfigRecord } from '../candlestick-strategies/schem
 import { AlertSender } from '../india/alerts/alert-sender.service';
 import { ForexAlertAccess } from './forex-alert-access.service';
 import { forexSampleAlerts, forexSampleFreeAlerts, forexText } from './forex-alert-messages';
+import { forexHigh } from './forex-alert-rules';
 import { findForexAlertStrategy, FOREX_SYMBOLS, forexAlertStrategies } from './forex-alert-strategies';
 import { ForexAlertChannel, ForexAlertSetting, ForexAlertSignal } from './forex-alert.schemas';
 import { ForexMarketService } from './forex-market.service';
@@ -161,6 +162,7 @@ export class ForexAlertsService implements OnModuleInit {
         symbol: signal.symbol, timeframe: signal.timeframe, side: signal.side, status: signal.status, entryType: signal.entryType,
         entry: signal.entry, stop: signal.stop, target1: signal.target1, target: signal.target, target1Done: signal.target1Done,
         exitPrice: signal.exitPrice, exitReason: signal.exitReason, pips: signal.pips, mt5Error: signal.mt5Error,
+        ...(() => { const { high, highPips } = forexHigh(signal); return { priceHigh: high, highPips }; })(),
         createdAt: (signal as unknown as { createdAt?: Date }).createdAt, entryAt: signal.entryAt, exitAt: signal.exitAt,
       })),
     };

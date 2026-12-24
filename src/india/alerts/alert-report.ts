@@ -1,5 +1,5 @@
 import sharp from 'sharp';
-import { contract, escapeHtml, EXIT_SHORT, exitPremium, optionPoints, tag } from './alert-messages';
+import { alertHigh, contract, escapeHtml, EXIT_SHORT, exitPremium, optionPoints, tag } from './alert-messages';
 import { AlertSignal } from './alert.schemas';
 
 /** One entered alert in the daily report. Points are option premium points, both halves averaged after TP1. */
@@ -63,9 +63,8 @@ export function buildReport(day: string, signals: AlertSignal[]): DailyReport {
     const exit = exitPremium(s);
     const points = exit === undefined ? undefined : optionPoints(s, exit);
     const lotSize = s.lotSize ?? DEFAULT_LOT_SIZE[s.underlying];
-    const best = s.premiumEntry === undefined || s.premiumHigh === undefined ? undefined : Math.max(s.premiumHigh, exit ?? 0);
     // Whole points, like the POINTS column.
-    const highPoints = best === undefined ? undefined : Math.max(0, Math.round(best - s.premiumEntry!));
+    const { high: best, highPoints } = alertHigh(s);
     return {
       time: istTime(s.entryAt),
       code: tag(s),

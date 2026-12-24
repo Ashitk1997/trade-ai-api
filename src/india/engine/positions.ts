@@ -25,6 +25,17 @@ export function openTradePnl(trade: Trade): { held: number; points: number; pnl:
   };
 }
 
+/**
+ * HIGH: the best option price since the entry (to the exit, or now), its points over the entry and the rupees on the
+ * whole quantity bought, as if all of it had been held to that price. Undefined for trades from before it was kept.
+ */
+export function tradeHigh(trade: Trade): { premiumHigh?: number; highPoints?: number; highPnl?: number } {
+  if (trade.premiumHigh === undefined || trade.entryPrice === undefined) return {};
+  const premiumHigh = Math.max(trade.premiumHigh, trade.exitPrice ?? trade.lastPrice ?? 0);
+  const highPoints = round2(premiumHigh - trade.entryPrice);
+  return { premiumHigh, highPoints, highPnl: trade.quantity ? round2(highPoints * trade.quantity) : undefined };
+}
+
 /** Rupees paid for the option when it was bought: entry premium × the whole quantity bought, before TP1 sold half. */
 export function tradeCapital(trade: Trade): number | undefined {
   if (trade.entryPrice === undefined || !trade.quantity) return undefined;
@@ -82,6 +93,7 @@ export function positionView(trade: TradeRow) {
     lastPrice: trade.lastPrice,
     points: now?.points,
     pnl: now?.pnl,
+    ...tradeHigh(trade),
     capital: tradeCapital(trade),
     charges,
     netPnl: net(now?.pnl, charges),
@@ -120,6 +132,7 @@ export function closedView(trade: TradeRow) {
     target1Price: trade.target1Price,
     points: trade.entryPrice === undefined || trade.exitPrice === undefined ? undefined : round2(trade.exitPrice - trade.entryPrice),
     pnl: trade.pnl,
+    ...tradeHigh(trade),
     capital: tradeCapital(trade),
     charges,
     netPnl: net(trade.pnl, charges),

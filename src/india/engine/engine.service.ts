@@ -231,6 +231,7 @@ export class EngineService {
           lastSpot: spot,
           entryPrice: price,
           lastPrice: price,
+          premiumHigh: price,
           entryAt: new Date(now * 1000),
         },
       }).exec();
@@ -250,6 +251,7 @@ export class EngineService {
     if (!reason && firstTargetReached(trade, spot)) {
       await this.trades.updateOne({ ...open, target1Done: false }, {
         $set: { target1Done: true, target1At: exitAt, target1Quantity: trade.quantity! / 2, target1Price: price, lastPrice: price },
+        $max: { premiumHigh: price },
       }).exec();
       return;
     }
@@ -259,6 +261,7 @@ export class EngineService {
       if (price !== trade.lastPrice || trailStop !== undefined || spotMoved) {
         await this.trades.updateOne(open, {
           $set: { lastPrice: price, ...(spotMoved ? { lastSpot: spot } : {}), ...(trailStop === undefined ? {} : { trailStop }) },
+          $max: { premiumHigh: price },
         }).exec();
       }
       return;
@@ -269,6 +272,7 @@ export class EngineService {
     const pnl = Math.round(gain * 100) / 100;
     await this.trades.updateOne(open, {
       $set: { status: 'CLOSED', exitReason: reason, exitPrice: price, lastPrice: price, spotAtExit: spot, exitAt, pnl },
+      $max: { premiumHigh: price },
     }).exec();
   }
 
