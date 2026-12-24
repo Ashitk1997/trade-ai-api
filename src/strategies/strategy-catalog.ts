@@ -22,6 +22,7 @@ export const VISIBLE_STRATEGY_IDS = [
   'XAUUSD_SESSION_BREAKOUT',
   'PDH_PDL_FVG_FIB',
   'PDH_PDL_BREAKOUT_FVG',
+  'PDH_PDL_MID_SWEEP',
 ] as const satisfies readonly StrategyId[];
 
 const visibleSet = new Set<string>(VISIBLE_STRATEGY_IDS);
@@ -70,6 +71,7 @@ export function defaultAutoTradeTimeframe(strategyId: StrategyId): number {
     case 'XAUUSD_SESSION_BREAKOUT':
     case 'PDH_PDL_FVG_FIB':
     case 'PDH_PDL_BREAKOUT_FVG':
+    case 'PDH_PDL_MID_SWEEP':
       return 15;
     default:
       return 15;
@@ -573,6 +575,21 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
       showMitigatedZones: 1,
       showInvalidatedZones: 1,
       maxHistoricalZones: 30,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
+    },
+  },
+  {
+    id: 'PDH_PDL_MID_SWEEP',
+    name: 'PDH/PDL 50% Sweep',
+    description:
+      'XAUUSD · M15. Previous day high (PDH), low (PDL) and their 50% level from the broker D1 candle (short Sunday candle skipped). SELL: a candle that opens above the 50% level, takes the PDH with its wick and closes back below the PDH. BUY: a candle that opens below the 50% level, takes the PDL with its wick and closes back above the PDL. Entry at that candle close. SL 10 pts from entry; TP1 = 50% level (half closed, SL moves to entry); TP2 = PDL for a SELL, PDH for a BUY. One trade at a time, no daily limit.',
+    defaults: {
+      pdDayMode: 0,
+      skipShortDays: 1,
+      minTradingDayHours: 6,
       stopLossPoints: 10,
       takeProfitPoints: 0,
       takeProfit2Points: 0,

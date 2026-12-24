@@ -26,6 +26,7 @@ import { scanSrrSetups } from './srr-scalp.strategy';
 import { scanSilverBulletSetups } from './silver-bullet.strategy';
 import { donchianLines, scanVolatilityBreakoutSetups } from './volatility-breakout.strategy';
 import { scanXauusdSessionBreakoutSetups } from './xauusd-session-breakout.strategy';
+import { closedPdMidSweepBars, PD_MID_SWEEP_ID, scanPdMidSweep } from './pd-mid-sweep.strategy';
 import { type MtfTrendBarSet } from './mtf-trend-following.strategy';
 import { scanSmartSrBreakoutSetups } from './smart-sr-breakout.strategy';
 import {
@@ -85,7 +86,7 @@ function barSignal(strategyId: StrategyId, bars: PriceBar[], index: number, para
     return evaluateMomentumSignal({ referenceAsk: reference, ask: bars[index].close, movePercent });
   }
   if (strategyId === 'EMA_CROSS') return emaCrossBarSignal(bars, index, params);
-  if (strategyId === 'SMC_GOLD_PRO' || strategyId === 'SMC_GOLD_CHALLENGE' || strategyId === 'EMA_200_CROSS' || strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'SRR_SCALP' || strategyId === 'MSM_SCALP' || strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'SILVER_BULLET' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || isPdFvgStrategyId(strategyId) || strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP' || strategyId === 'GOLD_SCALP_H1' || strategyId === 'GOLD_SCALP_M5' || strategyId === 'RANGE_TRADING' || strategyId === 'MTF_TREND_FOLLOWING' || strategyId === 'SMART_SR_BREAKOUT') {
+  if (strategyId === 'SMC_GOLD_PRO' || strategyId === 'SMC_GOLD_CHALLENGE' || strategyId === 'EMA_200_CROSS' || strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'SRR_SCALP' || strategyId === 'MSM_SCALP' || strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'SILVER_BULLET' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || isPdFvgStrategyId(strategyId) || strategyId === PD_MID_SWEEP_ID || strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP' || strategyId === 'GOLD_SCALP_H1' || strategyId === 'GOLD_SCALP_M5' || strategyId === 'RANGE_TRADING' || strategyId === 'MTF_TREND_FOLLOWING' || strategyId === 'SMART_SR_BREAKOUT') {
     return 'HOLD';
   }
   return rsiBarSignal(bars, index, params);
@@ -265,6 +266,9 @@ export function buildChartData(input: {
   }
   if (isPdFvgStrategyId(input.strategyId)) {
     return buildPdFvgFibVpChartData({ ...input, d1Bars: input.d1Bars });
+  }
+  if (input.strategyId === PD_MID_SWEEP_ID) {
+    return buildPdMidSweepChartData(input);
   }
   if (input.strategyId === 'RANGE_TRADING') {
     return buildRangeTradingChartData(input);
@@ -1285,6 +1289,86 @@ function buildSmartSrChartData(input: {
       losses: trades.length - wins,
       winRate: trades.length ? (wins / trades.length) * 100 : 0,
       netPoints,
+    },
+  };
+}
+
+/** PDH, 50% and PDL of the last days, every trade with its levels, and the strategy's own P&L. */
+function buildPdMidSweepChartData(input: {
+  strategyId: StrategyId;
+  symbol: string;
+  timeframe: number;
+  bars: PriceBar[];
+  params: StrategyParams;
+  d1Bars?: PriceBar[];
+}): ChartDataPayload {
+  const { symbol, timeframe, bars, params } = input;
+  const closed = closedPdMidSweepBars(bars);
+  const scan = scanPdMidSweep(closed, params, symbol, input.d1Bars ?? []);
+  const overlays: ChartDataPayload['overlays'] = [];
+  const markers: ChartMarker[] = [];
+  const lastTime = bars.at(-1)?.time ?? 0;
+  const days = scan.levels.slice(-5);
+  days.forEach((day, index) => {
+    const latest = index === days.length - 1;
+    const to = latest ? Math.max(day.toTime, lastTime) : day.toTime;
+    pushLevel(overlays, `pdm-${day.dayKey}-pdh`, latest ? 'PDH' : '', '#ef5350', day.fromTime, to, day.pdh);
+    pushLevel(overlays, `pdm-${day.dayKey}-mid`, latest ? '50%' : '', '#ffeb3b', day.fromTime, to, day.mid, 2);
+    pushLevel(overlays, `pdm-${day.dayKey}-pdl`, latest ? 'PDL' : '', '#26a69a', day.fromTime, to, day.pdl);
+  });
+  const trades = scan.trades;
+  const shown = trades.slice(-20);
+  shown.forEach((trade, index) => {
+    const latest = index === shown.length - 1;
+    const to = trade.exit === 'OPEN' ? lastTime : trade.exitTime;
+    markers.push({
+      time: trade.time,
+      position: trade.side === 'BUY' ? 'belowBar' : 'aboveBar',
+      shape: trade.side === 'BUY' ? 'arrowUp' : 'arrowDown',
+      text: `${trade.side} sweep`,
+      color: trade.side === 'BUY' ? '#78d7ae' : '#d59a8e',
+    });
+    if (trade.exit !== 'OPEN') {
+      markers.push({
+        time: trade.exitTime,
+        position: trade.side === 'BUY' ? 'aboveBar' : 'belowBar',
+        shape: 'circle',
+        text: trade.exit === 'TARGET_2' ? 'TP2' : trade.exit === 'BREAKEVEN' ? 'TP1 · BE' : 'SL',
+        color: trade.points > 0 ? '#66bb6a' : '#ef5350',
+      });
+    }
+    pushLevel(overlays, `pdm-t${index}-entry`, latest ? 'Entry' : '', '#ffffff', trade.time, to, trade.entry);
+    pushLevel(overlays, `pdm-t${index}-sl`, latest ? 'SL' : '', '#ef5350', trade.time, to, trade.stopLoss, 2);
+  });
+  const done = trades.filter((trade) => trade.exit !== 'OPEN');
+  const wins = done.filter((trade) => trade.points > 0).length;
+  const today = scan.levels.at(-1);
+  return {
+    symbol,
+    timeframe,
+    strategyId: input.strategyId,
+    bars,
+    overlays,
+    rsi: [],
+    markers,
+    tradeSetups: trades.map((trade) => ({
+      time: trade.time,
+      side: trade.side,
+      entry: trade.entry,
+      stopLoss: trade.stopLoss,
+      takeProfit1: trade.tp1,
+      takeProfit2: trade.tp2,
+    })),
+    showRsi: false,
+    signalNote: today
+      ? `PDH ${today.pdh} · 50% ${today.mid} · PDL ${today.pdl}. ${trades.at(-1)?.reason ?? 'No sweep yet.'}`
+      : 'Waiting for a completed previous trading day (broker D1).',
+    pnl: {
+      totalTrades: done.length,
+      wins,
+      losses: done.length - wins,
+      winRate: done.length ? (wins / done.length) * 100 : 0,
+      netPoints: Math.round(done.reduce((sum, trade) => sum + trade.points, 0) * 100) / 100,
     },
   };
 }

@@ -8,7 +8,7 @@ import { loadPdFvgFibVpBarSet } from './pd-fvg-fib-vp.strategy';
 import { loadSmcBarSet } from './smc/smc-gold.strategy';
 import { isSmcGoldStrategy } from './smc/smc-strategy.util';
 import { evaluateLiveSignal } from './strategy-runner';
-import { isPdFvgStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams } from './strategy.types';
+import { LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, usesPdDayBars } from './strategy.types';
 import { isXauusdMrpcStrategyId, isXauusdMrpcSwingStrategyId, mrpcSwingDisplayBars } from './xauusd-mrpc-family.util';
 import { evaluateXauusdMrpcScalpLive, loadXauusdMrpcScalpBarSet } from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.strategy';
 import type { XauusdMrpcScalpStructuredSignal } from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.types';
@@ -80,7 +80,7 @@ export async function evaluateStrategyLive(input: LiveStrategyEvaluationInput): 
         strategyId, params, symbol, ask: tick.ask, bid: tick.bid, bars, mtfTrendBars, sweepTimeframe: chartTf,
       }),
     };
-  } else if (isPdFvgStrategyId(strategyId)) {
+  } else if (usesPdDayBars(strategyId)) {
     const pdBars = await loadPdFvgFibVpBarSet(load);
     bars = pdBars.m15;
     return {

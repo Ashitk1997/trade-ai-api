@@ -36,6 +36,7 @@ import { runPdLimitCycle } from '../liquidity-sweep-fvg/pd-limit-order.runner';
 import { isSmcGoldStrategy } from '../strategies/smc/smc-strategy.util';
 import { isFxSpotSessionOpen, istCalendarDate } from '../strategies/strategy-ist-calendar.util';
 import { isPdFvgStrategyId, isStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, utcDayKey } from '../strategies/strategy.types';
+import { PD_MID_SWEEP_ID } from '../strategies/pd-mid-sweep.strategy';
 import { AutoTradeBrokerSyncService } from './auto-trade-broker-sync.service';
 import { BillingService } from '../billing/billing.service';
 import { PushNotificationService } from '../notifications/push-notification.service';
@@ -1708,6 +1709,9 @@ export class AutoTradeService {
           session.managedTradePlans = ((session.managedTradePlans ?? []) as ManagedTradePlan[]).map((plan) =>
             plan.ticket === position.ticket ? noteFavorablePrice(plan, markPrice) : plan,
           );
+          if (session.strategyId === PD_MID_SWEEP_ID) {
+            await this.pdMidSweepTarget1(session, account, position, markPrice);
+          }
           if (!capitalGrowthActive(session)) {
             await this.applyTargetTrailing(session, account, position, markPrice, risk);
           }
@@ -2057,6 +2061,7 @@ export class AutoTradeService {
         || session.strategyId === 'XAUUSD_SESSION_BREAKOUT'
         || session.strategyId === 'BREAKOUT_RETEST_FIB'
         || isPdFvgStrategyId(session.strategyId)
+        || session.strategyId === PD_MID_SWEEP_ID
         || isGoldScalpStrategyId(session.strategyId)
         || isXauusdMrpcStrategyId(session.strategyId)
         || session.strategyId === 'RANGE_TRADING'
@@ -3303,6 +3308,57 @@ export class AutoTradeService {
       );
       return null;
     }
+  }
+
+  /**
+   * PDH/PDL 50% Sweep: when the price reaches TP1 (the 50% level), close half (when the lot can be split, else
+   * nothing) and move the SL to the entry. The SL move is retried on the next cycles until the broker accepts it.
+   */
+  private async pdMidSweepTarget1(
+    session: AutoTradeDocument,
+    account: BrokerAccountDocument,
+    position: { ticket: number; side: 'BUY' | 'SELL'; volume: number; takeProfit?: number },
+    markPrice: number,
+  ) {
+    if (!account.terminalId) return;
+    const plans = (session.managedTradePlans ?? []) as ManagedTradePlan[];
+    const plan = plans.find((row) => row.ticket === position.ticket);
+    if (!plan || !(plan.takeProfit1 > 0) || !(plan.entryPrice > 0)) return;
+    let booked = plan.tp1Booked === true;
+    if (!booked) {
+      const reached = position.side === 'BUY' ? markPrice >= plan.takeProfit1 : markPrice <= plan.takeProfit1;
+      if (!reached) return;
+      const half = partialCloseVolume(position.volume, 50);
+      if (half > 0) {
+        try {
+          await this.brokerAccounts.closePosition(String(session.ownerId), String(session.accountId), {
+            ticket: position.ticket,
+            volume: half,
+            slippage: session.closeSlippage ?? 30,
+          });
+        } catch (error) {
+          this.appendLog(session, 'ERROR', `TP1 half close failed ticket ${position.ticket}: ${error instanceof Error ? error.message : String(error)}`);
+          return;
+        }
+      }
+      booked = true;
+      this.appendLog(
+        session,
+        'INFO',
+        `Ticket ${position.ticket} · TP1 ${plan.takeProfit1} hit · ${half > 0 ? `closed ${half} of ${position.volume} lots` : `${position.volume} lots cannot be split, kept open`} · SL to entry ${plan.entryPrice}.`,
+      );
+    }
+    // Only ever tightens: a stop already at or past the entry (trailing) is left alone.
+    const protectedAlready = position.side === 'BUY' ? plan.stopLoss >= plan.entryPrice - 1e-9 : plan.stopLoss <= plan.entryPrice + 1e-9;
+    const synced = protectedAlready
+      ? null
+      : await this.syncBrokerStops(account, position.ticket, {
+        stopLoss: plan.entryPrice,
+        ...(position.takeProfit && position.takeProfit > 0 ? { takeProfit: position.takeProfit } : {}),
+      });
+    const next: ManagedTradePlan = { ...plan, tp1Booked: booked, ...(synced ? { stopLoss: plan.entryPrice } : {}) };
+    session.managedTradePlans = plans.map((row) => (row.ticket === plan.ticket ? next : row));
+    if (synced) this.syncTelegramThreadStops(session, next);
   }
 
   private async applyTargetTrailing(

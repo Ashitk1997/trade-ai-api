@@ -78,13 +78,15 @@ export const forexText = {
     `${dot(s)} <b>${s.symbol}  ${s.side}</b>`,
     `${price(s, s.entry)} → <b>${price(s, s.target1)}</b>   <b>${pipsText(pipsOf(s, s.target1))}</b>`,
     '',
-    `➡️ Next TP2 <b>${price(s, s.target)}</b>  ·  SL <b>${price(s, s.stop)}</b>`,
+    s.stop === s.entry
+      ? `➡️ Next TP2 <b>${price(s, s.target)}</b>  ·  🛡️ SL moved to entry <b>${price(s, s.stop)}</b>`
+      : `➡️ Next TP2 <b>${price(s, s.target)}</b>  ·  SL <b>${price(s, s.stop)}</b>`,
     ...footer(),
   ]),
   exit: (s: ForexAlertSignal) => {
     const pips = s.pips ?? (s.exitPrice === undefined ? undefined : pipsOf(s, s.exitPrice));
     return withDisclaimer([
-      `<b>${EXIT_TITLE[s.exitReason ?? ''] ?? '🏁 EXIT'}</b>  ·  <b>${forexTag(s)}</b>`,
+      `<b>${s.exitReason === 'STOP_LOSS' && s.target1Done && s.stop === s.entry ? '🛡️ SL HIT AT ENTRY' : EXIT_TITLE[s.exitReason ?? ''] ?? '🏁 EXIT'}</b>  ·  <b>${forexTag(s)}</b>`,
       LINE,
       '',
       `${dot(s)} <b>${s.symbol}  ${s.side}</b>`,

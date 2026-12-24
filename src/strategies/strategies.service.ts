@@ -46,7 +46,7 @@ import {
   pickSweepDisplayBars,
   reconcileChartTimeframe,
 } from './strategy-bar-timeframe.util';
-import { isPdFvgStrategyId, PriceBar, StrategyParams } from './strategy.types';
+import { PriceBar, StrategyParams, usesPdDayBars } from './strategy.types';
 import {
   validateBacktestProtectionSettings as validateBacktestProtection,
   type BacktestProfitProtection,
@@ -284,7 +284,7 @@ export class StrategiesService {
         backtestPriceHistoryQuery(fromSec, toSec, 5).maxBars,
       );
       bars = sweepBarsForMode(sweepBars, resolveLiquiditySweepMode(runPreset.timeframe));
-    } else if (isPdFvgStrategyId(runPreset.strategyId)) {
+    } else if (usesPdDayBars(runPreset.strategyId)) {
       /** Warmup only (no 2000-bar floor) — fewer MetaRPC pages for short IST ranges. */
       const PDH_M15_WARMUP = 800;
       const PDH_D1_WARMUP = 90;
@@ -294,7 +294,7 @@ export class StrategiesService {
       // Broker D1 boundaries and broker prices only: never fall back to the public (futures) feed.
       if (!account?.terminalId) {
         throw new ConflictException(
-          'Connect an MT5 account for the PDH/PDL Liquidity Sweep backtest — it uses MetaRPC broker candles, not public data.',
+          'Connect an MT5 account for the PDH/PDL backtest — it uses MetaRPC broker candles, not public data.',
         );
       }
       const loadBroker = (timeframe: number, query: { maxBars: number; fromTime?: number; toTime?: number }) =>
@@ -350,7 +350,7 @@ export class StrategiesService {
   }
 
   async chartData(ownerId: string, input: ChartDataDto) {
-    if (isPdFvgStrategyId(input.strategyId)) {
+    if (usesPdDayBars(input.strategyId)) {
       input = { ...input, timeframe: 15 };
     }
     const account = await this.resolveChartMt5Account(ownerId, input.accountId);
@@ -379,10 +379,10 @@ export class StrategiesService {
     };
 
     const params = mergeStrategyParams(input.strategyId, input.params) as StrategyParams;
-    const pdFvg = isPdFvgStrategyId(input.strategyId);
+    const pdFvg = usesPdDayBars(input.strategyId);
     if (pdFvg && !account?.terminalId) {
       throw new ConflictException(
-        'Connect an MT5 account for PDH/PDL FVG live chart — this strategy uses MetaRPC broker candles, not public Yahoo data.',
+        'Connect an MT5 account for the PDH/PDL live chart — this strategy uses MetaRPC broker candles, not public Yahoo data.',
       );
     }
     const maxBars =
@@ -629,7 +629,7 @@ export class StrategiesService {
         emaBars: { m5, m15 },
       });
       return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (isPdFvgStrategyId(input.strategyId)) {
+    } else if (usesPdDayBars(input.strategyId)) {
       const pdBars = await loadPdFvgFibVpBarSet(
         (tf, max) => this.loadBars(account, input.symbol, tf, max),
       );

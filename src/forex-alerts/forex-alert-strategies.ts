@@ -13,7 +13,7 @@ const CODES: Record<string, string> = {
   GOLD_SCALP: 'GS', GOLD_SCALP_H1: 'GSH1', GOLD_SCALP_M5: 'GSM5', GOLD_SCALP_2H4: 'GS2H4', GOLD_SCALP_SWEEP: 'GSS',
   EMA_CROSS: 'EMA', EMA_200_CROSS: 'EMA200', SMC_GOLD_CHALLENGE: 'SMCC', RANGE_TRADING: 'RT', BREAKOUT_RETEST_FIB: 'BRF',
   MTF_TREND_FOLLOWING: 'MTF', SMART_SR_BREAKOUT: 'SSR', XAUUSD_MRPC_SCALP: 'MRPC', XAUUSD_MRPC_SWING: 'MRPCS',
-  XAUUSD_MRPC_SWING_H4: 'MRPCH4', XAUUSD_SESSION_BREAKOUT: 'XSB', PDH_PDL_FVG_FIB: 'PDS', PDH_PDL_BREAKOUT_FVG: 'PDB',
+  XAUUSD_MRPC_SWING_H4: 'MRPCH4', XAUUSD_SESSION_BREAKOUT: 'XSB', PDH_PDL_FVG_FIB: 'PDS', PDH_PDL_BREAKOUT_FVG: 'PDB', PDH_PDL_MID_SWEEP: 'PDM',
   BULLISH_ENGULFING: 'BUE', BEARISH_ENGULFING: 'BE', MORNING_STAR: 'MS', EVENING_STAR: 'ES', HAMMER: 'HM', SHOOTING_STAR: 'SS',
 };
 
@@ -46,7 +46,14 @@ export function strategyCodeOf(id: string): string {
   return CODES[id] ?? id.split('_').map((word) => word[0]).join('').slice(0, 5);
 }
 
-const goldOnly = (id: string) => /^(GOLD_|XAUUSD_|SMC_GOLD|RANGE_TRADING|SMART_SR)/.test(id);
+const goldOnly = (id: string) => /^(GOLD_|XAUUSD_|SMC_GOLD|RANGE_TRADING|SMART_SR|PDH_PDL_MID_SWEEP)/.test(id);
+
+/** Strategies whose rules move the stop to the entry once TP1 is hit (half is closed there). */
+const BREAKEVEN_AFTER_TP1: ReadonlySet<string> = new Set(['PDH_PDL_MID_SWEEP']);
+
+export function breakevenAfterTarget1(strategyId: string): boolean {
+  return BREAKEVEN_AFTER_TP1.has(strategyId);
+}
 
 /** Every strategy of the Forex Strategies page (the backtest's list), with what the alerts need. */
 export function forexAlertStrategies(): ForexAlertStrategy[] {

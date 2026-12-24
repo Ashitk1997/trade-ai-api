@@ -30,6 +30,7 @@ export const STRATEGY_IDS = [
   'XAUUSD_SESSION_BREAKOUT',
   'PDH_PDL_FVG_FIB',
   'PDH_PDL_BREAKOUT_FVG',
+  'PDH_PDL_MID_SWEEP',
 ] as const;
 
 export type StrategyId = (typeof STRATEGY_IDS)[number];
@@ -41,6 +42,11 @@ export function isStrategyId(value: string): value is StrategyId {
 /** Both PDH/PDL + FVG strategies: same engine, M15 broker candles and limit-order runner. */
 export function isPdFvgStrategyId(value: string | undefined): boolean {
   return value === 'PDH_PDL_FVG_FIB' || value === 'PDH_PDL_BREAKOUT_FVG';
+}
+
+/** Strategies built on the previous broker day: closed M15 broker candles plus D1 candles (never public data). */
+export function usesPdDayBars(value: string | undefined): boolean {
+  return isPdFvgStrategyId(value) || value === 'PDH_PDL_MID_SWEEP';
 }
 
 export type TradeSignal = 'BUY' | 'SELL' | 'HOLD';

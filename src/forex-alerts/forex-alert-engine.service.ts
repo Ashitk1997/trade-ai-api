@@ -21,7 +21,7 @@ import {
   decideOpen, decideWaiting, freeStepPips, isMarketOpen, markOf, messageTarget1, pipSizeOf, pipsOf, planFromEvaluation,
   roundPrice, target1Reached, Tick,
 } from './forex-alert-rules';
-import { findForexAlertStrategy } from './forex-alert-strategies';
+import { breakevenAfterTarget1, findForexAlertStrategy } from './forex-alert-strategies';
 import {
   ForexAlertChannel, ForexAlertSetting, ForexAlertSettingDocument, ForexAlertSignal, ForexAlertSignalDocument,
 } from './forex-alert.schemas';
@@ -144,8 +144,10 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
     const exit = decideOpen(signal, tick, now);
     if (!exit) {
       if (!target1Reached(signal, tick)) return;
+      // Strategies that close half at TP1 move the stop to the entry there.
+      const toEntry = breakevenAfterTarget1(signal.strategyId) ? { stop: signal.entry } : {};
       const done = await this.signals.findOneAndUpdate(
-        { _id: signal._id, status: 'OPEN', target1Done: false }, { $set: { target1Done: true } }, { returnDocument: 'after' },
+        { _id: signal._id, status: 'OPEN', target1Done: false }, { $set: { target1Done: true, ...toEntry } }, { returnDocument: 'after' },
       ).exec();
       if (done) await this.notify(done, forexText.target1(done));
       return;

@@ -205,6 +205,25 @@ describe('Forex Strategies alerts', () => {
     expect(await signals.findOne().lean()).toMatchObject({ status: 'CLOSED', exitReason: 'WEEK_END', exitPrice: 2648 });
   });
 
+  it('PDH/PDL 50% Sweep: TP1 moves the stop to the entry, then a return to the entry closes at the entry', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    const row = await addSetting({ strategyId: 'PDH_PDL_MID_SWEEP', timeframe: 15 });
+    await signals.create({
+      ownerId: 'u1', settingId: String(row._id), strategyId: 'PDH_PDL_MID_SWEEP', symbol: 'XAUUSD', timeframe: 15, side: 'SELL', key: 'm',
+      tradingDay: '2026-12-16', status: 'OPEN', entryType: 'MARKET', entry: 2695, stop: 2705, target1: 2650, target: 2600, pipSize: 0.1,
+    });
+    market.tick = { bid: 2649.8, ask: 2650 };
+    await engine.tick(utc('10:00:00'));
+    expect(first(0)).toBe('🎯 TP1 HIT  ·  #PDM');
+    expect(sent[0].text).toContain('🛡️ SL moved to entry 2695.00');
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'OPEN', target1Done: true, stop: 2695 });
+    market.tick = { bid: 2695, ask: 2695.2 };
+    await engine.tick(utc('10:05:00'));
+    expect(first(1)).toBe('🛡️ SL HIT AT ENTRY  ·  #PDM');
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'CLOSED', exitReason: 'STOP_LOSS', exitPrice: 2695 });
+    expect(forexAlertStrategies().find((s) => s.id === 'PDH_PDL_MID_SWEEP')).toMatchObject({ code: 'PDM', symbols: ['XAUUSD'], timeframes: [15] });
+  });
+
   it('moves the old candlestick alerts that were on, once, and switches them off', async () => {
     const owner = new mongoose.Types.ObjectId();
     await candlestickConfigs.create({ ownerId: owner, strategyId: 'HAMMER', enabled: true, symbol: 'XAUUSDm', timeframe: '1H', telegramChatId: '-1009', mt5AutoTradeEnabled: true, accountId: 'acc', mt5Volume: 0.05 });
@@ -271,7 +290,7 @@ describe('Forex Strategies alerts', () => {
     await service.create('u1', { strategyId: 'HAMMER', symbol: 'EURUSD', timeframe: 15 });
     const overview = await service.overview('u1');
     expect(overview.settings.map((row) => row.strategyId)).toEqual(['GOLD_SCALP', 'HAMMER']);
-    expect(overview.options.strategies.length).toBe(24);
+    expect(overview.options.strategies.length).toBe(25);
   });
 
   it('daily report: pips of closed trades, open ones counted apart', () => {

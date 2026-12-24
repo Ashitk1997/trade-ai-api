@@ -78,7 +78,8 @@ import {
   resolveChallengeTier,
   type ChallengeCapitalTier,
 } from '../auto-trade/gold-1000-challenge.util';
-import { isPdFvgStrategyId, PriceBar, StrategyId, StrategyParams } from './strategy.types';
+import { isPdFvgStrategyId, PriceBar, StrategyId, StrategyParams, usesPdDayBars } from './strategy.types';
+import { PD_MID_SWEEP_ID, scanPdMidSweep } from './pd-mid-sweep.strategy';
 import { BacktestProfitProtection, simulateProfitProtection } from './profit-protection-backtest';
 
 export { istCalendarDate, istWeekdayShort, tradeOnSelectedDays } from './strategy-ist-calendar.util';
@@ -232,7 +233,7 @@ export function resolveBacktestRunPreset(strategyId: StrategyId): BacktestPreset
       : entry.description,
     timeframe: isSmcGoldStrategy(strategyId)
       ? 15
-      : strategyId === 'BREAKOUT_RETEST_FIB' || isPdFvgStrategyId(strategyId) || strategyId === 'SMART_SR_BREAKOUT'
+      : strategyId === 'BREAKOUT_RETEST_FIB' || usesPdDayBars(strategyId) || strategyId === 'SMART_SR_BREAKOUT'
         ? 15
         : strategyId === 'MSM_SCALP'
           ? 1
@@ -265,7 +266,7 @@ export function applyBacktestRunOptions(
   if (preset.strategyId === 'XAUUSD_MRPC_SCALP') {
     return { ...preset, timeframe: 5, bothTimeframes: false };
   }
-  if (isPdFvgStrategyId(preset.strategyId)) {
+  if (usesPdDayBars(preset.strategyId)) {
     return { ...preset, timeframe: 15, bothTimeframes: false };
   }
   if (options.timeframe != null) {
@@ -309,6 +310,8 @@ export interface StrategyTradeSetup {
     /** Best price reached before the exit and its distance from entry. */
     maxFavorablePrice?: number;
     maxFavorablePoints?: number;
+    /** Points of the whole trade when part of it closed earlier (PDH/PDL 50% Sweep: half at TP1). */
+    grossPoints?: number;
   };
 }
 
@@ -1032,6 +1035,31 @@ function pdFvgFibVpSetups(
   }));
 }
 
+/** PDH/PDL 50% Sweep: the strategy's own exits (half at TP1, the rest at TP2 or the entry). */
+function pdMidSweepSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string, d1Bars?: PriceBar[]): RawSetup[] {
+  return scanPdMidSweep(bars, params, symbol, d1Bars ?? []).trades.map((trade) => ({
+    time: trade.time,
+    side: trade.side,
+    entry: trade.entry,
+    stopLoss: trade.stopLoss,
+    tp1: trade.tp1,
+    tp2: trade.tp2,
+    tp3: trade.tp2,
+    timeframe,
+    bars,
+    entryAtBarOpen: false,
+    engineExit: {
+      exit: trade.exit === 'STOP_LOSS' ? 'STOP_LOSS' : trade.exit === 'BREAKEVEN' ? 'TARGET_1' : trade.exit === 'TARGET_2' ? 'TARGET_2' : 'OPEN',
+      exitPrice: trade.exitPrice,
+      exitTime: trade.exitTime,
+      targetsHit: [trade.tp1Hit, trade.exit === 'TARGET_2', false],
+      maxFavorablePrice: trade.maxFavorablePrice,
+      maxFavorablePoints: trade.maxFavorablePoints,
+      grossPoints: trade.points,
+    },
+  }));
+}
+
 function sidewaysSetups(
   bars: PriceBar[],
   params: StrategyParams,
@@ -1354,6 +1382,9 @@ export function collectSetups(input: {
     const label = backtestTimeframeLabel(preset.timeframe);
     return finalizeSetups(symbol, breakoutRetestFibSetups(bars, params, symbol, label), params);
   }
+  if (preset.strategyId === PD_MID_SWEEP_ID) {
+    return pdMidSweepSetups(bars, params, symbol, backtestTimeframeLabel(preset.timeframe), d1Bars);
+  }
   if (isPdFvgStrategyId(preset.strategyId)) {
     const label = backtestTimeframeLabel(preset.timeframe);
     // SL is already capped (≤ 10 pts) by the strategy engine and its exit is final.
@@ -1463,6 +1494,8 @@ function buildOneBacktestTradeRow(
     : targetSpecs(setup).map((spec) => targetResult(setup, spec, peakLockPct));
   const grossPoints = protection
     ? protection.exit === 'OPEN' ? 0 : round2(protection.grossPoints)
+    : setup.engineExit?.grossPoints !== undefined
+    ? round2(setup.engineExit.grossPoints)
     : ladderExits && strategyId === 'XAUUSD_SESSION_BREAKOUT'
     ? sessionBreakoutLadderGrossPoints(
         {

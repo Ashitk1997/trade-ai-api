@@ -36,6 +36,8 @@ export type ManagedTradePlan = {
   lossGuardCycles?: number;
   /** An AI re-entry: its own SL protects it, so no early exit at X; the cycle ends when that SL is hit. */
   lossGuardAi?: boolean;
+  /** PDH/PDL 50% Sweep: half already closed at TP1 (the SL then moves to the entry). */
+  tp1Booked?: boolean;
 };
 
 /** Live bot exits use `simulateHalfProfitTrail` for every strategy when target trailing is on. */
