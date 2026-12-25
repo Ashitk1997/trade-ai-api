@@ -1,6 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument } from 'mongoose';
-import type { PartMark, StockView } from './stock-rules';
+import type { PartMark, StockView, StockYear } from './stock-rules';
 import type { StockInfo } from './nifty500';
 
 /** [time, open, high, low, close] */
@@ -15,6 +15,11 @@ export class StockCandles {
   @Prop({ type: [Array], default: [] }) m15!: Row[];
   @Prop({ type: [Array], default: [] }) m30!: Row[];
   @Prop({ type: [Array], default: [] }) d1!: Row[];
+  /** Week and month candles, read once in a few weeks: the newer ones are made from `d1`. */
+  @Prop({ type: [Array], default: [] }) w1!: Row[];
+  @Prop({ type: [Array], default: [] }) mo1!: Row[];
+  /** IST day on which they were read; '' = never. */
+  @Prop({ default: '' }) longDay!: string;
   /** 15-minute candles of `todayDay`, built from one-minute prices, complete up to `todayTo` (epoch seconds). */
   @Prop({ type: [Array], default: [] }) today!: Row[];
   @Prop({ default: 0 }) todayTo!: number;
@@ -30,6 +35,8 @@ export class StockBoard {
   @Prop({ default: 0 }) barTime!: number;
   @Prop({ default: 0 }) updatedAt!: number;
   @Prop({ type: [Object], default: [] }) rows!: StockView[];
+  /** Only on YEAR_TF, instead of `rows`. */
+  @Prop({ type: [Object], default: undefined }) years?: StockYear[];
 }
 export const StockBoardSchema = SchemaFactory.createForClass(StockBoard);
 StockBoardSchema.index({ timeframe: 1 }, { unique: true });

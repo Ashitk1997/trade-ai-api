@@ -4,10 +4,16 @@ import {
 import { istClock, SESSION_CLOSE, SESSION_OPEN } from '../market/session';
 import type { Bar } from '../strategy/strategy.types';
 
-/** 15, 30 and 60 minutes, and one day (1440). */
-export const STOCK_TIMEFRAMES = [15, 30, 60, 1440] as const;
-export type StockTimeframe = (typeof STOCK_TIMEFRAMES)[number];
 export const DAY_TF = 1440;
+/** A week from Monday and a calendar month. The numbers are only names; the candles follow the calendar. */
+export const WEEK_TF = 10_080;
+export const MONTH_TF = 43_200;
+/** 15, 30 and 60 minutes, one day, one week and one month: these have signals and alerts. */
+export const STOCK_TIMEFRAMES = [15, 30, 60, DAY_TF, WEEK_TF, MONTH_TF] as const;
+export type StockTimeframe = (typeof STOCK_TIMEFRAMES)[number];
+/** Only the results of the years: the cloud would need 81 yearly candles, and no stock has them. */
+export const YEAR_TF = 525_600;
+export const PAGE_TIMEFRAMES = [...STOCK_TIMEFRAMES, YEAR_TF] as const;
 /** The day candle is read after the close, when its price no longer moves. */
 export const DAY_READY = SESSION_CLOSE + 15 * 60;
 /** The cloud needs 77 candles; with fewer than this a new listing has no signal yet. */
@@ -41,11 +47,84 @@ export function lastClosedStockBar(now: number, timeframe: number): number | nul
   const { midnight, seconds, weekday } = istClock(now);
   if (weekday === 0 || weekday === 6) return null;
   if (timeframe === DAY_TF) return seconds >= DAY_READY ? midnight : null;
+  if (timeframe > DAY_TF) {
+    // When the last weekday is a holiday no price arrives that day, and the next trading day closes the candle.
+    const start = periodStart(now, timeframe);
+    const nextWeekday = midnight + (weekday === 5 ? 3 : 1) * DAY_S;
+    return seconds >= DAY_READY && periodStart(nextWeekday, timeframe) !== start ? start : periodStart(start - 1, timeframe);
+  }
   const size = timeframe * 60;
   const all = Math.ceil((SESSION_CLOSE - SESSION_OPEN) / size);
   const closed = seconds >= SESSION_CLOSE ? all : Math.floor((seconds - SESSION_OPEN) / size);
   return closed < 1 ? null : midnight + SESSION_OPEN + (closed - 1) * size;
 }
+
+const DAY_S = 86_400;
+
+/** Start (IST midnight) of the week or month a moment is in, as in the candles of Upstox. */
+export function periodStart(time: number, timeframe: number): number {
+  const { day, midnight, weekday } = istClock(time);
+  return midnight - (timeframe === MONTH_TF ? Number(day.slice(8)) - 1 : (weekday + 6) % 7) * DAY_S;
+}
+
+/** The close of the last weekday of a week or month that starts at `start`. */
+export function periodClose(start: number, timeframe: number): number {
+  if (timeframe !== MONTH_TF) return start + 4 * DAY_S + SESSION_CLOSE;
+  let day = periodStart(start + 32 * DAY_S, MONTH_TF) - DAY_S;
+  while ([0, 6].includes(istClock(day).weekday)) day -= DAY_S;
+  return day + SESSION_CLOSE;
+}
+
+/** Week or month candles: `older` as read from Upstox, the newer ones from the day candles. The last may still be forming. */
+export function longBars(older: Bar[], days: Bar[], timeframe: number): Bar[] {
+  const out: Bar[] = [];
+  for (const bar of days) {
+    const time = periodStart(bar.time, timeframe);
+    const last = out[out.length - 1];
+    if (last?.time === time) {
+      last.high = Math.max(last.high, bar.high);
+      last.low = Math.min(last.low, bar.low);
+      last.close = bar.close;
+    } else out.push({ ...bar, time });
+  }
+  if (!out.length) return older;
+  // The first one is only a part of its week or month when the day candles start in the middle of it.
+  const part = out.length > 1 && older.some((bar) => bar.time === out[0].time) ? out.slice(1) : out;
+  return [...older.filter((bar) => bar.time < part[0].time), ...part];
+}
+
+/** Results of the calendar years and the range of the last 52 weeks. */
+export interface StockYear {
+  symbol: string;
+  close: number;
+  /** Close of last year; missing when the stock was listed this year. */
+  base?: number;
+  /** Percent of the five years before this one, newest first; null when it was not listed the whole year. */
+  years: Array<number | null>;
+  high: number;
+  low: number;
+}
+
+export function stockYear(symbol: string, months: Bar[], days: Bar[], now: number): StockYear | null {
+  const last = days[days.length - 1];
+  if (!last) return null;
+  const year = Number(istClock(now).day.slice(0, 4));
+  const closes = new Map<number, number>();
+  for (const bar of months) closes.set(Number(istClock(bar.time).day.slice(0, 4)), bar.close);
+  const recent = days.filter((bar) => bar.time > now - 365 * DAY_S);
+  const range = recent.length ? recent : [last];
+  return {
+    symbol, close: last.close, ...(closes.has(year - 1) ? { base: closes.get(year - 1) } : {}),
+    years: [1, 2, 3, 4, 5].map((ago) => {
+      const [from, to] = [closes.get(year - ago - 1), closes.get(year - ago)];
+      return from && to ? round((to / from - 1) * 100) : null;
+    }),
+    high: Math.max(...range.map((bar) => bar.high)), low: Math.min(...range.map((bar) => bar.low)),
+  };
+}
+
+/** Today's price so far from the last close that only a split, a bonus or a demerger explains it. */
+export const isSplit = (ratio: number) => ratio < 0.7 || ratio > 1.45;
 
 export interface PartMark {
   part: string;
@@ -181,6 +260,5 @@ export function priceFactor(before: Bar[], after: Bar[]): number {
 export function splitToday(bars: Bar[], midnight: number): boolean {
   const first = bars.findIndex((bar) => bar.time >= midnight);
   if (first < 1) return false;
-  const ratio = bars[first].open / bars[first - 1].close;
-  return ratio < 0.7 || ratio > 1.45;
+  return isSplit(bars[first].open / bars[first - 1].close);
 }

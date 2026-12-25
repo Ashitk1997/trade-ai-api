@@ -259,9 +259,9 @@ export class UpstoxIndex {
     }] as const));
   }
 
-  /** Finished days of one stock, both days included: 15 and 30 minute or day candles. */
-  stockHistory(key: string, candle: 15 | 30 | 'day', from: string, to: string): Promise<Bar[]> {
-    const unit = candle === 'day' ? 'days/1' : `minutes/${candle}`;
+  /** Candles of one stock, both days included: 15 and 30 minutes, days, weeks (from Monday) or months. */
+  stockHistory(key: string, candle: 15 | 30 | 'day' | 'week' | 'month', from: string, to: string): Promise<Bar[]> {
+    const unit = typeof candle === 'number' ? `minutes/${candle}` : `${candle}s/1`;
     return this.candleRows(`${BASE}/historical-candle/${encodeURIComponent(key)}/${unit}/${to}/${from}`, 20_000);
   }
 

@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Param, ParseIntPipe, Put, Query, Req, UseGuards } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import { AuthGuard, type AuthenticatedRequest } from '../../auth/auth.guard';
-import { SaveStockAlertDto, StarStockDto } from './stocks.dto';
+import { ExportStocksDto, SaveStockAlertDto, StarStockDto } from './stocks.dto';
 import { StocksService } from './stocks.service';
 
 /** Nifty 500 watch and Telegram alerts (Ichimoku Cloud). Alerts only: there is no order route. */
@@ -14,6 +14,11 @@ export class StocksController {
   @SkipThrottle()
   overview(@Req() req: AuthenticatedRequest, @Query('timeframe', ParseIntPipe) timeframe: number) {
     return this.stocks.overview(req.user.id, timeframe);
+  }
+
+  @Get('export')
+  export(@Req() req: AuthenticatedRequest, @Query() query: ExportStocksDto) {
+    return this.stocks.export(req.user.id, query);
   }
 
   @Get('chart/:symbol')

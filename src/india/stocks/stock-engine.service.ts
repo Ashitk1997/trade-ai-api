@@ -11,8 +11,8 @@ import type { Bar } from '../strategy/strategy.types';
 import { NIFTY_500, StockInfo } from './nifty500';
 import { stockDigest, StockEvents } from './stock-messages';
 import {
-  DAY_TF, followStock, groupBars, lastClosedStockBar, newStockTrade, priceFactor, runningTrade, splitToday, STOCK_TIMEFRAMES, stockLines, StockTrade,
-  StockView, stockView, tradePercent,
+  DAY_TF, followStock, groupBars, lastClosedStockBar, longBars, MONTH_TF, newStockTrade, periodClose, periodStart, priceFactor, runningTrade, splitToday,
+  STOCK_TIMEFRAMES, stockLines, StockTrade, StockView, stockView, StockYear, stockYear, tradePercent, YEAR_TF,
 } from './stock-rules';
 import {
   Row, StockAlert, StockAlertDocument, StockBoard, StockCandles, StockSignal, StockSignalDocument, StockStars, StockState,
@@ -28,8 +28,14 @@ const LOST_MINUTES = 3;
 const LOAD_FROM = (7 * 60 + 30) * 60;
 const KEEP = { m15: 400, m30: 640, d1: 420 };
 const DAYS = { m15: 27, m30: 80, d1: 580 };
+/** Weeks and months go back this far; they are read again after `LONG_DAYS`, long before the day candles stop covering the rest. */
+const WEEKS_BACK_DAYS = 5 * 365;
+const MONTHS_FROM = '2010-01-01';
+const LONG_DAYS = 28;
 /** Candles announced late are not news any more. */
 const FRESH_S = 15 * 60;
+/** A week or month that ended on a holiday closes on the next trading day. */
+const FRESH_LONG_S = 5 * 86_400;
 const PLAN_CHECK_MS = 60_000;
 
 interface Stock {
@@ -39,6 +45,9 @@ interface Stock {
   m15: Bar[];
   m30: Bar[];
   d1: Bar[];
+  w1: Bar[];
+  mo1: Bar[];
+  longDay: string;
   today: Bar[];
   /** Today's candles are complete up to here (epoch seconds). */
   todayTo: number;
@@ -66,6 +75,8 @@ export class StockEngineService {
   /** No price request before this moment: a holiday, or the last one failed. */
   private quietUntil = 0;
   private readonly done = new Map<number, number>();
+  /** What the page of the years was made from last. */
+  private yearsOf = '';
   /** Wait between history requests, slower while the market is open. Tests set it to 0. */
   gapMs = { closed: 1_000, open: 2_000 };
 
@@ -98,6 +109,7 @@ export class StockEngineService {
       void this.load(now).catch((error) => this.logger.warn(`Stock candles: ${String(error)}`));
       await this.readMinute(now);
       for (const timeframe of STOCK_TIMEFRAMES) await this.closeCandle(timeframe, now);
+      await this.saveYears(now);
     } finally {
       this.running = false;
     }
@@ -117,6 +129,7 @@ export class StockEngineService {
       const today = row.todayTo >= Math.min(now - 120, midnight + SESSION_CLOSE);
       Object.assign(stock, {
         day: row.day, m15: row.m15.map(toBar), m30: row.m30.map(toBar), d1: row.d1.map(toBar),
+        w1: (row.w1 ?? []).map(toBar), mo1: (row.mo1 ?? []).map(toBar), longDay: row.longDay ?? '',
         today: today ? row.today.map(toBar) : [], todayTo: today ? row.todayTo : 0,
       });
     }
@@ -126,7 +139,7 @@ export class StockEngineService {
 
   private setList(list: StockInfo[]): void {
     this.stocks = new Map(list.map(([symbol, isin]) => [symbol, this.stocks.get(symbol) ?? {
-      symbol, key: `NSE_EQ|${isin}`, day: '', m15: [], m30: [], d1: [], today: [], todayTo: 0,
+      symbol, key: `NSE_EQ|${isin}`, day: '', m15: [], m30: [], d1: [], w1: [], mo1: [], longDay: '', today: [], todayTo: 0,
     }]));
   }
 
@@ -159,7 +172,7 @@ export class StockEngineService {
   private waiting(now: number): Stock[] {
     const { day, seconds, weekday } = istClock(now);
     const loadDay = seconds >= LOAD_FROM && weekday !== 0 && weekday !== 6;
-    return [...this.stocks.values()].filter((stock) => !stock.day || (loadDay && stock.day !== day) || this.lacksToday(stock, now));
+    return [...this.stocks.values()].filter((stock) => !stock.day || !stock.longDay || (loadDay && stock.day !== day) || this.lacksToday(stock, now));
   }
 
   /** Only once prices of today have arrived: on a holiday there is nothing to read again. */
@@ -183,6 +196,10 @@ export class StockEngineService {
       for (const [index, stock] of waiting.entries()) {
         try {
           if (stock.day !== day) await this.loadHistory(stock, day, clock);
+          else if (!stock.longDay) {
+            Object.assign(stock, await this.readLong(stock, day, clock));
+            await this.seed(stock, now, true);
+          }
           if (this.lacksToday(stock, now)) {
             const to = Math.min(Math.floor(clock() / 60) * 60, midnight + SESSION_CLOSE);
             const bars = await this.upstox.stockToday(stock.key);
@@ -209,11 +226,21 @@ export class StockEngineService {
 
   private progress(error: string) {
     const all = [...this.stocks.values()];
-    return this.setState({ loaded: all.filter((stock) => stock.day).length, total: all.length, error });
+    return this.setState({ loaded: all.filter((stock) => stock.day && stock.longDay).length, total: all.length, error });
   }
 
   private pause(now: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, isSessionOpen(now) ? this.gapMs.open : this.gapMs.closed));
+  }
+
+  /** Weeks and months up to yesterday, the one still forming included. */
+  private async readLong(stock: Stock, day: string, clock: () => number): Promise<Pick<Stock, 'w1' | 'mo1' | 'longDay'>> {
+    const read = async (candle: 'week' | 'month', from: string) => {
+      const bars = await this.upstox.stockHistory(stock.key, candle, from, shiftDay(day, -1));
+      await this.pause(clock());
+      return bars.map((bar) => ({ ...bar, time: istClock(bar.time).midnight }));
+    };
+    return { w1: await read('week', shiftDay(day, -WEEKS_BACK_DAYS)), mo1: await read('month', MONTHS_FROM), longDay: day };
   }
 
   private async loadHistory(stock: Stock, day: string, clock: () => number): Promise<void> {
@@ -227,7 +254,10 @@ export class StockEngineService {
     const m30 = await read(30, DAYS.m30);
     const m15 = await read(15, DAYS.m15);
     const factor = priceFactor(stock.d1, d1);
+    const long = factor !== 1 || !stock.longDay || stock.longDay <= shiftDay(day, -LONG_DAYS) ? await this.readLong(stock, day, clock) : {};
+    const first = !stock.longDay;
     if (factor !== 1) await this.adjust(stock.symbol, factor);
+    Object.assign(stock, long);
     // Days Upstox does not have yet stay as they were built here.
     const merge = (before: Bar[], after: Bar[], keep: number) => {
       const last = after[after.length - 1]?.time ?? 0;
@@ -239,10 +269,10 @@ export class StockEngineService {
     stock.d1 = merge(stock.d1, d1, KEEP.d1);
     stock.today = stock.today.filter((bar) => istClock(bar.time).day === day);
     stock.day = day;
-    await this.seed(stock);
+    await this.seed(stock, clock(), first);
   }
 
-  /** After a split or bonus the open signals follow the new prices. */
+  /** After a split or bonus the open signals follow the new prices, and so do the weeks and months shown until the next one closes. */
   private async adjust(symbol: string, factor: number): Promise<void> {
     for (const signal of await this.signals.find({ symbol, open: true }).exec()) {
       await this.signals.updateOne({ _id: signal._id }, {
@@ -252,14 +282,23 @@ export class StockEngineService {
         },
       }).exec();
     }
+    const long = { timeframe: { $gt: DAY_TF } };
+    const scale = (fields: string[]) => ({ $mul: Object.fromEntries(fields.map((field) => [`rows.$[row].${field}`, factor])) });
+    await this.boards.updateMany(long, scale(['close', 'conversion', 'base', 'cloudTop', 'cloudBottom']), { arrayFilters: [{ 'row.symbol': symbol }] }).exec();
+    await this.boards.updateMany(long, scale(['signal.entry', 'signal.stopLoss']), {
+      arrayFilters: [{ 'row.symbol': symbol, 'row.signal': { $exists: true } }],
+    }).exec();
   }
 
   /** The first time a stock is read, the signals already running are taken over without an alert. */
-  private async seed(stock: Stock): Promise<void> {
+  private async seed(stock: Stock, now: number, first: boolean): Promise<void> {
     for (const timeframe of STOCK_TIMEFRAMES) {
       if (await this.signals.exists({ symbol: stock.symbol, timeframe }).exec()) continue;
-      const trade = runningTrade(this.barsOf(stock, timeframe, false));
+      const trade = runningTrade(this.finished(stock, timeframe, now));
       if (!trade) continue;
+      // A week or month that ended on a holiday and has not been closed yet: closeCandle announces its signal.
+      const closing = trade.barTime === trade.readTo && trade.barTime > (this.done.get(timeframe) ?? 0);
+      if (timeframe > DAY_TF && !first && closing) continue;
       await this.signals.updateOne(
         { symbol: stock.symbol, timeframe, barTime: trade.barTime }, { $setOnInsert: { ...trade, open: true, seeded: true } }, { upsert: true },
       ).exec();
@@ -267,18 +306,28 @@ export class StockEngineService {
   }
 
   private save(stock: Stock) {
-    const { symbol, day, todayTo } = stock;
+    const { symbol, day, todayTo, longDay } = stock;
     return this.candles.updateOne({ symbol }, {
-      $set: { day, todayTo, m15: stock.m15.map(toRow), m30: stock.m30.map(toRow), d1: stock.d1.map(toRow), today: stock.today.map(toRow) },
+      $set: {
+        day, todayTo, longDay, m15: stock.m15.map(toRow), m30: stock.m30.map(toRow), d1: stock.d1.map(toRow), w1: stock.w1.map(toRow),
+        mo1: stock.mo1.map(toRow), today: stock.today.map(toRow),
+      },
     }, { upsert: true }).exec();
   }
 
   /** Candles of a timeframe, the finished days and (with `today`) those of today. */
   private barsOf(stock: Stock, timeframe: number, today = true): Bar[] {
     if (timeframe === DAY_TF) return stock.d1;
+    if (timeframe > DAY_TF) return longBars(timeframe === MONTH_TF ? stock.mo1 : stock.w1, stock.d1, timeframe);
     const live = today ? stock.today : [];
     if (timeframe === 15) return [...stock.m15, ...live];
     return groupBars([...stock.m30, ...groupBars(live, 30)], timeframe);
+  }
+
+  /** The candles before today; of weeks and months those before the current one. */
+  private finished(stock: Stock, timeframe: number, now: number): Bar[] {
+    const bars = this.barsOf(stock, timeframe, false);
+    return timeframe > DAY_TF ? bars.filter((bar) => bar.time < periodStart(now, timeframe)) : bars;
   }
 
   /** The minute that just ended, of all stocks in one request. */
@@ -344,15 +393,17 @@ export class StockEngineService {
     const { midnight } = istClock(now);
     if (!this.done.has(timeframe)) await this.firstBoard(timeframe, now);
     if (due === null || due <= (this.done.get(timeframe) ?? 0) || this.minuteAt < midnight) return;
-    const end = timeframe === DAY_TF ? midnight + SESSION_CLOSE : Math.min(due + timeframe * 60, midnight + SESSION_CLOSE);
+    const long = timeframe > DAY_TF;
+    const end = long ? periodClose(due, timeframe) : timeframe === DAY_TF ? midnight + SESSION_CLOSE : Math.min(due + timeframe * 60, midnight + SESSION_CLOSE);
     const list = [...this.stocks.values()];
-    // The last minute of the candle must have been read.
-    if (this.minuteAt < end) return;
+    // The last minute of the candle must have been read; for a week or month that ends today, the day candle.
+    if (long ? end > midnight && this.done.get(DAY_TF) !== midnight : this.minuteAt < end) return;
     // After a start, wait until most stocks have their candles again.
-    const complete = list.filter((stock) => stock.day && (timeframe === DAY_TF || stock.todayTo >= end)).length;
+    const { day } = istClock(now);
+    const complete = list.filter((stock) => (long ? stock.day === day && stock.longDay : stock.day && (timeframe === DAY_TF || stock.todayTo >= end))).length;
     if (complete < list.length * 0.98 && (this.loading || now - end < FRESH_S || complete < list.length / 2)) return;
     if (timeframe === DAY_TF && (now < this.quietUntil || !(await this.readDay(list, midnight, now)))) return;
-    const events = await this.evaluate(timeframe, due, now, now - end < FRESH_S || timeframe === DAY_TF);
+    const events = await this.evaluate(timeframe, due, now, now - end < (long ? FRESH_LONG_S : FRESH_S) || timeframe === DAY_TF);
     this.done.set(timeframe, due);
     if (timeframe === 15 || timeframe === DAY_TF) {
       await this.candles.bulkWrite(list.map((stock) => ({
@@ -386,10 +437,24 @@ export class StockEngineService {
   private async firstBoard(timeframe: number, now: number): Promise<void> {
     const list = [...this.stocks.values()];
     if (this.loading || !list.some((stock) => stock.d1.length)) return;
-    const last = Math.max(0, ...list.map((stock) => this.barsOf(stock, timeframe, false).at(-1)?.time ?? 0));
+    const last = Math.max(0, ...list.map((stock) => this.finished(stock, timeframe, now).at(-1)?.time ?? 0));
     if (!last) return;
     await this.evaluate(timeframe, last, now, false);
     this.done.set(timeframe, last);
+  }
+
+  /** The page of the years: once the history of the day is read, and again with today's day candle. */
+  private async saveYears(now: number): Promise<void> {
+    const list = [...this.stocks.values()].filter((stock) => stock.d1.length && stock.longDay);
+    const { day, midnight } = istClock(now);
+    const key = `${day} ${list.filter((stock) => stock.day === day).length} ${list.length} ${this.done.get(DAY_TF) ?? 0}`;
+    if (this.loading || !list.length || key === this.yearsOf) return;
+    this.yearsOf = key;
+    const years = list.filter((stock) => !splitToday(stock.d1, midnight))
+      .map((stock) => stockYear(stock.symbol, this.barsOf(stock, MONTH_TF), stock.d1, now))
+      .filter((row): row is StockYear => row !== null);
+    const barTime = Math.max(...list.map((stock) => stock.d1[stock.d1.length - 1].time));
+    await this.boards.updateOne({ timeframe: YEAR_TF }, { $set: { barTime, updatedAt: now, rows: [], years } }, { upsert: true }).exec();
   }
 
   /** Follows the open signals, finds new ones (`fresh`), and saves the board of the timeframe. */
@@ -403,7 +468,7 @@ export class StockEngineService {
       if ((count += 1) % 40 === 0) await breathe(); // the paper trades run in this process too
       const bars = this.barsOf(stock, timeframe).filter((bar) => bar.time <= due);
       // Split or bonus today: the older prices are adjusted by tomorrow, until then the candles do not fit together.
-      if (!bars.length || splitToday(bars, midnight)) continue;
+      if (!bars.length || splitToday(timeframe > DAY_TF ? stock.d1 : bars, midnight)) continue;
       const lines = stockLines(bars);
       const signal = open.get(stock.symbol);
       let current: StockTrade | null = null;

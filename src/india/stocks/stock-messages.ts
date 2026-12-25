@@ -1,6 +1,6 @@
 import { ALERT_DISCLAIMER, escapeHtml } from '../alerts/alert-messages';
 import { PART_LABEL } from '../engine/part-exits';
-import { DAY_TF, tradePercent } from './stock-rules';
+import { DAY_TF, MONTH_TF, tradePercent, WEEK_TF, YEAR_TF } from './stock-rules';
 import type { StockSignal } from './stock.schemas';
 
 /** What happened on one candle, for all stocks. */
@@ -16,7 +16,8 @@ const LINE = '━━━━━━━━━━━━━━━━━━━━';
 const LIMIT = 3_300;
 const rs = (value: number) => `₹${value.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 const pct = (value: number) => `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(value).toFixed(1)}%`;
-export const timeframeName = (timeframe: number) => (timeframe === DAY_TF ? '1D' : timeframe === 60 ? '1h' : `${timeframe}m`);
+const NAMES: Record<number, string> = { 60: '1h', [DAY_TF]: '1D', [WEEK_TF]: '1W', [MONTH_TF]: '1M', [YEAR_TF]: '1Y' };
+export const timeframeName = (timeframe: number) => NAMES[timeframe] ?? `${timeframe}m`;
 
 const clock = (time: number) => new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true,

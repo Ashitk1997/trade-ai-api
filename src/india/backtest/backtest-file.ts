@@ -74,7 +74,7 @@ export const istDay = (seconds: number) => new Date((seconds + 19_800) * 1000).t
 
 // ── CSV ───────────────────────────────────────────────────────────────────────────────────────
 
-const csvCell = (value: unknown) => {
+export const csvCell = (value: unknown) => {
   const text = value === undefined || value === null ? '' : String(value);
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 };

@@ -10,7 +10,7 @@ import type { Bar } from '../strategy/strategy.types';
 import { scanIchimoku } from '../../strategies/ichimoku-cloud.strategy';
 import type { StockInfo } from './nifty500';
 import { StockEngineService } from './stock-engine.service';
-import { groupBars } from './stock-rules';
+import { groupBars, longBars, MONTH_TF, WEEK_TF, YEAR_TF } from './stock-rules';
 import { STOCK_MODELS, StockAlert, StockBoard, StockCandles, StockSignal, StockStars, StockState } from './stock.schemas';
 import { StocksService } from './stocks.service';
 import { ist, walk } from './stocks.test-data';
@@ -31,7 +31,7 @@ describe('Nifty 500 engine', () => {
   const LIST: StockInfo[] = [['UP', 'INE000000001', 'Up Ltd', 'Test'], ['FLAT', 'INE000000002', 'Flat Ltd', 'Test']];
   const key = (symbol: string) => `NSE_EQ|${LIST.find(([one]) => one === symbol)![1]}`;
   const sent: Array<{ chat: string; text: string }> = [];
-  const market = { allowed: true as boolean | null, minutes: new Map<string, Bar[]>(), days: new Map<string, Bar>(), holiday: false };
+  const market = { allowed: true as boolean | null, minutes: new Map<string, Bar[]>(), days: new Map<string, Bar>(), holiday: false, history: null as Bar[] | null };
   let clock = 0;
 
   /** Trading days up to 15 December. */
@@ -70,10 +70,24 @@ describe('Nifty 500 engine', () => {
     }
     throw new Error('no such days');
   })();
+  /** Day candles of UP up to Friday the 18th whose week is a new BUY, with and without that Friday. */
+  const upWeeks = (() => {
+    const times = [...days(700), ...['2026-12-16', '2026-12-17', '2026-12-18'].map((day) => ist('00:00', day))];
+    const buys = (bars: Bar[]) => scanIchimoku(longBars([], bars, WEEK_TF), {}).trades
+      .some((trade) => trade.time === ist('00:00', '2026-12-14') && trade.side === 'BUY');
+    for (let seed = 1; seed < 5_000; seed += 1) {
+      const bars = walk(times.length, seed, (i) => times[i]);
+      if (buys(bars) && buys(bars.slice(0, -1))) return bars;
+    }
+    throw new Error('no such weeks');
+  })();
+  const flatMinutes = (day: string) => new Map(LIST.map(([symbol]) => [key(symbol), minutesOf(session(ist('00:00', day), 15).map(flat))]));
   const upstox = {
     configured: () => true,
-    stockHistory: jest.fn(async (stock: string, candle: 15 | 30 | 'day') => {
+    stockHistory: jest.fn(async (stock: string, candle: 15 | 30 | 'day' | 'week' | 'month') => {
       const symbol = LIST.find((row) => key(row[0]) === stock)![0];
+      if (candle === 'week' || candle === 'month') return symbol === 'UP' && market.history ? longBars([], market.history, candle === 'week' ? WEEK_TF : MONTH_TF) : [];
+      if (candle === 'day' && symbol === 'UP' && market.history) return market.history;
       if (candle === 'day') return symbol === 'UP' ? upDays.slice(0, -1) : days(200).map(flat);
       if (symbol === 'UP' && candle === 15) return up15.filter((bar) => bar.time < TODAY);
       return days(30).flatMap((day) => session(day, candle)).map(flat);
@@ -160,7 +174,7 @@ describe('Nifty 500 engine', () => {
     await state.create({ key: 'state', list: LIST, listAt: ist('08:00') });
     await channels.create({ ownerId: 'u1', telegramChatId: '-100' });
     sent.length = 0;
-    Object.assign(market, { allowed: true, holiday: false, days: new Map(), minutes: new Map() });
+    Object.assign(market, { allowed: true, holiday: false, days: new Map(), minutes: new Map(), history: null });
     jest.clearAllMocks();
     engine = newEngine();
     await engine.prepare();
@@ -169,9 +183,9 @@ describe('Nifty 500 engine', () => {
   it('reads the history once a day, builds candles from one request a minute, and alerts each signal once', async () => {
     today();
     await tick('08:00');
-    expect(upstox.stockHistory).toHaveBeenCalledTimes(6);
+    expect(upstox.stockHistory).toHaveBeenCalledTimes(10);
     await tick('08:01');
-    expect(upstox.stockHistory).toHaveBeenCalledTimes(6);
+    expect(upstox.stockHistory).toHaveBeenCalledTimes(10);
     await service.saveAlert('u1', { timeframe: 15, enabled: true });
     await run('09:16', '15:31');
     expect(upstox.stockMinutes).toHaveBeenCalledTimes(375);
@@ -224,7 +238,7 @@ describe('Nifty 500 engine', () => {
     await tick('12:20:05');
     await tick('12:20:10');
     expect(upstox.stockToday).toHaveBeenCalledTimes(2);
-    expect(upstox.stockHistory).toHaveBeenCalledTimes(6);
+    expect(upstox.stockHistory).toHaveBeenCalledTimes(10);
     await run('12:21', '15:31');
     expect(upstox.stockToday).toHaveBeenCalledTimes(2);
     const saved = (await candles.findOne({ symbol: 'UP' }).lean())!;
@@ -244,6 +258,71 @@ describe('Nifty 500 engine', () => {
     expect(found).toMatchObject([{ symbol: 'UP', side: 'BUY', entry: upDays.at(-1)!.close, seeded: false }]);
     expect(sent.filter(({ text }) => text.includes('1D') && text.includes('NEW BUY'))).toHaveLength(1);
     expect((await service.overview('u1', 15)).stocks.every((row) => row.view)).toBe(true);
+  });
+
+  it('closes the week on Friday after the day candle, once', async () => {
+    const friday = '2026-12-18';
+    market.history = upWeeks.slice(0, -1);
+    market.minutes = flatMinutes(friday);
+    market.days.set(key('UP'), upWeeks.at(-1)!);
+    market.days.set(key('FLAT'), { time: ist('00:00', friday), open: 100, high: 101, low: 99, close: 100 });
+    await service.saveAlert('u1', { timeframe: WEEK_TF, enabled: true });
+    for (const time of ['19:00', '19:01', '19:02', '19:03']) await tick(time, friday);
+    expect(await signals.find({ timeframe: WEEK_TF, barTime: ist('00:00', '2026-12-14') }).lean())
+      .toMatchObject([{ symbol: 'UP', side: 'BUY', entry: upWeeks.at(-1)!.close, seeded: false }]);
+    expect(sent.filter(({ text }) => text.includes('1W') && text.includes('NEW BUY'))).toHaveLength(1);
+    const page = await service.overview('u1', WEEK_TF);
+    expect(page.barTime).toBe(ist('00:00', '2026-12-14'));
+    expect(page.stocks.every((row) => row.view)).toBe(false); // FLAT has only 40 weeks
+    expect(page.stocks.find((row) => row.symbol === 'UP')).toMatchObject({ view: { signal: { side: 'BUY' } } });
+    const chart = await service.chart('u1', 'UP', WEEK_TF);
+    expect(chart.candles.at(-1)).toMatchObject({ time: ist('00:00', '2026-12-14'), close: upWeeks.at(-1)!.close });
+    // December goes on: no month has closed yet.
+    expect((await service.overview('u1', MONTH_TF)).barTime).toBe(ist('00:00', '2026-11-01'));
+  });
+
+  it('closes a week that ended on a holiday on Monday', async () => {
+    market.history = upWeeks.slice(0, -1);
+    await service.saveAlert('u1', { timeframe: WEEK_TF, enabled: true });
+    await tick('08:00', '2026-12-17');
+    await tick('08:00:01', '2026-12-17'); // the page is made once the history is read
+    expect((await service.overview('u1', WEEK_TF)).barTime).toBe(ist('00:00', '2026-12-07'));
+    await tick('08:00', '2026-12-21');
+    expect(sent).toHaveLength(0);
+    market.minutes = flatMinutes('2026-12-21');
+    await tick('09:16:05', '2026-12-21');
+    await tick('09:17:05', '2026-12-21');
+    expect(sent.filter(({ text }) => text.includes('1W') && text.includes('NEW BUY'))).toHaveLength(1);
+    expect(await signals.findOne({ timeframe: WEEK_TF, open: true }).lean()).toMatchObject({ entry: upWeeks.at(-2)!.close, seeded: false });
+  });
+
+  it('after a split shows weeks, months and open signals at the new prices', async () => {
+    market.history = upWeeks;
+    await tick('08:00', '2026-12-21');
+    market.minutes = flatMinutes('2026-12-21');
+    await tick('09:16:05', '2026-12-21');
+    const before = (await service.overview('u1', WEEK_TF)).stocks[0].view!;
+    market.history = upWeeks.map((bar) => ({ ...bar, open: bar.open / 2, high: bar.high / 2, low: bar.low / 2, close: bar.close / 2 }));
+    await tick('08:00', '2026-12-22');
+    const after = (await service.overview('u1', WEEK_TF)).stocks[0].view!;
+    expect(after.close).toBeCloseTo(before.close / 2);
+    expect(after.cloudTop).toBeCloseTo(before.cloudTop / 2);
+    expect(after.signal!.entry).toBeCloseTo(before.signal!.entry / 2);
+    expect(await signals.findOne({ timeframe: WEEK_TF, open: true }).lean()).toMatchObject({ entry: before.signal!.entry / 2 });
+  });
+
+  it('shows the results of the years at the last price', async () => {
+    market.history = upWeeks;
+    await tick('08:00', '2026-12-21');
+    await tick('08:00:01', '2026-12-21');
+    const page = await service.overview('u1', YEAR_TF);
+    const year = page.stocks[0].year!;
+    const base = upWeeks.filter((bar) => bar.time < ist('00:00', '2026-01-01')).at(-1)!.close;
+    expect(year.change).toBeCloseTo((upWeeks.at(-1)!.close / base - 1) * 100, 1);
+    expect(page.alerts.map((row) => row.timeframe)).not.toContain(YEAR_TF);
+    const file = await service.export('u1', { timeframe: String(YEAR_TF), format: 'csv', list: 'watch', sort: 'up' });
+    expect(file).toMatchObject({ trades: 2, filename: expect.stringContaining('nifty500-years-all') });
+    await expect(service.chart('u1', 'UP', YEAR_TF)).rejects.toThrow('1M');
   });
 
   it('is quiet on a holiday but still shows the last day', async () => {
@@ -266,11 +345,16 @@ describe('Nifty 500 engine', () => {
     await alerts.create({ ownerId: 'u2', timeframe: 30, enabled: true, since: 0, telegramChatId: '-200' });
     await run('09:16', '12:01');
     expect(sent.filter((one) => one.chat === '-100')).toHaveLength(0);
+    const file = await service.export('u1', { timeframe: '15', format: 'csv', list: 'watch', filter: 'star' });
+    expect(file).toMatchObject({ mimeType: 'text/csv', trades: 1 });
+    expect(Buffer.from(file.data, 'base64').toString('utf8')).toContain('FLAT,Flat Ltd,Test,15m,');
+    await expect(service.export('u1', { timeframe: '15', format: 'csv', list: 'watch', search: 'nothing' })).rejects.toThrow('No stock matches');
     market.allowed = false;
     await run('12:02', '15:31');
     const page = await service.overview('u2', 15);
     expect(page).toMatchObject({ planAllowed: false, stocks: [], signals: [] });
     await expect(service.saveAlert('u2', { timeframe: 15, enabled: true })).rejects.toThrow('plan');
+    await expect(service.export('u2', { timeframe: '15', format: 'csv', list: 'watch' })).rejects.toThrow('plan');
     await expect(service.star('u1', { symbol: 'NOPE', starred: true })).rejects.toThrow('Nifty 500');
   });
 });

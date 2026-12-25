@@ -8,9 +8,11 @@ import { UpstoxIndex } from '../backtest/upstox-index';
 import { INDIA_CONNECTION } from '../india-database.module';
 import type { Bar } from '../strategy/strategy.types';
 import { NIFTY_500 } from './nifty500';
-import { DAY_TF, groupBars, STOCK_TIMEFRAMES, stockLines } from './stock-rules';
+import { pickStocks, pickYears, signalsTable, stockFile, watchTable, yearsTable } from './stock-export';
+import { timeframeName } from './stock-messages';
+import { DAY_TF, groupBars, isSplit, longBars, MONTH_TF, PAGE_TIMEFRAMES, STOCK_TIMEFRAMES, stockLines, YEAR_TF, type StockYear } from './stock-rules';
 import { Row, StockAlert, StockBoard, StockCandles, StockSignal, StockStars, StockState } from './stock.schemas';
-import { SaveStockAlertDto, StarStockDto } from './stocks.dto';
+import { ExportStocksDto, SaveStockAlertDto, StarStockDto } from './stocks.dto';
 
 const CHART_BARS = 120;
 const RECENT_SIGNALS = 60;
@@ -33,7 +35,7 @@ export class StocksService {
 
   /** Without the plan the page says what it is, without stocks or signals. */
   async overview(ownerId: string, timeframe: number) {
-    assertTimeframe(timeframe);
+    assertTimeframe(timeframe, PAGE_TIMEFRAMES);
     const planAllowed = (await this.access.check(ownerId)) !== false;
     const [state, board, alerts, stars, channel, recent] = await Promise.all([
       this.state.findOne({ key: 'state' }).lean().exec(),
@@ -45,10 +47,11 @@ export class StocksService {
     ]);
     const list = state?.list?.length ? state.list : NIFTY_500;
     const views = new Map((board?.rows ?? []).map((row) => [row.symbol, row]));
+    const years = new Map((board?.years ?? []).map((row) => [row.symbol, row]));
     const prices = new Map((state?.prices ?? []).map(([symbol, price, previous]) => [symbol, { price, previous }]));
     return {
       planAllowed, upstoxConfigured: this.upstox.configured(), telegramConfigured: this.sender.configured(),
-      timeframes: [...STOCK_TIMEFRAMES], timeframe,
+      timeframes: [...PAGE_TIMEFRAMES], timeframe,
       barTime: board?.barTime ?? 0, updatedAt: board?.updatedAt ?? 0, pricesAt: state?.pricesAt ?? 0,
       loading: { loaded: state?.loaded ?? 0, total: state?.total || list.length, error: state?.error ?? '' },
       defaultChatId: channel?.telegramChatId ?? '',
@@ -62,16 +65,34 @@ export class StocksService {
       }),
       stocks: planAllowed ? list.map(([symbol, , name, industry]) => {
         const quote = prices.get(symbol);
+        const year = years.get(symbol);
+        const price = quote?.price ?? views.get(symbol)?.close ?? year?.close;
         return {
-          symbol, name, industry, price: quote?.price ?? views.get(symbol)?.close,
+          symbol, name, industry, price,
           ...(quote?.previous ? { changePercent: Math.round((quote.price / quote.previous - 1) * 10_000) / 100 } : {}),
           view: views.get(symbol) ?? null,
+          // On the day of a split the older prices do not fit until they are read again.
+          ...(year && price !== undefined && !(quote?.previous && isSplit(quote.price / quote.previous)) ? { year: yearNow(year, price) } : {}),
         };
       }) : [],
       signals: recent.map(({ symbol, side, barTime, entry, stopLoss, parts, exitReason, exitPrice, exitTime, percent, open, seeded }) => ({
         symbol, side, barTime, entry, stopLoss, parts, exitReason, exitPrice, exitTime, percent, open, seeded,
       })),
     };
+  }
+
+  /** What the page lists, with the same filters, as a PDF or CSV. */
+  async export(ownerId: string, { format, list, filter = 'all', search, industry, sort, ...query }: ExportStocksDto) {
+    await this.access.assertAllowed(ownerId);
+    const timeframe = Number(query.timeframe);
+    const { stocks, signals, stars, barTime } = await this.overview(ownerId, timeframe);
+    const years = timeframe === YEAR_TF;
+    const now = Math.floor(Date.now() / 1000);
+    const table = list === 'signals' ? signalsTable(signals, { timeframe, now })
+      : years ? yearsTable(pickYears(stocks, filter, stars, search, industry, sort), { barTime, filter, search, industry, now })
+        : watchTable(pickStocks(stocks, filter, stars, search, industry), { timeframe, barTime, filter, search, industry, now });
+    if (!table.rows.length) throw new BadRequestException(list === 'signals' ? 'There is no signal to download yet.' : 'No stock matches these filters.');
+    return stockFile(table, format, now);
   }
 
   /** The newest candles with the cloud, and the signals on them. */
@@ -87,7 +108,8 @@ export class StocksService {
     const join = (before: Bar[], today: Bar[]) => [...before.filter((bar) => !today.length || bar.time < today[0].time), ...today];
     const today = read(row.today);
     const bars = timeframe === DAY_TF ? read(row.d1)
-      : timeframe === 15 ? join(read(row.m15), today) : groupBars(join(read(row.m30), groupBars(today, 30)), timeframe);
+      : timeframe > DAY_TF ? longBars(read((timeframe === MONTH_TF ? row.mo1 : row.w1) ?? []), read(row.d1), timeframe)
+        : timeframe === 15 ? join(read(row.m15), today) : groupBars(join(read(row.m30), groupBars(today, 30)), timeframe);
     const lines = stockLines(bars);
     const from = Math.max(0, bars.length - CHART_BARS);
     const value = (one: number) => (Number.isFinite(one) ? Math.round(one * 100) / 100 : null);
@@ -129,6 +151,14 @@ export class StocksService {
   }
 }
 
-function assertTimeframe(timeframe: number): void {
-  if (!(STOCK_TIMEFRAMES as readonly number[]).includes(timeframe)) throw new BadRequestException('Pick 15m, 30m, 1h or 1D.');
+/** The results of the years at the price of now. */
+function yearNow({ base, years, high, low }: StockYear, price: number) {
+  const top = Math.max(high, price);
+  const bottom = Math.min(low, price);
+  const percent = (from: number) => Math.round((price / from - 1) * 10_000) / 100;
+  return { ...(base ? { change: percent(base) } : {}), years, high: top, low: bottom, fromHigh: percent(top), fromLow: percent(bottom) };
+}
+
+function assertTimeframe(timeframe: number, allowed: readonly number[] = STOCK_TIMEFRAMES): void {
+  if (!allowed.includes(timeframe)) throw new BadRequestException(`Pick ${allowed.map(timeframeName).join(', ')}.`);
 }
