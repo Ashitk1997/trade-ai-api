@@ -31,6 +31,7 @@ export const STRATEGY_IDS = [
   'PDH_PDL_FVG_FIB',
   'PDH_PDL_BREAKOUT_FVG',
   'PDH_PDL_MID_SWEEP',
+  'ICHIMOKU_CLOUD',
 ] as const;
 
 export type StrategyId = (typeof STRATEGY_IDS)[number];
@@ -202,6 +203,20 @@ export interface StrategyParams {
   exitTarget?: number;
   /** PDH/PDL sweep: move SL to entry after a close N×risk in profit (0 = off). */
   breakEvenAtR?: number;
+  /** ICHIMOKU_CLOUD: line periods, stop limit in ATR and the consolidation filter. */
+  conversionPeriod?: number;
+  basePeriod?: number;
+  spanBPeriod?: number;
+  displacement?: number;
+  maxStopAtr?: number;
+  rangeFilter?: number;
+  /** 1 = the lagging line (Chikou) must be clear of the candles around it and of the cloud. */
+  strictLagging?: number;
+  /** ICHIMOKU_CLOUD: 0 = both sides, 1 = BUY only, 2 = SELL only. */
+  tradeSide?: number;
+  minCloudAtr?: number;
+  minBaseMoveAtr?: number;
+  maxCrosses?: number;
   showPdRange?: number;
   rangeHistoryDays?: number;
   showBullishFvg?: number;
@@ -220,6 +235,8 @@ export interface StrategyDefinition {
   defaults: StrategyParams;
   /** Classic lab/backtest/auto-trade vs independent candlestick engine */
   engine?: StrategyCatalogEngine;
+  /** Not in the Forex Strategies alerts. */
+  noAlerts?: boolean;
 }
 
 export interface BacktestTrade {

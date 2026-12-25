@@ -10,8 +10,8 @@ export const ENGINE_SYMBOL = 'XAUUSD';
 export const ENGINE_DAYS = 91;
 /** Raise when the calculation changes, so the stored results are rebuilt. */
 export const ENGINE_VERSION = 1;
-/** Shown on the dashboard only: a demo strategy not yet approved, and the challenge, whose lot size changes each day. */
-export const DASHBOARD_ONLY: ReadonlySet<string> = new Set(['PDH_PDL_BREAKOUT_FVG', 'SMC_GOLD_CHALLENGE']);
+/** Shown on the dashboard only: strategies not yet approved, and the challenge, whose lot size changes each day. */
+export const DASHBOARD_ONLY: ReadonlySet<string> = new Set(['PDH_PDL_BREAKOUT_FVG', 'SMC_GOLD_CHALLENGE', 'ICHIMOKU_CLOUD']);
 
 export const ENGINE_STRATEGY_IDS: readonly StrategyId[] = VISIBLE_STRATEGY_IDS;
 

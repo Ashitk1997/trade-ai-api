@@ -9,7 +9,7 @@ import { FILE_FORMATS, type FileFormat } from './backtest-file';
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /** India Fusion AI has its own backtest (india/fusion/backtests), so only the other strategies are here. */
-export class BacktestStrategyDto extends PickType(CreateDeploymentDto, ['strategyId', 'timeframe', 'slBufferPoints', 'trailStartR', 'trailDistanceR', 'trailRemoveTarget'] as const) {
+export class BacktestStrategyDto extends PickType(CreateDeploymentDto, ['strategyId', 'timeframe', 'slBufferPoints', 'trailStartR', 'trailDistanceR', 'trailRemoveTarget', 'rangeFilter', 'strictLagging', 'tradeSide', 'maxTradesPerDay'] as const) {
   @IsIn(STRATEGIES.map((strategy) => strategy.id), { message: 'India Fusion AI has its own backtest on the Fusion AI page.' })
   override strategyId!: string;
 }

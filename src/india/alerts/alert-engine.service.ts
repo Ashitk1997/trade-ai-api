@@ -6,6 +6,7 @@ import { BrokerRegistry } from '../broker/broker.registry';
 import { OptionContract, Underlying } from '../broker/broker.types';
 import { upstoxOptionKey } from '../broker/upstox-priced';
 import { decideExit, decideWaiting, firstTargetReached } from '../engine/rules';
+import { PARTS, readPartExits } from '../engine/part-exits';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../market/session';
 import { findStrategy } from '../strategy/strategy.registry';
@@ -63,6 +64,7 @@ export class AlertEngineService {
   private async follow(now: number): Promise<void> {
     const active = await this.signals.find({ status: { $in: ['WAITING', 'OPEN'] } }).exec();
     if (!active.length) return;
+    await this.readParts(active, now);
     const keyOf = (signal: AlertSignal) => this.upstox.indexKey(signal.underlying as Underlying);
     // Open options are priced in the same call: their high for the report, and the free group's steps.
     const optionKeys = active.filter((signal) => signal.status === 'OPEN' && signal.optionKey).map((signal) => signal.optionKey!);
@@ -77,6 +79,33 @@ export class AlertEngineService {
       const spot = prices.get(keyOf(signal));
       if (signal.status === 'WAITING') await this.followWaiting(signal, spot, now);
       else await this.followOpen(signal, spot, now, signal.optionKey ? prices.get(signal.optionKey) : undefined);
+    }
+  }
+
+  /** Signals of strategies with their own exits: as EngineService.readParts, with a message instead of a sale. */
+  private async readParts(active: AlertSignalDocument[], now: number): Promise<void> {
+    for (const signal of active) {
+      const strategy = findStrategy(signal.strategyId);
+      if (signal.status !== 'OPEN' || !strategy?.partExits || signal.partExit) continue;
+      const due = lastClosedBarStart(now - CANDLE_DELAY, signal.timeframe);
+      if (due === null || due <= (signal.partsReadTo ?? signal.barTime)) continue;
+      const key = `parts:${signal.underlying}:${signal.timeframe}`;
+      if (now < (this.candleRetryAt.get(key) ?? 0)) continue;
+      try {
+        const candles = await this.upstox.liveCandles(
+          signal.underlying as Underlying, signal.timeframe as Timeframe, now, strategy.lookbackDays,
+        );
+        const state = readPartExits(strategy, signal, candles, due);
+        if (!state) {
+          this.candleRetryAt.set(key, now + 5);
+          continue;
+        }
+        await this.signals.updateOne({ _id: signal._id, status: 'OPEN' }, { $set: state }).exec();
+        signal.set(state);
+      } catch (error) {
+        this.candleRetryAt.set(key, now + 30);
+        this.logger.warn(`No candles for the exits of ${signal.underlying}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
 
@@ -115,6 +144,18 @@ export class AlertEngineService {
     const reason = decideExit(signal, spot, now);
     if (!reason) {
       if (optionLtp !== undefined && followsFree(signal)) await this.followFree(signal, optionLtp);
+      const marked = signal.partMarks?.length ?? 0;
+      if (spot !== undefined && (signal.partsDue?.length ?? 0) > marked) {
+        const fresh = signal.partsDue!.slice(marked).map((part) => ({
+          part, spot, ...(optionLtp === undefined ? {} : { premium: optionLtp }),
+        }));
+        const done = await this.signals.findOneAndUpdate(
+          { ...open, ...(marked ? { partMarks: { $size: marked } } : { partMarks: { $exists: false } }) },
+          { $set: { partMarks: [...(signal.partMarks ?? []), ...fresh] } }, { returnDocument: 'after' },
+        ).exec();
+        if (done) await this.notify(done, alertText.parts(done, fresh.length));
+        return;
+      }
       if (messageTargetReached(signal, spot)) {
         const done = await this.signals.findOneAndUpdate(
           { ...open, alertTarget1Done: false }, { $set: { alertTarget1Done: true } }, { returnDocument: 'after' },
@@ -170,7 +211,8 @@ export class AlertEngineService {
    */
   private async followFree(signal: AlertSignalDocument, ltp: number): Promise<void> {
     const entry = Math.round(signal.premiumEntry!);
-    const target = Math.round(signal.premiumTarget!);
+    // Without a target the steps simply go on.
+    const target = signal.premiumTarget === undefined ? Infinity : Math.round(signal.premiumTarget);
     const reached = Math.floor((ltp - entry) / FREE_STEP);
     if (reached < 1 || reached <= signal.freeStep) {
       if (ltp < target || signal.freeMessageId === undefined) return;
@@ -260,7 +302,8 @@ export class AlertEngineService {
     for (const row of rows) {
       const due = lastClosedBarStart(now - CANDLE_DELAY, row.timeframe);
       if (due === null || due <= row.lastBarTime) continue;
-      const key = `${row.underlying}:${row.timeframe}`;
+      const days = findStrategy(row.strategyId)?.lookbackDays;
+      const key = `${row.underlying}:${row.timeframe}:${days ?? ''}`;
       if (now < (this.candleRetryAt.get(key) ?? 0)) continue;
       const allowed = await this.access.check(row.ownerId, PLAN_CHECK_MS);
       if (allowed === null) continue;
@@ -272,7 +315,7 @@ export class AlertEngineService {
       }
       if (!fetched.has(key)) {
         try {
-          fetched.set(key, await this.upstox.liveCandles(row.underlying as Underlying, row.timeframe as Timeframe, now));
+          fetched.set(key, await this.upstox.liveCandles(row.underlying as Underlying, row.timeframe as Timeframe, now, days));
         } catch (error) {
           this.candleRetryAt.set(key, now + 30);
           const message = error instanceof Error ? error.message : String(error);
@@ -323,10 +366,13 @@ export class AlertEngineService {
           ownerId: row.ownerId, strategyId: row.strategyId, underlying: row.underlying, timeframe: row.timeframe,
           side: setup.side, tradingDay: istClock(now).day, status: 'WAITING', entryType: setup.entryType ?? 'STOP',
           spotEntry: setup.entry, spotStop: setup.stopLoss,
-          ...(setup.target1 === undefined
-            ? { alertTarget1: messageTarget1(setup.entry, setup.stopLoss, setup.target) }
-            : { spotTarget1: setup.target1 }),
-          spotTarget: setup.target, target1Done: false, exitRequested: false, lots: row.lots ?? 1,
+          ...(setup.target === undefined ? {} : {
+            spotTarget: setup.target,
+            ...(setup.target1 === undefined
+              ? { alertTarget1: messageTarget1(setup.entry, setup.stopLoss, setup.target) }
+              : { spotTarget1: setup.target1 }),
+          }),
+          target1Done: false, exitRequested: false, lots: row.lots ?? 1,
         },
       }, { upsert: true }).exec();
       if (result.upsertedCount) {
@@ -373,7 +419,7 @@ export function messageTarget1(entry: number, stop: number, target: number): num
 /** An open signal whose free group still waits for the entry, a rise or the target. */
 function followsFree(signal: AlertSignal): boolean {
   return signal.status === 'OPEN' && Boolean(signal.freeChatId) && !signal.freeDone && Boolean(signal.optionKey)
-    && signal.premiumEntry !== undefined && signal.premiumTarget !== undefined;
+    && signal.premiumEntry !== undefined && (signal.premiumTarget !== undefined || signal.spotTarget === undefined);
 }
 
 /** The message-only TP1 was reached now (and not before). */
@@ -386,6 +432,8 @@ function messageTargetReached(signal: AlertSignal, spot: number | undefined): bo
 export function points(signal: AlertSignal, exitSpot: number): number {
   const sign = signal.side === 'BUY' ? 1 : -1;
   const from = signal.spotAtEntry ?? signal.spotEntry;
-  const out = signal.target1Done && signal.spotTarget1 !== undefined ? (signal.spotTarget1 + exitSpot) / 2 : exitSpot;
+  const marks = signal.partMarks ?? [];
+  const out = marks.length ? (marks.reduce((sum, mark) => sum + mark.spot, 0) + exitSpot * (PARTS - marks.length)) / PARTS
+    : signal.target1Done && signal.spotTarget1 !== undefined ? (signal.spotTarget1 + exitSpot) / 2 : exitSpot;
   return Math.round((out - from) * sign * 100) / 100;
 }

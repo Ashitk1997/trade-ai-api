@@ -11,7 +11,10 @@ export interface BacktestTrade {
   spotEntry: number;
   spotStop: number;
   spotTarget1?: number;
-  spotTarget: number;
+  /** Missing for a strategy with its own exits. */
+  spotTarget?: number;
+  /** Such a strategy's exits in order: one third each. */
+  parts?: Array<{ at: number; spot: number; reason: string; price?: number }>;
   spotAtEntry: number;
   /** High and low of the trading day before. For information only. */
   previousHigh?: number;

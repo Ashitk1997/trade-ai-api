@@ -323,7 +323,7 @@ export class FusionService {
             );
             Object.assign(plan, {
               premiumEntry: round1(premiums.entry), premiumStop: round1(premiums.stop),
-              premiumTarget1: round1(premiums.target1), premiumTarget2: round1(premiums.target),
+              premiumTarget1: round1(premiums.target1!), premiumTarget2: round1(premiums.target!),
             });
           } catch { /* index levels only */ }
         }

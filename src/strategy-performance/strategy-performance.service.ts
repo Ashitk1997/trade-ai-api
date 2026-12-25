@@ -100,7 +100,8 @@ export class StrategyPerformanceService implements OnModuleInit, OnModuleDestroy
     const items = STRATEGIES.flatMap((strategy) => {
       const timeframes = strategy.timeframes ?? [15];
       const timeframe = timeframes.some((tf) => tf === 15) ? 15 : timeframes[0];
-      if (settingsProblem(strategy.id, timeframe, LOTS)) return [];
+      // Rupees are an estimate for the same 2 lots everywhere, also for a strategy that trades in threes.
+      if (settingsProblem(strategy.id, timeframe, strategy.threeParts ? 3 : LOTS)) return [];
       return UNDERLYINGS.map((underlying) => ({
         strategyId: strategy.id, underlying, timeframe, slBufferPoints: strategy.defaultSlBuffer ?? 0,
       }));

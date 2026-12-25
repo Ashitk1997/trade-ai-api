@@ -198,7 +198,7 @@ function fakeDhan(url: string, init?: RequestInit): Response {
     };
     return Response.json({ data: { ce, pe: null } });
   }
-  if (url.endsWith('/charts/intraday') && body.fromDate < '2026-12-01') {
+  if (url.endsWith('/charts/intraday') && body.toDate < '2026-12-01') {
     if (dhan.flaky > 0) {
       dhan.flaky -= 1;
       return Response.json({ errorCode: 'DH-904', errorMessage: 'Too many requests' }, { status: 429 });
@@ -328,6 +328,122 @@ describe('India paper trading', () => {
     expect(await running()).toBe(false);
   });
 
+  describe('Ichimoku Cloud', () => {
+    const body = { strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, lots: 3, slBufferPoints: 0 };
+    afterEach(() => jest.restoreAllMocks());
+
+    it('is offered with its settings, takes lots in threes and can go live within the lot limit', async () => {
+      const { options } = (await call('GET', '/india/overview')).body;
+      expect(options.strategies.find((s: { id: string }) => s.id === 'ICHIMOKU_CLOUD')).toMatchObject({ threeParts: true, configurable: true, tradeOnly: false });
+      expect((await call('POST', '/india/deployments', { ...body, lots: 2 })).body.message).toMatch(/3, 6, 9/);
+      const created = await call('POST', '/india/deployments', body);
+      expect(created.status).toBe(201);
+      const path = `/india/deployments/${created.body._id}`;
+      const servers = (value: string) => [app, worker].forEach((one) => one.get(ConfigService).set('INDIA_LIVE', value));
+      servers('owner');
+      try {
+        expect((await call('PATCH', path, { mode: 'LIVE' })).body.message).toMatch(/Confirm/);
+        expect((await call('PATCH', path, { mode: 'LIVE', confirmLive: true })).body.message).toMatch(/live limit of 2 lots/);
+        expect((await call('PATCH', '/india/account/live', { maxLots: 3 })).status).toBe(200);
+        expect((await call('PATCH', path, { mode: 'LIVE', confirmLive: true })).body).toMatchObject({ mode: 'LIVE' });
+        // The other settings, and stopping, work also after live access has ended; starting does not.
+        servers('off');
+        expect((await call('PATCH', path, { tradeSide: 'BUY' })).body).toMatchObject({ mode: 'LIVE', tradeSide: 'BUY' });
+        expect((await call('PATCH', path, { enabled: false })).status).toBe(200);
+        expect((await call('PATCH', path, { enabled: true })).body.message).toMatch(/not open/);
+      } finally {
+        servers('off');
+      }
+    });
+
+    it('saves its settings, hands them to the strategy from the next candle, and refuses them elsewhere', async () => {
+      const seen = jest.spyOn(findStrategy('ICHIMOKU_CLOUD')!, 'evaluate').mockReturnValue(null);
+      const plain = (await deployments.findOne().lean())!;
+      expect((await call('PATCH', `/india/deployments/${String(plain._id)}`, { rangeFilter: false })).body.message).toMatch(/has no filter/);
+      await deployments.deleteMany({});
+      const created = await call('POST', '/india/deployments', { ...body, strictLagging: false });
+      expect(created.body).toMatchObject({ strictLagging: false });
+      const path = `/india/deployments/${created.body._id}`;
+      expect((await call('PATCH', path, { maxTradesPerDay: -1 })).status).toBe(400);
+      expect((await call('PATCH', path, { tradeSide: 'UP' })).status).toBe(400);
+      const saved = { rangeFilter: false, tradeSide: 'SELL', maxTradesPerDay: 2, lots: 6, slBufferPoints: 4 };
+      expect((await call('PATCH', path, saved)).body).toMatchObject({ ...saved, strictLagging: false });
+      await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+      await run(ist('10:30:05'));
+      expect(seen.mock.calls[0][1]).toMatchObject({ slBufferPoints: 4, rangeFilter: false, strictLagging: false, tradeSide: 'SELL' });
+    });
+
+    it('takes no more trades than the daily limit', async () => {
+      const seen = jest.spyOn(findStrategy('ICHIMOKU_CLOUD')!, 'evaluate').mockReturnValue(null);
+      await deployments.deleteMany({});
+      const { _id } = (await call('POST', '/india/deployments', { ...body, maxTradesPerDay: 1 })).body;
+      await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+      await trades.create({
+        ownerId: OWNER, deploymentId: _id, brokerId: 'dhan', strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, side: 'BUY',
+        tradingDay: '2026-12-16', barTime: ist('09:15:00'), status: 'CLOSED', entryType: 'MARKET', spotEntry: 25000, spotStop: 24900, lots: 3,
+        exitAt: new Date(ist('09:50:00') * 1000),
+      });
+      await run(ist('10:30:05'));
+      expect(seen).not.toHaveBeenCalled();
+      await deployments.updateOne({}, { $set: { maxTradesPerDay: 2, lastBarTime: ist('10:00:00') } });
+      await run(ist('10:30:06'));
+      expect(seen).toHaveBeenCalledTimes(1);
+    });
+
+    it('buys at once, sells a third at each line and the rest at the cloud', async () => {
+      const strategy = findStrategy('ICHIMOKU_CLOUD')!;
+      jest.spyOn(strategy, 'evaluate').mockImplementation((bars) => (bars[bars.length - 1].time === ist('10:15:00')
+        ? { side: 'BUY', entryType: 'MARKET', entry: 25025, stopLoss: 24900, barTime: ist('10:15:00') } : null));
+      const parts: Record<number, Array<{ part: string; all?: boolean }>> = {
+        [ist('10:30:00')]: [{ part: 'CONVERSION' }], [ist('10:45:00')]: [{ part: 'CONVERSION' }, { part: 'BASE' }],
+        [ist('11:00:00')]: [{ part: 'CLOUD', all: true }],
+      };
+      jest.spyOn(strategy as Required<typeof strategy>, 'partExits').mockImplementation((bars, i) => parts[bars[i].time] ?? []);
+      await deployments.deleteMany({});
+      await call('POST', '/india/deployments', body);
+      await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+
+      dhan.prices.IDX_I[13] = 25025;
+      await run(ist('10:30:05'));
+      await run(ist('10:30:06'));
+      const bought = await only();
+      expect(bought).toMatchObject({ status: 'OPEN', quantity: 195 });
+      expect(bought.spotTarget).toBeUndefined();
+      const id = Number(bought.optionId);
+      const entry = bought.entryPrice!;
+
+      const next = async (start: string, now: string, price: number) => {
+        dhan.candles = [...dhan.candles.filter((row) => row[0] < ist(start)), [ist(start), 25025, 25030, 25020, 25025]];
+        dhan.prices.NSE_FNO[id] = price;
+        await run(ist(now));
+        await run(ist(now) + 1); // nothing is sold twice
+      };
+      await next('10:30:00', '10:45:05', entry + 30);
+      expect(await only()).toMatchObject({ status: 'OPEN', target1Done: false, target1Quantity: 65, target1Price: entry + 30, partSales: [{ part: 'CONVERSION' }] });
+      await next('10:45:00', '11:00:05', entry + 10);
+      expect(await only()).toMatchObject({ status: 'OPEN', target1Quantity: 130, target1Price: entry + 20 });
+      const position = (await call('GET', '/india/positions')).body;
+      expect(JSON.stringify(position)).toContain('"partsSold":2');
+      await next('11:00:00', '11:15:05', entry - 5);
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'CLOUD', pnl: 65 * (30 + 10 - 5) });
+    });
+
+    it('without candles the stop still ends the trade', async () => {
+      const strategy = findStrategy('ICHIMOKU_CLOUD')!;
+      jest.spyOn(strategy, 'evaluate').mockReturnValue({ side: 'BUY', entryType: 'MARKET', entry: 25025, stopLoss: 24900, barTime: ist('10:15:00') });
+      await deployments.deleteMany({});
+      await call('POST', '/india/deployments', body);
+      await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+      dhan.prices.IDX_I[13] = 25025;
+      await run(ist('10:30:05'));
+      await run(ist('10:30:06'));
+      dhan.candles = [];
+      dhan.prices.IDX_I[13] = 24890;
+      await run(ist('10:45:05'));
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'STOP_LOSS' });
+    });
+  });
+
   it('keeps India data out of the forex database and has no engine in the API', async () => {
     const names = (await app.get<Connection>(getConnectionToken()).listCollections()).map((c) => c.name);
     expect(names).not.toEqual(expect.arrayContaining(['trades']));
@@ -395,6 +511,105 @@ describe('India paper trading', () => {
         'BUY LIMIT TRADED', 'SELL STOP_LOSS CANCELLED', 'SELL LIMIT TRADED',
       ]);
       expect(book.positions['102']).toBe(0);
+    });
+
+    describe('a strategy that sells in thirds', () => {
+      afterEach(() => jest.restoreAllMocks());
+      const parts: Record<number, Array<{ part: string; all?: boolean }>> = {};
+      /** Bought live at 100 with `lots`; `step` closes the next candle, on which `parts` says what to sell, at `price`. */
+      const holdThirds = async (lots = 3) => {
+        for (const key of Object.keys(parts)) delete parts[Number(key)];
+        const strategy = findStrategy('ICHIMOKU_CLOUD')!;
+        jest.spyOn(strategy, 'evaluate').mockImplementation((bars) => (bars[bars.length - 1].time === ist('10:15:00')
+          ? { side: 'BUY', entryType: 'MARKET', entry: 25025, stopLoss: 24970, barTime: ist('10:15:00') } : null));
+        jest.spyOn(strategy as Required<typeof strategy>, 'partExits').mockImplementation((bars, i) => parts[bars[i].time] ?? []);
+        await deployments.deleteMany({});
+        await call('PATCH', '/india/account/live', { maxLots: 6 });
+        const { _id } = (await call('POST', '/india/deployments', { strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, lots, slBufferPoints: 0 })).body;
+        expect((await call('PATCH', `/india/deployments/${_id}`, { mode: 'LIVE', confirmLive: true })).status).toBe(200);
+        await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+        dhan.prices.IDX_I[13] = 25030; // the 25050 call (102)
+        await passes('10:30:05', 5);
+        expect(await only()).toMatchObject({ status: 'OPEN', liveStep: 'HOLDING', entryPrice: 100, quantity: lots * 65 });
+      };
+      const step = async (candle: string, now: string, price: number, count = 8) => {
+        dhan.candles = [...dhan.candles.filter((row) => row[0] < ist(candle)), [ist(candle), 25025, 25030, 25020, 25025]];
+        dhan.prices.NSE_FNO[102] = price;
+        await passes(now, count);
+      };
+      const stops = () => book.of('STOP_LOSS').map((order: BookOrder) => `${order.quantity} ${order.orderStatus}`);
+      const sells = () => book.of('LIMIT').filter((order: BookOrder) => order.transactionType === 'SELL').map((order: BookOrder) => order.quantity);
+
+      it('sells a third at each line and the rest at the cloud, with the stop at the broker for what is left', async () => {
+        await holdThirds();
+        expect(stops()).toEqual(['195 PENDING']);
+        parts[ist('10:30:00')] = [{ part: 'CONVERSION' }];
+        await step('10:30:00', '10:45:05', 130);
+        expect(await only()).toMatchObject({
+          status: 'OPEN', liveStep: 'HOLDING', openQuantity: 130, target1Done: false, target1Quantity: 65, target1Price: 130,
+          partSales: [{ part: 'CONVERSION', quantity: 65, price: 130 }],
+        });
+        expect(stops()).toEqual(['195 CANCELLED', '130 PENDING']);
+        // The stop stays where the strategy put it: the index back at the entry does not end the trade.
+        dhan.prices.IDX_I[13] = 25000;
+        parts[ist('10:45:00')] = [{ part: 'CONVERSION' }, { part: 'BASE' }];
+        await step('10:45:00', '11:00:05', 110);
+        expect(await only()).toMatchObject({
+          status: 'OPEN', openQuantity: 65, target1Quantity: 130, target1Price: 120, partSales: [{ part: 'CONVERSION', price: 130 }, { part: 'BASE', quantity: 65, price: 110 }],
+        });
+        parts[ist('11:00:00')] = [{ part: 'CLOUD', all: true }];
+        await step('11:00:00', '11:15:05', 95);
+        expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'CLOUD', exitPrice: 95, pnl: 65 * (30 + 10 - 5), openQuantity: 0 });
+        expect(sells()).toEqual([65, 65, 65]);
+        expect(stops()).toEqual(['195 CANCELLED', '130 CANCELLED', '65 CANCELLED']);
+        expect(book.positions['102']).toBe(0);
+      });
+
+      it('sells two thirds together when one candle breaks both lines', async () => {
+        await holdThirds(6);
+        parts[ist('10:30:00')] = [{ part: 'CONVERSION' }, { part: 'BASE' }];
+        await step('10:30:00', '10:45:05', 120);
+        expect(sells()).toEqual([260]);
+        expect(await only()).toMatchObject({
+          openQuantity: 130, partSales: [{ part: 'CONVERSION', quantity: 130, price: 120 }, { part: 'BASE', quantity: 130, price: 120 }],
+        });
+      });
+
+      it('keeps whole lots when only a part of the order was bought', async () => {
+        await holdThirds();
+        // Two of three lots: nothing can be sold at the first line, one lot at the second.
+        await trades.updateOne({}, { $set: { quantity: 130, openQuantity: 130, 'orders.0.filled': 130 } });
+        book.positions['102'] = 130;
+        parts[ist('10:30:00')] = [{ part: 'CONVERSION' }];
+        await step('10:30:00', '10:45:05', 120);
+        expect(sells()).toEqual([]);
+        parts[ist('10:45:00')] = [{ part: 'BASE' }];
+        await step('10:45:00', '11:00:05', 120);
+        expect(sells()).toEqual([65]);
+        expect((await only()).partSales).toMatchObject([{ part: 'BASE', quantity: 65 }]);
+      });
+
+      it('sells everything left at the stop, also after a third was sold', async () => {
+        await holdThirds();
+        parts[ist('10:30:00')] = [{ part: 'CONVERSION' }];
+        await step('10:30:00', '10:45:05', 130);
+        dhan.prices.IDX_I[13] = 24969;
+        dhan.prices.NSE_FNO[102] = 80;
+        await passes('10:50:00', 6);
+        expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'STOP_LOSS', exitPrice: 80, pnl: 65 * 30 - 130 * 20 });
+        expect(book.positions['102']).toBe(0);
+      });
+
+      it('finds the sale of a third again when the broker\'s answer was lost, and never sells it twice', async () => {
+        await holdThirds();
+        parts[ist('10:30:00')] = [{ part: 'CONVERSION' }];
+        await step('10:30:00', '10:45:05', 130, 2); // the broker stop is being cancelled
+        book.dropReply = true;
+        await passes('10:45:07', 8);
+        expect(sells()).toEqual([65]);
+        expect(await only()).toMatchObject({ status: 'OPEN', openQuantity: 130, target1Quantity: 65 });
+        expect(book.positions['102']).toBe(130);
+      });
     });
 
     it('closes the trade when the broker stop sells, without selling again', async () => {

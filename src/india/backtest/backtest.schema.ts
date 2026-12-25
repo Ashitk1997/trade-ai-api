@@ -1,11 +1,12 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Schema as MongooseSchema } from 'mongoose';
+import type { StrategyOptions } from '../strategy/strategy.types';
 import type { BacktestSummary, BacktestTrade, BacktestUnit, MonthRow } from './report';
 
 export type BacktestStatus = 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED';
 
 /** One strategy on one index. The results are added when the backtest is done. */
-export interface BacktestItem {
+export interface BacktestItem extends StrategyOptions {
   strategyId: string;
   underlying: string;
   timeframe: number;

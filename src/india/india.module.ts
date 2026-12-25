@@ -24,6 +24,8 @@ import { FusionBacktestService } from './fusion/fusion-backtest.service';
 import { FusionController } from './fusion/fusion.controller';
 import { FusionService } from './fusion/fusion.service';
 import { IndiaCoreModule } from './india-core.module';
+import { StocksController } from './stocks/stocks.controller';
+import { StocksService } from './stocks/stocks.service';
 
 /** HTTP side (/india/*). It never trades: the engine runs only in the India worker process. */
 @Module({
@@ -31,10 +33,11 @@ import { IndiaCoreModule } from './india-core.module';
     AuthModule, BillingModule, NotificationsModule, IndiaCoreModule, FusionAgentLlmModule,
     MongooseModule.forFeature([{ name: AutoTradeSession.name, schema: AutoTradeSessionSchema }]),
   ],
-  controllers: [TradingController, BacktestController, AlertsController, BrokerAdminController, FusionController],
+  controllers: [TradingController, BacktestController, AlertsController, BrokerAdminController, FusionController, StocksController],
   providers: [
     AccountsService, TradingService, IndiaAccessService, TokenReminderService, TradeAlertService, BacktestService,
     AlertAccessService, AlertSender, AlertsService, AlertReportService, PositionReportService, FusionService, FusionBacktestService,
+    StocksService,
   ],
 })
 export class IndiaModule {}

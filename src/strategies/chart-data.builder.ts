@@ -27,6 +27,9 @@ import { scanSilverBulletSetups } from './silver-bullet.strategy';
 import { donchianLines, scanVolatilityBreakoutSetups } from './volatility-breakout.strategy';
 import { scanXauusdSessionBreakoutSetups } from './xauusd-session-breakout.strategy';
 import { closedPdMidSweepBars, PD_MID_SWEEP_ID, scanPdMidSweep } from './pd-mid-sweep.strategy';
+import { closedIchimokuBars, roundIchimokuPrice } from './ichimoku-cloud.live';
+import { ICHIMOKU_ID, scanIchimoku } from './ichimoku-cloud.strategy';
+import { mt5PeriodSeconds } from './strategy-bar-timeframe.util';
 import { type MtfTrendBarSet } from './mtf-trend-following.strategy';
 import { scanSmartSrBreakoutSetups } from './smart-sr-breakout.strategy';
 import {
@@ -86,7 +89,7 @@ function barSignal(strategyId: StrategyId, bars: PriceBar[], index: number, para
     return evaluateMomentumSignal({ referenceAsk: reference, ask: bars[index].close, movePercent });
   }
   if (strategyId === 'EMA_CROSS') return emaCrossBarSignal(bars, index, params);
-  if (strategyId === 'SMC_GOLD_PRO' || strategyId === 'SMC_GOLD_CHALLENGE' || strategyId === 'EMA_200_CROSS' || strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'SRR_SCALP' || strategyId === 'MSM_SCALP' || strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'SILVER_BULLET' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || isPdFvgStrategyId(strategyId) || strategyId === PD_MID_SWEEP_ID || strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP' || strategyId === 'GOLD_SCALP_H1' || strategyId === 'GOLD_SCALP_M5' || strategyId === 'RANGE_TRADING' || strategyId === 'MTF_TREND_FOLLOWING' || strategyId === 'SMART_SR_BREAKOUT') {
+  if (strategyId === 'SMC_GOLD_PRO' || strategyId === 'SMC_GOLD_CHALLENGE' || strategyId === 'EMA_200_CROSS' || strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'SRR_SCALP' || strategyId === 'MSM_SCALP' || strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'SILVER_BULLET' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || isPdFvgStrategyId(strategyId) || strategyId === PD_MID_SWEEP_ID || strategyId === ICHIMOKU_ID || strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP' || strategyId === 'GOLD_SCALP_H1' || strategyId === 'GOLD_SCALP_M5' || strategyId === 'RANGE_TRADING' || strategyId === 'MTF_TREND_FOLLOWING' || strategyId === 'SMART_SR_BREAKOUT') {
     return 'HOLD';
   }
   return rsiBarSignal(bars, index, params);
@@ -269,6 +272,9 @@ export function buildChartData(input: {
   }
   if (input.strategyId === PD_MID_SWEEP_ID) {
     return buildPdMidSweepChartData(input);
+  }
+  if (input.strategyId === ICHIMOKU_ID) {
+    return buildIchimokuChartData(input);
   }
   if (input.strategyId === 'RANGE_TRADING') {
     return buildRangeTradingChartData(input);
@@ -1369,6 +1375,86 @@ function buildPdMidSweepChartData(input: {
       losses: done.length - wins,
       winRate: done.length ? (wins / done.length) * 100 : 0,
       netPoints: Math.round(done.reduce((sum, trade) => sum + trade.points, 0) * 100) / 100,
+    },
+  };
+}
+
+/** The Ichimoku lines (cloud drawn ahead of price), every trade with its part exits, and the strategy's own P&L. */
+function buildIchimokuChartData(input: {
+  strategyId: StrategyId;
+  symbol: string;
+  timeframe: number;
+  bars: PriceBar[];
+  params: StrategyParams;
+}): ChartDataPayload {
+  const { symbol, timeframe, bars, params } = input;
+  const closed = closedIchimokuBars(bars);
+  const { trades, lines, note } = scanIchimoku(closed, params);
+  const px = (value: number) => roundIchimokuPrice(symbol, value);
+  const points = (values: number[], timeAt = (i: number) => closed[i].time): ChartLinePoint[] =>
+    values.flatMap((value, i) => (Number.isFinite(value) ? [{ time: timeAt(i), value: px(value) }] : []));
+  const period = mt5PeriodSeconds(timeframe);
+  const cloud = (drawn: number[], ahead: number[]) => [
+    ...points(drawn),
+    ...(lines.shift ? points(ahead.slice(-lines.shift), (i) => closed[closed.length - 1].time + (i + 1) * period) : []),
+  ];
+  const overlays: ChartDataPayload['overlays'] = [
+    { id: 'ichi-conversion', title: 'Conversion', color: '#2962ff', points: points(lines.conversion) },
+    { id: 'ichi-base', title: 'Base', color: '#b71c1c', points: points(lines.base) },
+    { id: 'ichi-a', title: 'Cloud A', color: '#66bb6a', points: cloud(lines.cloudA, lines.aheadA) },
+    { id: 'ichi-b', title: 'Cloud B', color: '#ef9a9a', points: cloud(lines.cloudB, lines.aheadB) },
+    {
+      id: 'ichi-lagging', title: 'Lagging', color: '#9e9e9e',
+      points: closed.slice(lines.shift).map((bar, i) => ({ time: closed[i].time, value: bar.close })),
+    },
+  ];
+  const markers: ChartMarker[] = trades.slice(-20).flatMap((trade): ChartMarker[] => {
+    const buy = trade.side === 'BUY';
+    // Parts closed on the same candle share one marker.
+    const exits = new Map<number, string[]>();
+    for (const leg of trade.legs) {
+      const label = { CONVERSION: 'Conv', BASE: 'Base', CLOUD: 'Cloud', STOP_LOSS: 'SL' }[leg.reason];
+      const labels = exits.get(leg.time) ?? [];
+      if (!labels.includes(label)) labels.push(label);
+      exits.set(leg.time, labels);
+    }
+    return [
+      {
+        time: trade.time, position: buy ? 'belowBar' : 'aboveBar', shape: buy ? 'arrowUp' : 'arrowDown',
+        text: trade.side, color: buy ? '#78d7ae' : '#d59a8e',
+      },
+      ...[...exits].map(([time, labels]): ChartMarker => ({
+        time, position: buy ? 'aboveBar' : 'belowBar', shape: 'circle', text: labels.join(' + '),
+        color: labels.includes('SL') ? '#ef5350' : '#ffb74d',
+      })),
+    ];
+  }).sort((a, b) => a.time - b.time);
+  const latest = trades.at(-1);
+  if (latest) {
+    const to = latest.open ? bars.at(-1)?.time ?? latest.exitTime : latest.exitTime;
+    pushLevel(overlays, 'ichi-entry', 'Entry', '#ffffff', latest.time, to, px(latest.entry));
+    pushLevel(overlays, 'ichi-sl', 'SL', '#ef5350', latest.time, to, px(latest.stopLoss), 2);
+  }
+  const done = trades.filter((trade) => !trade.open);
+  const wins = done.filter((trade) => trade.points > 0).length;
+  return {
+    symbol,
+    timeframe,
+    strategyId: input.strategyId,
+    bars,
+    overlays,
+    rsi: [],
+    markers,
+    // No fixed targets: the entry, SL and part exits above are the whole setup.
+    tradeSetups: [],
+    showRsi: false,
+    signalNote: note,
+    pnl: {
+      totalTrades: done.length,
+      wins,
+      losses: done.length - wins,
+      winRate: done.length ? (wins / done.length) * 100 : 0,
+      netPoints: px(done.reduce((sum, trade) => sum + trade.points, 0)),
     },
   };
 }

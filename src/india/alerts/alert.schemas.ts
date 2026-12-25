@@ -64,7 +64,8 @@ export class AlertSignal {
   @Prop({ required: true }) spotEntry!: number;
   @Prop({ required: true }) spotStop!: number;
   @Prop() spotTarget1?: number;
-  @Prop({ required: true }) spotTarget!: number;
+  /** Missing when the strategy has its own exits. */
+  @Prop() spotTarget?: number;
   @Prop({ default: false }) target1Done!: boolean;
   /** The setting's lots when the setup was found, and the option's lot size at the entry. */
   @Prop() lots?: number;
@@ -107,6 +108,11 @@ export class AlertSignal {
   @Prop() entryAt?: Date;
   @Prop() spotAtEntry?: number;
   @Prop() target1At?: Date;
+  /** Strategies with their own exits: as on a Trade, and the index and option price when each part was announced. */
+  @Prop() partsReadTo?: number;
+  @Prop({ type: [String], default: undefined }) partsDue?: string[];
+  @Prop() partExit?: string;
+  @Prop({ type: [Object], default: undefined }) partMarks?: Array<{ part: string; spot: number; premium?: number }>;
   @Prop() exitAt?: Date;
   @Prop() spotAtExit?: number;
   @Prop({ type: String }) exitReason?: ExitReason;

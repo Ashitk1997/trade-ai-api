@@ -10,7 +10,7 @@ import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock, lastClosedBarStart } from '../market/session';
 import { findStrategy, settingsProblem, STRATEGIES, tradingStrategies } from '../strategy/strategy.registry';
-import { TIMEFRAMES } from '../strategy/strategy.types';
+import { optionsOf, TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
 import { CreateDeploymentDto, PositionHistoryDto, UpdateDeploymentDto } from './dto';
 import { buildPositionReport, historyInsights, type HistoryRow, type PositionReport } from './position-report';
@@ -106,9 +106,9 @@ export class TradingService {
       options: {
         brokers: this.brokers.list(account?.brokerId),
         strategies: tradingStrategies().map((
-          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer },
+          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer, threeParts, configurable },
         ) => ({
-          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly,
+          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, threeParts, configurable,
           reverses: Boolean(reverses), entryUntil: entryUntil ? [...entryUntil] : undefined, noSlBuffer: Boolean(noSlBuffer), feature,
           /** Auto trade only: not in India alerts (India Fusion AI has its own alerts). */
           tradeOnly: !STRATEGIES.some((one) => one.id === id),
@@ -152,13 +152,16 @@ export class TradingService {
 
   async update(ownerId: string, id: string, input: UpdateDeploymentDto, staff = false) {
     const row = await this.findDeployment(ownerId, id);
-    const problem = input.lots === undefined && input.entryUntil === undefined ? null
-      : settingsProblem(row.strategyId, row.timeframe, input.lots ?? row.lots, { entryUntil: input.entryUntil });
+    const options = optionsOf(input);
+    const problem = input.lots === undefined && input.entryUntil === undefined && !Object.keys(options).length ? null
+      : settingsProblem(row.strategyId, row.timeframe, input.lots ?? row.lots, { entryUntil: input.entryUntil, ...options });
     if (problem) throw new BadRequestException(problem);
     if (input.enabled) await this.assertFeature(ownerId, row.strategyId, staff);
     row.staff = staff;
     const mode = input.mode ?? row.mode ?? 'PAPER';
-    if (mode === 'LIVE') await this.assertLive(ownerId, input.lots ?? row.lots, row.mode !== 'LIVE' && !input.confirmLive);
+    // Stopping a live strategy, or changing its other settings, needs no live access.
+    const risksMore = row.mode !== 'LIVE' || input.enabled === true || input.lots !== undefined;
+    if (mode === 'LIVE' && risksMore) await this.assertLive(ownerId, input.lots ?? row.lots, row.mode !== 'LIVE' && !input.confirmLive);
     if (input.enabled) await this.access.assertAllowed(ownerId);
     // Start from the next candle: one that closed before the user pressed start is not traded.
     if (input.enabled && !row.enabled) {
@@ -170,6 +173,7 @@ export class TradingService {
     if (input.lots !== undefined) row.lots = input.lots;
     if (input.slBufferPoints !== undefined && !findStrategy(row.strategyId)?.noSlBuffer) row.slBufferPoints = input.slBufferPoints;
     if (input.entryUntil !== undefined) row.entryUntil = input.entryUntil;
+    row.set(options);
     await row.save();
     if (input.enabled === false) await this.cancelWaiting({ ownerId, deploymentId: id });
     return row;

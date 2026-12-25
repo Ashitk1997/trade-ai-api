@@ -25,6 +25,7 @@ import { LiveOrdersService } from './engine/live-orders.service';
 import { FusionService } from './fusion/fusion.service';
 import { IndiaCoreModule } from './india-core.module';
 import { IndiaWorkerService } from './india-worker.service';
+import { StockEngineService } from './stocks/stock-engine.service';
 
 /** The India trade engine as its own process (src/india-worker.ts). No HTTP and no forex module. */
 @Module({
@@ -74,6 +75,7 @@ import { IndiaWorkerService } from './india-worker.service';
     AlertReportService,
     FusionService,
     BacktestDispatcher,
+    StockEngineService,
     IndiaWorkerService,
   ],
 })

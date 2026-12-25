@@ -6,6 +6,7 @@ import {
 } from '../broker/broker.types';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock } from '../market/session';
+import { soldAfterParts } from './part-exits';
 import { decideExit, decideWaiting, firstTargetReached, nextTrailStop } from './rules';
 import {
   BrokerAccountDocument, ExitReason, LiveOrder, LiveOrderRole, LiveOrderStatus, Trade, TradeDocument,
@@ -182,8 +183,10 @@ export class LiveOrdersService {
     if (price === undefined) return;
     const reason: ExitReason | null = ctx.halted ? 'DAILY_LOSS_LIMIT' : decideExit(trade, spot, ctx.now);
     if (reason) return this.startExit(trade, reason, heldByOrders(trade));
+    const lot = trade.lotSize ?? trade.quantity! / trade.lots;
+    const due = soldAfterParts(trade.quantity!, lot, trade.partsDue?.length ?? 0);
+    if (due > filledQty(ofRole(trade, 'T1'))) return this.startExit(trade, 'PART', due);
     if (firstTargetReached(trade, spot)) {
-      const lot = trade.lotSize ?? trade.quantity! / trade.lots;
       const half = Math.floor(heldByOrders(trade) / lot / 2) * lot;
       if (half > 0) return this.startExit(trade, 'T1', half);
       // One lot cannot be halved: the stop still moves to the entry, nothing is sold.
@@ -238,7 +241,7 @@ export class LiveOrdersService {
     return true;
   }
 
-  private async startExit(trade: TradeDocument, reason: ExitReason | 'T1', quantity: number) {
+  private async startExit(trade: TradeDocument, reason: ExitReason | 'T1' | 'PART', quantity: number) {
     await this.trades.updateOne({ _id: trade._id, liveStep: 'HOLDING' }, {
       $set: { liveStep: 'EXITING', pendingExit: reason, exitQuantity: quantity },
     }).exec();
@@ -257,10 +260,11 @@ export class LiveOrdersService {
       }
     }
     const held = heldByOrders(trade);
-    if (held <= 0) return this.close(trade, reason === 'T1' ? 'TARGET' : reason as ExitReason, undefined, ctx);
-    const role: LiveOrderRole = reason === 'T1' ? 'T1' : 'EXIT';
+    // Thirds never sell everything, so then the broker stop sold the rest.
+    if (held <= 0) return this.close(trade, reason === 'T1' ? 'TARGET' : reason === 'PART' ? 'BROKER_STOP' : reason as ExitReason, undefined, ctx);
+    const role: LiveOrderRole = reason === 'T1' || reason === 'PART' ? 'T1' : 'EXIT';
     const remaining = role === 'T1' ? Math.min(held, trade.exitQuantity! - filledQty(ofRole(trade, 'T1'))) : held;
-    if (remaining <= 0) return this.finishFirstTarget(trade, ctx);
+    if (remaining <= 0) return reason === 'PART' ? this.finishPart(trade, ctx) : this.finishFirstTarget(trade, ctx);
     // 2. A sell already working: wait, and send it again at the new price when it is slow.
     const sell = working(trade, role);
     if (sell) {
@@ -293,6 +297,31 @@ export class LiveOrdersService {
       $set: {
         liveStep: 'HOLDING', target1Done: true, target1At: new Date(ctx.now * 1000), target1Quantity: quantity,
         target1Price: round2(filledValue(sold) / quantity), openQuantity: heldByOrders(trade),
+      },
+      $unset: { pendingExit: 1, exitQuantity: 1 },
+    }).exec();
+  }
+
+  /** One or more thirds sold: the stop stays where it is, and a new broker stop is placed for the rest. */
+  private async finishPart(trade: TradeDocument, ctx: LiveContext) {
+    const sold = ofRole(trade, 'T1');
+    const quantity = filledQty(sold);
+    const value = filledValue(sold);
+    const before = trade.partSales ?? [];
+    const soldBefore = before.reduce((sum, sale) => sum + sale.quantity, 0);
+    const valueBefore = before.reduce((sum, sale) => sum + sale.quantity * sale.price, 0);
+    const lot = trade.lotSize ?? trade.quantity! / trade.lots;
+    const price = round2((value - valueBefore) / (quantity - soldBefore));
+    const at = new Date(ctx.now * 1000);
+    const added = (trade.partsDue ?? []).flatMap((part, i) => {
+      const upTo = soldAfterParts(trade.quantity!, lot, i + 1);
+      const own = upTo - soldAfterParts(trade.quantity!, lot, i);
+      return own > 0 && upTo > soldBefore && upTo <= quantity ? [{ part, at, quantity: own, price }] : [];
+    });
+    await this.trades.updateOne({ _id: trade._id, liveStep: 'EXITING' }, {
+      $set: {
+        liveStep: 'HOLDING', partSales: [...before, ...added], target1Quantity: quantity, target1Price: round2(value / quantity),
+        openQuantity: heldByOrders(trade),
       },
       $unset: { pendingExit: 1, exitQuantity: 1 },
     }).exec();

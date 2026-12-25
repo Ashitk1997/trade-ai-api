@@ -35,8 +35,10 @@ import { PD_SWEEP_FVG_LOGIC_VERSION } from '../liquidity-sweep-fvg/pd-limit-orde
 import { runPdLimitCycle } from '../liquidity-sweep-fvg/pd-limit-order.runner';
 import { isSmcGoldStrategy } from '../strategies/smc/smc-strategy.util';
 import { isFxSpotSessionOpen, istCalendarDate } from '../strategies/strategy-ist-calendar.util';
+import { ICHIMOKU_ID } from '../strategies/ichimoku-cloud.strategy';
 import { isPdFvgStrategyId, isStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, utcDayKey } from '../strategies/strategy.types';
 import { PD_MID_SWEEP_ID } from '../strategies/pd-mid-sweep.strategy';
+import { runIchimokuCycle, type IchimokuState } from './ichimoku-auto-trade';
 import { AutoTradeBrokerSyncService } from './auto-trade-broker-sync.service';
 import { BillingService } from '../billing/billing.service';
 import { PushNotificationService } from '../notifications/push-notification.service';
@@ -458,7 +460,8 @@ export class AutoTradeService {
     }
 
     const params = mergeStrategyParams(tradeStrategyId, {
-      ...input.params,
+      // Quick start/stop and older apps send no parameters: the user's Ichimoku settings must not go back to the defaults.
+      ...(input.params ?? (tradeStrategyId === ICHIMOKU_ID && previous?.strategyId === ICHIMOKU_ID ? previous.strategyParams : {})),
       ...(input.movePercent !== undefined ? { movePercent: input.movePercent } : {}),
       ...(input.stopLossPoints !== undefined ? { stopLossPoints: input.stopLossPoints } : {}),
       ...(input.takeProfitPoints !== undefined ? { takeProfitPoints: input.takeProfitPoints } : {}),
@@ -539,10 +542,12 @@ export class AutoTradeService {
         throw new BadRequestException('That strategy is not in your Telegram add-on list.');
       }
     }
-    const tradeParams = formIsTelegramDraft && previous
+    // Changing a running account to Ichimoku: its own settings and timeframe, not those of the strategy before it.
+    const switchedToIchimoku = tradeStrategyId === ICHIMOKU_ID && previous?.strategyId !== ICHIMOKU_ID;
+    const tradeParams = formIsTelegramDraft && previous && !switchedToIchimoku
       ? (previous.strategyParams ?? params)
       : params;
-    const tradeTimeframe = formIsTelegramDraft && previous
+    const tradeTimeframe = formIsTelegramDraft && previous && !switchedToIchimoku
       ? (previous.timeframe ?? 5)
       : (input.timeframe ?? previous?.timeframe ?? 5);
     const movePercent = tradeParams.movePercent ?? previous?.movePercent ?? 0.05;
@@ -739,6 +744,10 @@ export class AutoTradeService {
     if (telegramChatMerge.unset) {
       sessionUpdate.$unset = { telegramChatId: '' };
     }
+    if (enabled && !previous?.enabled && previous?.ichimoku) {
+      // Start from the next candle; an open trade is kept.
+      sessionUpdate.$unset = { ...sessionUpdate.$unset, 'ichimoku.seenBar': '' };
+    }
     const session = await this.sessions.findOneAndUpdate(
       { ownerId: new Types.ObjectId(ownerId), accountId: new Types.ObjectId(input.accountId) },
       sessionUpdate,
@@ -763,9 +772,13 @@ export class AutoTradeService {
       this.appendLog(
         session,
         enabled ? 'START' : 'STOP',
-        enabled
+        enabled && tradeStrategyId === ICHIMOKU_ID
+          ? `Started · Ichimoku Cloud · ${input.symbol.trim()} · ${input.volume} lots · SL beyond the cloud, exit in thirds`
+          : enabled
           ? `Started · ${tradeStrategyId} · ${input.symbol.trim()} · ${input.volume} lots · SL ${risk.stopLossPoints} / TP1 ${risk.takeProfitPoints} / TP2 ${risk.takeProfit2Points} pts${enableTargetTrailing ? ' · trailing ON' : ''}${enablePyramidLayers ? ' · pyramid layers ON' : ''}`
-          : 'Stopped from the app.',
+          : session.ichimoku?.trade
+            ? `Stopped from the app. No new trade; ticket ${session.ichimoku.trade.ticket ?? '(being looked up)'} is still closed by its own rules.`
+            : 'Stopped from the app.',
       );
     }
     if (
@@ -932,6 +945,7 @@ export class AutoTradeService {
             { enabled: true },
             { telegramAlertsEnabled: true },
             { 'telegramWatchStrategies.0': { $exists: true } },
+            { 'ichimoku.trade.comment': { $exists: true } },
           ],
         })
         .limit(80)
@@ -940,7 +954,7 @@ export class AutoTradeService {
       for (const session of candidates) {
         const id = String(session.id);
         if (seen.has(id)) continue;
-        if (!session.enabled && !this.sessionHasTelegramLanes(session)) continue;
+        if (!session.enabled && !this.sessionHasTelegramLanes(session) && !session.ichimoku?.trade) continue;
         seen.add(id);
         await this.runSession(id);
       }
@@ -1290,6 +1304,64 @@ export class AutoTradeService {
     this.appendLogOnce(session, result.note);
   }
 
+  /** Ichimoku Cloud: its own entries, SL at the broker, and exits in thirds on candle closes. */
+  private async runIchimokuSession(
+    session: AutoTradeDocument,
+    account: BrokerAccountDocument,
+    tick: { bid: number; ask: number },
+    allowEntries: boolean,
+  ): Promise<void> {
+    const keep = (state: IchimokuState) => {
+      const before = session.ichimoku?.trade?.ticket;
+      const ticket = state.trade?.ticket;
+      session.ichimoku = state;
+      session.markModified('ichimoku');
+      // Another strategy running now must not manage this position as its own.
+      session.managedTickets = [
+        ...(session.managedTickets ?? []).filter((row) => row !== before && row !== ticket),
+        ...(allowEntries && ticket ? [ticket] : []),
+      ];
+    };
+    const opened = session.ichimoku?.entriesToday;
+    const { state, note } = await runIchimokuCycle(
+      { brokerAccounts: this.brokerAccounts, connections: this.connections, journal: this.journal },
+      {
+        ownerId: String(session.ownerId),
+        accountId: String(session.accountId),
+        account,
+        symbol: session.symbol,
+        timeframe: session.timeframe ?? 15,
+        volume: session.volume,
+        slippage: session.closeSlippage ?? 30,
+        params: mergeStrategyParams(ICHIMOKU_ID, session.strategyId === ICHIMOKU_ID ? session.strategyParams : {}),
+        state: session.ichimoku ?? {},
+        allowEntries,
+        tick: async (symbol) => (symbol === session.symbol ? tick
+          : this.connections.symbolInfoTick(account.platform, account.terminalId!, symbol)),
+        persist: async (next) => {
+          // A copy: the runner goes on changing its own.
+          keep(structuredClone(next));
+          await this.saveSession(session);
+        },
+        log: (kind, message) => {
+          if (session.activityLog?.[0]?.message === message.slice(0, 280)) return;
+          this.appendLog(session, kind, message);
+          if (kind === 'OPEN' || kind === 'CLOSE') {
+            session.lastTradeAt = new Date();
+            session.tradesToday += 1;
+          }
+        },
+      },
+    );
+    keep(state);
+    if (!allowEntries) return;
+    if (state.trade?.ticket) session.lastOrderTicket = state.trade.ticket;
+    if (state.entriesToday && state.entriesToday !== opened) session.lastEntryAt = new Date();
+    session.lastSignal = state.trade?.side ?? 'HOLD';
+    session.lastSignalAt = new Date();
+    if (note) this.appendLogOnce(session, note);
+  }
+
   private appendLogOnce(session: AutoTradeDocument, message: string) {
     if (session.activityLog?.[0]?.message === message.slice(0, 280)) return;
     this.appendLog(session, 'INFO', message);
@@ -1325,7 +1397,7 @@ export class AutoTradeService {
     const tradeStrategyId = session.strategyId ?? 'AI_MOMENTUM';
     const telegramActive = this.sessionHasTelegramLanes(session);
     const storedWatches = this.normalizedWatches(session);
-    if (!session.enabled && !telegramActive) return;
+    if (!session.enabled && !telegramActive && !session.ichimoku?.trade) return;
 
     session.lastRunAt = new Date();
     session.lastError = undefined;
@@ -1397,6 +1469,16 @@ export class AutoTradeService {
         await this.runPdSweepFvgSession(session, account, tick);
         await this.saveSession(session);
         return;
+      }
+
+      const ichimokuOn = session.enabled && tradeStrategyId === ICHIMOKU_ID;
+      if (ichimokuOn || session.ichimoku?.trade) {
+        // An open Ichimoku trade is followed to its end also after a stop or a change of strategy.
+        await this.runIchimokuSession(session, account, tick, ichimokuOn);
+        if (ichimokuOn || (!session.enabled && !telegramActive)) {
+          await this.saveSession(session);
+          return;
+        }
       }
 
       let evaluation: LiveSignalEvaluation | undefined;
@@ -4547,6 +4629,9 @@ export class AutoTradeService {
       })),
       challengeTier: session.challengeTier ?? '100_1000',
       challengeStartDateIst: session.challengeStartDateIst,
+      ...(session.ichimoku?.trade ? {
+        ichimokuTrade: (({ ticket, symbol, side, volume, entry, stopLoss, closed }) => ({ ticket, symbol, side, volume, entry, stopLoss, closed }))(session.ichimoku.trade),
+      } : {}),
       updatedAt: session.get('updatedAt'),
     };
   }

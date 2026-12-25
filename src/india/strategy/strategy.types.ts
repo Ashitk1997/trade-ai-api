@@ -20,7 +20,20 @@ export interface StrategyParams {
   slBufferPoints: number;
   /** Strategies with `entryUntil`: no new setup at or after this IST time ("HH:MM"). */
   entryUntil?: string;
+  /** Only for strategies that are `configurable`; missing = the strategy's own rule. */
+  rangeFilter?: boolean;
+  strictLagging?: boolean;
+  tradeSide?: Side | 'BOTH';
+  /** Most trades entered in one day; 0 or missing = no limit. Kept by the engine and the backtest, not the strategy. */
+  maxTradesPerDay?: number;
 }
+
+/** The settings of a `configurable` strategy, as they are saved on it. */
+export type StrategyOptions = Pick<StrategyParams, 'rangeFilter' | 'strictLagging' | 'tradeSide' | 'maxTradesPerDay'>;
+export const OPTION_KEYS = ['rangeFilter', 'strictLagging', 'tradeSide', 'maxTradesPerDay'] as const;
+/** Only the options that are set. */
+export const optionsOf = (from: StrategyOptions): StrategyOptions =>
+  Object.fromEntries(OPTION_KEYS.filter((key) => from[key] !== undefined && from[key] !== null).map((key) => [key, from[key]]));
 
 /** What a strategy with `reverses` is told about its own trades of today and about the day. */
 export interface StrategyContext {
@@ -45,9 +58,17 @@ export interface Setup {
   stopLoss: number;
   /** Optional: half is sold here, then the stop moves to the entry. Needs `evenLots`. */
   target1?: number;
-  target: number;
+  /** Missing only when the strategy has its own exits (`partExits`). */
+  target?: number;
   /** Start of the candle that completed the setup. */
   barTime: number;
+}
+
+export interface PartExit {
+  /** Its name: one third is sold, once. */
+  part: string;
+  /** Sells whatever is left. */
+  all?: boolean;
 }
 
 /**
@@ -64,6 +85,17 @@ export interface Strategy {
   readonly timeframes?: readonly Timeframe[];
   /** Lots must be 2, 4, 6…, because half is sold at the first target. */
   readonly evenLots?: boolean;
+  /** Lots must be a multiple of 3, because it sells in three equal parts. */
+  readonly threeParts?: boolean;
+  /** Days of candles it needs before the traded day, when more than LOOKBACK_DAYS. */
+  readonly lookbackDays?: number;
+  /**
+   * Its own exits instead of a target: which of the three parts are sold when candle `i` closes. The stop and 15:15
+   * still end the trade.
+   */
+  readonly partExits?: (candles: Bar[], i: number, side: Side) => PartExit[];
+  /** Takes the StrategyOptions (consolidation filter, strict lagging line, side, trades per day). Needs oneAtATime. */
+  readonly configurable?: boolean;
   /** Suggested SL buffer in index points. */
   readonly defaultSlBuffer?: number;
   /** No new setup while the last one is waiting or open. */

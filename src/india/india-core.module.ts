@@ -19,6 +19,7 @@ import {
   IndiaFusionTrade, IndiaFusionTradeSchema,
 } from './fusion/fusion.schema';
 import { INDIA_CONNECTION, IndiaDatabaseModule } from './india-database.module';
+import { STOCK_MODELS } from './stocks/stock.schemas';
 
 /** Database models and brokers, used by both the API and the worker. */
 @Module({
@@ -39,6 +40,7 @@ import { INDIA_CONNECTION, IndiaDatabaseModule } from './india-database.module';
       { name: IndiaFusionSnapshot.name, schema: IndiaFusionSnapshotSchema },
       { name: IndiaFusionTrade.name, schema: IndiaFusionTradeSchema },
       { name: IndiaFusionBacktest.name, schema: IndiaFusionBacktestSchema },
+      ...STOCK_MODELS,
     ], INDIA_CONNECTION),
   ],
   providers: [BrokerSettingsService, DhanInstruments, DhanAdapter, ZerodhaAdapter, AngelOneAdapter, BrokerRegistry, UpstoxIndex],

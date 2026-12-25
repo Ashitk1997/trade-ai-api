@@ -1,11 +1,12 @@
 import { CANDLESTICK_STRATEGIES } from './candlestick';
 import { FUSION_AI } from './fusion-ai';
+import { ICHIMOKU_CLOUD } from './ichimoku-cloud';
 import { OPENING_RANGE_MIDPOINT, OPENING_RANGE_PREVIOUS_DAY } from './opening-range-midpoint';
 import { OPENING_RANGE_RETEST } from './opening-range-retest';
-import { Strategy } from './strategy.types';
+import { optionsOf, Strategy, StrategyOptions } from './strategy.types';
 
 /** Add new strategies to this list. */
-export const STRATEGIES: Strategy[] = [...CANDLESTICK_STRATEGIES, OPENING_RANGE_RETEST, OPENING_RANGE_MIDPOINT, OPENING_RANGE_PREVIOUS_DAY];
+export const STRATEGIES: Strategy[] = [...CANDLESTICK_STRATEGIES, OPENING_RANGE_RETEST, OPENING_RANGE_MIDPOINT, OPENING_RANGE_PREVIOUS_DAY, ICHIMOKU_CLOUD];
 
 /**
  * Strategies that only auto trade (not in India alerts or the strategy backtest): India Fusion AI has its own alerts
@@ -19,7 +20,7 @@ export const findStrategy = (id: string) => tradingStrategies().find((strategy) 
 const CODES: Record<string, string> = {
   BULLISH_ENGULFING: 'BUE', BEARISH_ENGULFING: 'BE', MORNING_STAR: 'MS', EVENING_STAR: 'ES', HAMMER: 'HM',
   SHOOTING_STAR: 'SS', OPENING_RANGE_RETEST: 'ORR', OPENING_RANGE_MIDPOINT: 'RR50', OPENING_RANGE_PREVIOUS_DAY: 'RPD',
-  FUSION_AI: 'IFA',
+  FUSION_AI: 'IFA', ICHIMOKU_CLOUD: 'ICH',
 };
 
 /** The strategy's short name; a new strategy without one gets the first letters of its id. */
@@ -30,7 +31,7 @@ export function strategyCode(id: string): string {
 /** Why a strategy cannot run with these settings, or null. */
 export function settingsProblem(
   strategyId: string, timeframe: number, lots: number,
-  trail: { trailDistanceR?: number; trailRemoveTarget?: boolean; entryUntil?: string } = {},
+  trail: { trailDistanceR?: number; trailRemoveTarget?: boolean; entryUntil?: string } & StrategyOptions = {},
 ): string | null {
   if (trail.trailRemoveTarget && trail.trailDistanceR === undefined) return 'A target can only be removed with a trailing stop.';
   const strategy = findStrategy(strategyId);
@@ -40,8 +41,17 @@ export function settingsProblem(
   if (trail.entryUntil !== undefined && !strategy?.entryUntil?.includes(trail.entryUntil)) {
     return strategy?.entryUntil ? `Entries can stop at ${strategy.entryUntil.join(' or ')}.` : `${strategy?.name ?? 'This strategy'} has no entry end time.`;
   }
+  if (!strategy?.configurable && Object.keys(optionsOf(trail)).length) {
+    return `${strategy?.name ?? 'This strategy'} has no filter, side or trades-per-day settings.`;
+  }
   if (strategy?.evenLots && lots % 2 !== 0) {
     return `${strategy.name} sells half at the first target, so use 2, 4, 6… lots.`;
+  }
+  if (strategy?.threeParts && lots % 3 !== 0) {
+    return `${strategy.name} sells in three parts, so use 3, 6, 9… lots.`;
+  }
+  if (strategy?.partExits && trail.trailDistanceR !== undefined) {
+    return `${strategy.name} has its own exits: turn the trailing stop off.`;
   }
   return null;
 }

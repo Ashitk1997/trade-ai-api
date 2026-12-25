@@ -55,9 +55,9 @@ export function breakevenAfterTarget1(strategyId: string): boolean {
   return BREAKEVEN_AFTER_TP1.has(strategyId);
 }
 
-/** Every strategy of the Forex Strategies page (the backtest's list), with what the alerts need. */
+/** Every strategy of the Forex Strategies page (the backtest's list without those that send no alerts), with what the alerts need. */
 export function forexAlertStrategies(): ForexAlertStrategy[] {
-  return mergedStrategyCatalog().map((row) => {
+  return mergedStrategyCatalog().filter((row) => !row.noAlerts).map((row) => {
     const candle = isCandlestickStrategyId(row.id);
     return {
       id: row.id,

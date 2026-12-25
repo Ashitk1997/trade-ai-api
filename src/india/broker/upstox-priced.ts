@@ -44,8 +44,8 @@ export abstract class UpstoxPriced {
     return { segment: INDEX_SEGMENT, id: underlying };
   }
 
-  candles(_credentials: BrokerCredentials, underlying: Underlying, timeframe: Timeframe, now: number): Promise<Bar[]> {
-    return this.upstox.liveCandles(underlying, timeframe, now);
+  candles(_credentials: BrokerCredentials, underlying: Underlying, timeframe: Timeframe, now: number, days?: number): Promise<Bar[]> {
+    return this.upstox.liveCandles(underlying, timeframe, now, days);
   }
 
   async prices(_credentials: BrokerCredentials, refs: InstrumentRef[]): Promise<Map<string, number>> {

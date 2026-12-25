@@ -7,7 +7,8 @@ type Levels = Pick<
 >;
 type StopLevels = Pick<Levels, 'side' | 'spotEntry' | 'spotStop' | 'target1Done' | 'trailStop'>;
 
-const reached = (side: 'BUY' | 'SELL', spot: number, level: number) => (side === 'BUY' ? spot >= level : spot <= level);
+const reached = (side: 'BUY' | 'SELL', spot: number, level: number | undefined) =>
+  level !== undefined && (side === 'BUY' ? spot >= level : spot <= level);
 const ahead = (side: 'BUY' | 'SELL', level: number, than: number) => (side === 'BUY' ? level > than : level < than);
 /** After the first target the stop is at the entry. A trailing stop counts once it is beyond that. */
 export function currentStop(trade: StopLevels): number {
@@ -59,7 +60,7 @@ export function entryChaseLimit(): number | undefined {
 /** The index level past which a breakout entry waits (see entryChaseLimit); undefined when the rule is off or for LIMIT. */
 export function entryChaseLevel(trade: Pick<Levels, 'side' | 'entryType' | 'spotEntry' | 'spotTarget'>): number | undefined {
   const limit = entryChaseLimit();
-  if (limit === undefined || trade.entryType === 'LIMIT' || trade.entryType === 'MARKET') return undefined;
+  if (limit === undefined || trade.spotTarget === undefined || trade.entryType === 'LIMIT' || trade.entryType === 'MARKET') return undefined;
   return trade.spotEntry + (trade.spotTarget - trade.spotEntry) * limit;
 }
 
@@ -83,7 +84,7 @@ export function decideWaiting(trade: Levels, spot: number | undefined, now: numb
 
 /** Why an open option must be sold now, or null to hold. Stop and target are index levels. */
 export function decideExit(
-  trade: Levels & Pick<Trade, 'exitRequested'> & Partial<Pick<Trade, 'reversed'>>,
+  trade: Levels & Pick<Trade, 'exitRequested'> & Partial<Pick<Trade, 'reversed' | 'partExit'>>,
   spot: number | undefined,
   now: number,
 ): ExitReason | null {
@@ -95,7 +96,8 @@ export function decideExit(
   }
   // Without a target only the stop or 15:15 ends the trade.
   if (spot !== undefined && !trade.trailRemoveTarget && reached(trade.side, spot, trade.spotTarget)) return 'TARGET';
-  return clock.seconds >= SQUARE_OFF ? 'SQUARE_OFF' : null;
+  if (clock.seconds >= SQUARE_OFF) return 'SQUARE_OFF';
+  return (trade.partExit as ExitReason | undefined) ?? null;
 }
 
 /** True when half of the position must be sold now. Ask decideExit first: a full exit comes before this. */

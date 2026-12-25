@@ -29,7 +29,18 @@ export class BrokerSettingsDto {
   @IsOptional() @IsObject() keys?: Record<string, string>;
 }
 
-export class CreateDeploymentDto {
+/** Settings of a configurable strategy (Ichimoku Cloud). Checked in settingsProblem. */
+export class StrategyOptionsDto {
+  /** Skip consolidation. */
+  @IsOptional() @IsBoolean() rangeFilter?: boolean;
+  /** The lagging line (Chikou) must be free of the candles around it and of the cloud. */
+  @IsOptional() @IsBoolean() strictLagging?: boolean;
+  @IsOptional() @IsIn(['BUY', 'SELL', 'BOTH']) tradeSide?: 'BUY' | 'SELL' | 'BOTH';
+  /** Trades entered in one day; 0 = no limit. */
+  @IsOptional() @IsInt() @Min(0) @Max(50) maxTradesPerDay?: number;
+}
+
+export class CreateDeploymentDto extends StrategyOptionsDto {
   @IsIn(tradingStrategies().map((strategy) => strategy.id)) strategyId!: string;
   @IsIn([...UNDERLYINGS]) underlying!: string;
   @IsIn([...TIMEFRAMES]) timeframe!: number;
@@ -47,7 +58,7 @@ export class CreateDeploymentDto {
   @IsOptional() @Matches(/^\d{2}:\d{2}$/) entryUntil?: string;
 }
 
-export class UpdateDeploymentDto {
+export class UpdateDeploymentDto extends StrategyOptionsDto {
   @IsOptional() @IsBoolean() enabled?: boolean;
   /** LIVE places real orders. Switching to it needs `confirmLive: true`. */
   @IsOptional() @IsIn(['PAPER', 'LIVE']) mode?: 'PAPER' | 'LIVE';

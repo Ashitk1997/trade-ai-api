@@ -204,6 +204,69 @@ describe('India Index Strategies alerts', () => {
     expect(closed!.freeChatId).toBeUndefined();
   });
 
+  it('a strategy with its own exits: no target in the card, a message for each third, then the exit', async () => {
+    const parts: Record<number, Array<{ part: string; all?: boolean }>> = {
+      105: [{ part: 'CONVERSION' }], 104: [{ part: 'CONVERSION' }, { part: 'BASE' }], 99: [{ part: 'CLOUD', all: true }],
+    };
+    const own: Strategy = {
+      id: 'ALERT_TEST_PARTS', name: 'Parts', side: 'BUY', oneAtATime: true, threeParts: true,
+      evaluate: (bars) => (bars[bars.length - 1].close === 102
+        ? { side: 'BUY', entryType: 'MARKET', entry: 102, stopLoss: 95, barTime: bars[bars.length - 1].time } : null),
+      partExits: (bars, i) => parts[bars[i].close] ?? [],
+    };
+    STRATEGIES.push(own);
+    try {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+      await addSetting({ strategyId: own.id, lots: 3 });
+      Object.assign(market, { bars: [bar('09:50', 99), bar('09:55', 102)], spot: 102, premium: 100 });
+      await engine.tick(ist('10:00:05'));
+      await engine.tick(ist('10:00:06'));
+      expect(sent).toHaveLength(2);
+      for (const { text } of sent) {
+        expect(text).toContain('Exit in 3 parts: conversion line → base line → cloud');
+        expect(text).not.toMatch(/TP1|TP2|NaN|undefined/);
+      }
+      expect(sent[1].text).toContain('BUY ₹100');
+
+      const step = async (time: string, close: number, premium: number, now: string) => {
+        market.bars = [...market.bars, bar(time, close)];
+        Object.assign(market, { spot: close, premium });
+        await engine.tick(ist(now));
+        await engine.tick(ist(`${now.slice(0, 7)}9`));
+      };
+      await step('10:00', 105, 130, '10:05:05');
+      expect(sent).toHaveLength(3);
+      expect(sent[2].text).toContain('BOOK 1/3');
+      expect(sent[2].text).toContain('₹100 → ₹130   +30 pts');
+      expect(sent[2].text).toContain('2/3 left');
+      await step('10:05', 104, 120, '10:10:05');
+      expect(sent[3].text).toContain('beyond the base line');
+      await step('10:10', 99, 90, '10:15:05');
+      expect(sent).toHaveLength(5);
+      expect(sent[4].text).toContain('BACK IN THE CLOUD');
+      // (130 + 120 + 90) / 3 − 100
+      expect(sent[4].text).toContain('+13 points  (all parts)');
+      const closed = (await signals.findOne({ strategyId: own.id }).lean())!;
+      expect(closed).toMatchObject({ status: 'CLOSED', exitReason: 'CLOUD' });
+      expect(closed.points).toBeCloseTo((105 + 104 + 99) / 3 - 102, 2);
+      expect(sent.map((one) => one.text).join()).not.toMatch(/NaN|undefined/);
+    } finally {
+      STRATEGIES.splice(STRATEGIES.indexOf(own), 1);
+    }
+  });
+
+  it('Ichimoku Cloud: can be added with lots in threes, and its sample messages have no targets', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: '-100777' });
+    const body = { strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, slBufferPoints: 0 };
+    await expect(service.create('u1', { ...body, lots: 2 })).rejects.toThrow(/3, 6, 9/);
+    const { id } = await service.create('u1', body);
+    expect((await settings.findById(id))!.lots).toBe(3);
+    service.sampleGapMs = 0;
+    await service.test('u1', { strategyId: 'ICHIMOKU_CLOUD' });
+    expect(sent.length).toBeGreaterThanOrEqual(9);
+    expect(sent.map((one) => one.text).join()).not.toMatch(/TP1|TP2|NaN|undefined/);
+  });
+
   describe('free group', () => {
     const FREE = '-100777';
     /** An open signal bought at ₹120 with the target at ₹140; the index stays between its stop and target. */
@@ -501,7 +564,7 @@ describe('India Index Strategies alerts', () => {
     for (const strategy of STRATEGIES) {
       sent.length = 0;
       const result = await service.test('u1', { strategyId: strategy.id, underlying: 'BANKNIFTY' });
-      const expected = 5;
+      const expected = strategy.partExits ? 6 : 5;
       expect(result).toEqual({ ok: true, sent: expected });
       expect(sent).toHaveLength(expected);
       for (const message of sent) {
@@ -510,11 +573,13 @@ describe('India Index Strategies alerts', () => {
         expect(message.text).toContain(`#${strategyCode(strategy.id)}`);
         expect(message.text).toContain(' BANKNIFTY ');
       }
-      expect(sent.map((m) => m.html.endsWith(ALERT_DISCLAIMER))).toEqual([true, false, false, false, false]);
+      expect(sent.map((m) => m.html.endsWith(ALERT_DISCLAIMER))).toEqual([true, ...Array(expected - 1).fill(false)]);
       expect(sent.map((m) => m.text.split('\n')[2]).map((line) => line.replace(/^\S+ /, '').replace(/  ·  #\w+$/, '')))
-        .toEqual(['INDEX OPTION SIGNAL', 'ACTIVE', 'TP1 HIT', 'TP2 HIT', 'SETUP CANCELLED']);
-      // The card first, the next three reply to it; the cancelled one is a card of its own.
-      expect(sent.map((m) => m.replyTo)).toEqual([undefined, sent[0].id, sent[0].id, sent[0].id, undefined]);
+        .toEqual(strategy.partExits
+          ? ['INDEX OPTION SIGNAL', 'ACTIVE', 'BOOK 1/3', 'BOOK 1/3', 'EXIT: BACK IN THE CLOUD', 'SETUP CANCELLED']
+          : ['INDEX OPTION SIGNAL', 'ACTIVE', 'TP1 HIT', 'TP2 HIT', 'SETUP CANCELLED']);
+      // The card first, the next ones reply to it; the cancelled one is a card of its own.
+      expect(sent.map((m) => m.replyTo)).toEqual([undefined, ...Array(expected - 2).fill(sent[0].id), undefined]);
     }
     // With a free group: its samples go there too, without SL or targets.
     await channels.updateOne({ ownerId: 'u1' }, { freeChatId: '-100777' });

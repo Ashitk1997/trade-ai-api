@@ -166,10 +166,12 @@ export class DhanAdapter implements BrokerAdapter {
     return { segment: 'IDX_I', id: INDEX_ID[underlying] };
   }
 
-  candles(credentials: BrokerCredentials, underlying: Underlying, timeframe: Timeframe, now: number): Promise<Bar[]> {
-    if (!this.needsLogin()) return this.upstox.liveCandles(underlying, timeframe, now);
+  candles(
+    credentials: BrokerCredentials, underlying: Underlying, timeframe: Timeframe, now: number, days = LOOKBACK_DAYS,
+  ): Promise<Bar[]> {
+    if (!this.needsLogin()) return this.upstox.liveCandles(underlying, timeframe, now, days);
     return this.indexBars(
-      credentials, 'data', underlying, timeframe, istClock(now - LOOKBACK_DAYS * 86_400).day, istClock(now).day,
+      credentials, 'data', underlying, timeframe, istClock(now - days * 86_400).day, istClock(now).day,
     );
   }
 

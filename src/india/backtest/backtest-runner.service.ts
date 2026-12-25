@@ -11,7 +11,7 @@ import { BrokerAccount } from '../engine/schemas';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock } from '../market/session';
 import { findStrategy } from '../strategy/strategy.registry';
-import { Bar, Setup } from '../strategy/strategy.types';
+import { Bar, optionsOf, Setup } from '../strategy/strategy.types';
 import { Backtest, BacktestDocument, BacktestTrades, ended, itemsOf } from './backtest.schema';
 import { optionCharges } from './charges';
 import { impliedVolatility, nearestExpiry, OptionAt, optionPremium, tradesOn, volatilityFromVix } from './premium';
@@ -34,9 +34,26 @@ class CancelledError extends Error {}
 const shiftDay = (day: string, days: number) =>
   new Date(Date.parse(`${day}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 
+/** Every sale of a trade and its share of the position. */
+function salesOf({ partial, parts, exit }: FollowedTrade): Array<{ fill: Fill; share: number }> {
+  if (parts) return parts.map(({ fill }) => ({ fill, share: 1 / parts.length }));
+  return partial ? [{ fill: partial, share: 1 / 2 }, { fill: exit, share: 1 / 2 }] : [{ fill: exit, share: 1 }];
+}
+
+/** Rupees of each sell order: parts sold in the same minute are one order. */
+function orderValues(sales: Array<{ fill: Fill; share: number }>, prices: number[], quantity: number): number[] {
+  const orders = new Map<number, number>();
+  sales.forEach(({ fill, share }, i) => {
+    const time = fill.bar.time;
+    orders.set(time, (orders.get(time) ?? 0) + prices[i] * quantity * share);
+  });
+  return [...orders.values()];
+}
+
 /** The trade as the index saw it. */
-function describe({ setup, entry, partial, exit, reason }: Entered, underlying: Underlying): BacktestTrade {
-  const out = partial ? (partial.spot + exit.spot) / 2 : exit.spot;
+function describe(trade: Entered, underlying: Underlying): BacktestTrade {
+  const { setup, entry, partial, parts, exit, reason } = trade;
+  const out = salesOf(trade).reduce((sum, { fill, share }) => sum + fill.spot * share, 0);
   const step = STRIKE_STEP[underlying];
   return {
     side: setup.side,
@@ -45,7 +62,8 @@ function describe({ setup, entry, partial, exit, reason }: Entered, underlying: 
     spotEntry: setup.entry,
     spotStop: setup.stopLoss,
     ...(setup.target1 === undefined ? {} : { spotTarget1: setup.target1 }),
-    spotTarget: setup.target,
+    ...(setup.target !== undefined ? { spotTarget: setup.target } : {}),
+    ...(parts ? { parts: parts.map((part) => ({ at: part.fill.bar.time, spot: part.fill.spot, reason: part.reason })) } : {}),
     spotAtEntry: entry.spot,
     spotAtExit: exit.spot,
     exitReason: reason,
@@ -126,7 +144,9 @@ export class BacktestRunner {
     for (const [position, underlying] of underlyings.entries()) {
       /** `part`: how much of this index is done, 0 to 1. */
       const progress = (part: number) => this.progress(job, (100 * (position + part)) / underlyings.length);
-      const minutes = await this.minutes(job, underlying, call, progress);
+      const own = items.flatMap((item, i) => (item.underlying === underlying ? [{ item, strategy: strategies[i], result: results[i] }] : []));
+      const lookback = Math.max(LOOKBACK_DAYS, ...own.map(({ strategy }) => strategy.lookbackDays ?? 0));
+      const minutes = await this.minutes(job, underlying, call, progress, lookback);
       const byDay = new Map<string, Bar[]>();
       for (const bar of minutes) {
         const { day } = istClock(bar.time);
@@ -142,7 +162,6 @@ export class BacktestRunner {
         ? await this.publicLotSize(underlying, last, today) : (await call((_, broker) => broker.atmOption(underlying, last, 'CE', today))).lotSize;
       const quantity = job.lots * (lotSize ?? 0);
 
-      const own = items.flatMap((item, i) => (item.underlying === underlying ? [{ item, strategy: strategies[i], result: results[i] }] : []));
       const candles = new Map(own.map(({ item }) => [item.timeframe, [] as Bar[]]));
       for (const timeframe of candles.keys()) candles.set(timeframe, groupMinutes(minutes, timeframe));
       const tradingDays = new Set(minutes.map((bar) => istClock(bar.time).day));
@@ -155,7 +174,8 @@ export class BacktestRunner {
         for (const { item, strategy, result } of own) {
           const entered: Entered[] = [];
           const found = tradesOn(strategy, underlying, day, tradingDays) ? runDay(
-            strategy, { slBufferPoints: item.slBufferPoints }, candles.get(item.timeframe)!, byDay.get(day)!, item.timeframe, day, LOOKBACK_DAYS, item,
+            strategy, { slBufferPoints: item.slBufferPoints, ...optionsOf(item) }, candles.get(item.timeframe)!, byDay.get(day)!, item.timeframe, day,
+            strategy.lookbackDays ?? LOOKBACK_DAYS, item,
           ) : [];
           for (const { setup, result: followed } of found) {
             result.setups += 1;
@@ -174,7 +194,7 @@ export class BacktestRunner {
             const volatility = impliedVolatility(option, row.spotAtEntry, row.entryPrice);
             const at = (level: number) => optionPremium(option, level, volatility);
             row.stopPremium = at(row.spotStop);
-            row.targetPremium = at(row.spotTarget);
+            if (row.spotTarget !== undefined) row.targetPremium = at(row.spotTarget);
             if (row.spotTarget1 !== undefined) row.target1Premium = at(row.spotTarget1);
           }
           result.trades.push(...rows);
@@ -217,22 +237,30 @@ export class BacktestRunner {
 
   /** Adds what the option would have cost by calculation, and the result for `quantity` after charges. */
   private estimate(
-    { entry, partial, exit }: Entered, row: BacktestTrade, underlying: Underlying, quantity: number,
+    trade: Entered, row: BacktestTrade, underlying: Underlying, quantity: number,
     vix: (time: number) => number, tradingDays: Set<string>,
   ): void {
     const option = optionOf(row, nearestExpiry(underlying, istClock(row.entryAt).day, tradingDays));
     const priceAt = ({ bar: { time }, spot }: Fill) =>
       optionPremium({ ...option, time }, spot, volatilityFromVix(underlying, vix(time)));
-    row.entryPrice = priceAt(entry);
-    row.exitPrice = priceAt(exit);
-    if (partial) row.target1Price = priceAt(partial);
+    const sold = salesOf(trade);
+    const prices = sold.map(({ fill }) => priceAt(fill));
+    row.entryPrice = priceAt(trade.entry);
+    this.setPrices(row, trade, sold, prices);
     if (!quantity) return;
     const bought = row.entryPrice * quantity;
-    const sales = row.target1Price === undefined
-      ? [row.exitPrice * quantity] : [row.target1Price * (quantity / 2), row.exitPrice * (quantity / 2)];
+    const sales = orderValues(sold, prices, quantity);
     row.quantity = quantity;
     row.charges = optionCharges(underlying, bought, sales);
     row.estimate = round(sales.reduce((sum, value) => sum + value, 0) - bought - row.charges);
+  }
+
+  /** `exitPrice` is the last sale, or the average when the trade was sold in thirds (each price is then in `parts`). */
+  private setPrices(row: BacktestTrade, trade: Entered, sold: Array<{ share: number }>, prices: number[]): void {
+    row.exitPrice = trade.parts
+      ? round(prices.reduce((sum, price, i) => sum + price * sold[i].share, 0)) : prices[prices.length - 1];
+    if (trade.partial) row.target1Price = prices[0];
+    row.parts?.forEach((part, i) => { part.price = prices[i]; });
   }
 
   /** The lot size without a login, from the broker's public instrument file. Only an estimate needs it, so it may be missing. */
@@ -273,28 +301,34 @@ export class BacktestRunner {
     };
 
     for (const [i, row] of rows.entries()) {
-      const { entry, partial, exit } = entered[i];
       const { optionType, strike } = row;
       row.quantity = quantity;
-      const entryPrice = await priceAt(optionType, strike, entry);
-      const exitPrice = entryPrice === undefined ? undefined : await priceAt(optionType, strike, exit);
-      const target1Price = partial && exitPrice !== undefined ? await priceAt(optionType, strike, partial) : undefined;
-      if (entryPrice !== undefined && exitPrice !== undefined && (!partial || target1Price !== undefined)) {
-        const bought = entryPrice * quantity;
-        const sales = target1Price === undefined
-          ? [exitPrice * quantity] : [target1Price * (quantity / 2), exitPrice * (quantity / 2)];
-        const charges = optionCharges(underlying, bought, sales);
-        const net = round(sales.reduce((sum, value) => sum + value, 0) - bought - charges);
-        Object.assign(row, { entryPrice, exitPrice, charges, net }, target1Price === undefined ? {} : { target1Price });
+      const entryPrice = await priceAt(optionType, strike, entered[i].entry);
+      if (entryPrice === undefined) continue;
+      const sold = salesOf(entered[i]);
+      const prices: number[] = [];
+      // The last sale first: without its price the others are not needed.
+      for (const { fill } of [...sold].reverse()) {
+        const price = await priceAt(optionType, strike, fill);
+        if (price === undefined) break;
+        prices.unshift(price);
       }
+      if (prices.length < sold.length) continue;
+      const bought = entryPrice * quantity;
+      const sales = orderValues(sold, prices, quantity);
+      row.entryPrice = entryPrice;
+      this.setPrices(row, entered[i], sold, prices);
+      row.charges = optionCharges(underlying, bought, sales);
+      row.net = round(sales.reduce((sum, value) => sum + value, 0) - bought - row.charges);
     }
   }
 
   /** One-minute index candles, with the days before the start that a strategy needs to look back on. */
   private async minutes(
     job: BacktestDocument, underlying: Underlying, call: Call, progress: (part: number) => Promise<void>,
+    lookback: number,
   ): Promise<Bar[]> {
-    const from = shiftDay(job.from, -LOOKBACK_DAYS);
+    const from = shiftDay(job.from, -lookback);
     const out: Bar[] = [];
     let done = 0;
     for (let start = from; start <= job.to; start = shiftDay(start, CHUNK_DAYS)) {

@@ -1,5 +1,6 @@
 import { EXIT_LABEL } from '../engine/position-report';
 import { findStrategy } from '../strategy/strategy.registry';
+import { StrategyOptions } from '../strategy/strategy.types';
 import type { Backtest, BacktestItem } from './backtest.schema';
 import {
   BacktestFileModel, FileGroup, FileRow, FileTile, inr, istDay, istHm, periodLabel, pointsText, slug,
@@ -8,6 +9,13 @@ import type { BacktestTrade } from './report';
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
+/** The settings that differ from the strategy's own rules, in words; '' when none does. */
+export const changedOptions = (item: StrategyOptions) => [
+  item.rangeFilter === false ? 'consolidation filter off' : '',
+  item.strictLagging === false ? 'strict Chikou off' : '',
+  item.tradeSide && item.tradeSide !== 'BOTH' ? `${item.tradeSide} only` : '',
+  item.maxTradesPerDay ? `at most ${item.maxTradesPerDay} trades a day` : '',
+].filter(Boolean).join(', ');
 export const itemTitle = (item: BacktestItem) =>
   `${findStrategy(item.strategyId)?.name ?? item.strategyId} · ${item.underlying} ${item.timeframe}m${item.trailDistanceR === undefined ? '' : ' · trail'}`;
 
@@ -93,7 +101,7 @@ export function indiaBacktestModel(run: Backtest & { _id?: unknown }, items: Bac
       cells: [
         { text: istHm(row.entryAt), sub: `out ${istHm(row.exitAt)}` },
         { text: `${row.item.underlying} ${row.strike} ${row.optionType}`, sub: itemTitle(row.item) },
-        { text: `${row.spotAtEntry} → ${row.spotAtExit}`, sub: `SL ${row.spotStop}${row.spotTarget1 === undefined ? '' : ` · TP1 ${row.spotTarget1}`} · TP ${row.spotTarget}` },
+        { text: `${row.spotAtEntry} → ${row.spotAtExit}`, sub: `SL ${row.spotStop}${row.spotTarget1 === undefined ? '' : ` · TP1 ${row.spotTarget1}`}${row.spotTarget === undefined ? '' : ` · TP ${row.spotTarget}`}` },
         { text: premium, sub: row.quantity ? `qty ${row.quantity}` : '' },
         { text: backtestExitText(row) },
         { text: pointsText(row.points), tone: row.points },
@@ -102,6 +110,7 @@ export function indiaBacktestModel(run: Backtest & { _id?: unknown }, items: Bac
     };
   });
 
+  const changed = [...new Set(items.map(changedOptions).filter(Boolean))];
   const names = [...new Set(items.map((item) => findStrategy(item.strategyId)?.name ?? item.strategyId))];
   const indices = [...new Set(items.map((item) => item.underlying))];
   const title = items.length === 1 ? itemTitle(items[0]) : `${names.length} ${names.length === 1 ? 'strategy' : 'strategies'} · ${indices.join(', ')}`;
@@ -112,6 +121,8 @@ export function indiaBacktestModel(run: Backtest & { _id?: unknown }, items: Bac
       ? 'No real option prices were available: premiums marked ≈ are calculated from the index, India VIX and the days to expiry. Expect the real result to be lower.'
       : 'Real option prices from the broker. Every trade uses today’s lot size and charges (brokerage ₹20 per order, STT, exchange fees, GST, stamp duty).',
     ...(rows.some((row) => row.spotTarget1 !== undefined) ? ['Half is sold at TP1 and the stop loss then moves to the entry; points are the average of both halves.'] : []),
+    ...(rows.some((row) => row.parts) ? ['Ichimoku Cloud sells in thirds at the conversion line, base line and cloud; its exit price and points are averages.'] : []),
+    ...(changed.length ? [`Ichimoku Cloud settings: ${changed.join(' · ')}.`] : []),
   ];
 
   const head = [

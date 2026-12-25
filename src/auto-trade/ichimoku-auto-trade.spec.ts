@@ -1,0 +1,250 @@
+import { MetaRpcUnknownOutcomeError } from '../brokers/metarpc.types';
+import { scanIchimoku } from '../strategies/ichimoku-cloud.strategy';
+import type { PriceBar } from '../strategies/strategy.types';
+import { IchimokuContext, IchimokuDeps, IchimokuState, runIchimokuCycle, volumeAfterParts } from './ichimoku-auto-trade';
+
+const T0 = Date.parse('2026-01-05T00:00:00Z') / 1000;
+const M15 = 900;
+const SPREAD = 0.2;
+const path = (closes: number[]): PriceBar[] => closes.map((close, i) => {
+  const open = closes[i - 1] ?? close;
+  return { time: T0 + i * M15, open, high: Math.max(open, close) + 0.5, low: Math.min(open, close) - 0.5, close };
+});
+const steps = (from: number, count: number, step: number) => Array.from({ length: count }, (_, i) => from + (i + 1) * step);
+/** Falls, rises (a BUY), then falls back through all lines (and a SELL). */
+const BARS = path([...steps(300, 100, -1), ...steps(200, 80, 2), ...steps(360, 60, -2)]);
+/** A straight V puts the cloud far from price, so the stop limit is off. */
+const PARAMS = { maxStopAtr: 0 };
+const buy = scanIchimoku(BARS, PARAMS).trades.find((row) => row.side === 'BUY')!;
+const at = BARS.findIndex((bar) => bar.time === buy.time);
+const indexOf = (time: number) => BARS.findIndex((bar) => bar.time === time);
+
+/** An MT5 terminal: `now` candles are closed, and its stop is hit by any candle that touches it. */
+function terminal(volume = 0.03) {
+  const broker = {
+    closedBars: 0, positions: [] as Array<{ ticket: number; symbol: string; side: 'BUY' | 'SELL'; volume: number; stopLoss: number; comment: string }>,
+    orders: [] as Array<Record<string, unknown>>, closes: [] as number[], journal: [] as Array<Record<string, unknown>>, logs: [] as string[],
+    margin: 'HEDGING', saved: [] as string[],
+  };
+  let state: IchimokuState = {};
+  const deps = {
+    brokerAccounts: {
+      placeOrder: jest.fn(async (_o: string, _a: string, order: { symbol: string; side: 'BUY' | 'SELL'; volume: number; stopLoss: number; comment: string }) => {
+        broker.orders.push(order);
+        broker.positions.push({ ...order, ticket: 500 + broker.orders.length });
+        return { execution: { order: 500 + broker.orders.length, price: tick().ask } };
+      }),
+      closePosition: jest.fn(async (_o: string, _a: string, input: { ticket: number; volume?: number }) => {
+        const row = broker.positions.find((one) => one.ticket === input.ticket)!;
+        const lots = input.volume || row.volume;
+        broker.closes.push(lots);
+        row.volume = Math.round((row.volume - lots) * 100) / 100;
+        broker.positions = broker.positions.filter((one) => one.volume > 0);
+        return { execution: {} };
+      }),
+      lookupOrderByComment: jest.fn(async (_o: string, _a: string, { comment }: { comment: string }) => {
+        const row = broker.positions.find((one) => one.comment === comment);
+        return row ? { status: 'found', ticket: row.ticket, pending: false } : { status: 'not_found' };
+      }),
+    },
+    connections: {
+      // The forming candle is always there too.
+      priceHistory: jest.fn(async () => BARS.slice(0, broker.closedBars + 1)),
+      listPositions: jest.fn(async () => broker.positions),
+      accountSummary: jest.fn(async () => ({ marginMode: broker.margin })),
+      symbolSpecification: jest.fn(async () => ({ volumeMin: 0.01, volumeMax: 50, volumeStep: 0.01 })),
+      invalidateTerminalPositionReads: jest.fn(),
+    },
+    journal: { recordClose: jest.fn(async (row: Record<string, unknown>) => { broker.journal.push(row); }) },
+  };
+  const tick = () => {
+    const bid = BARS[broker.closedBars - 1].close;
+    return { bid, ask: bid + SPREAD };
+  };
+  /** One pass, `late` seconds after candle `closedBars - 1` closed. */
+  const pass = async (closedBars: number, more: Partial<IchimokuContext> = {}, late = 10) => {
+    broker.closedBars = closedBars;
+    const last = BARS[closedBars - 1];
+    broker.positions = broker.positions.filter((row) => row.symbol !== 'XAUUSD' || row.comment === 'other'
+      || last.time <= buy.time || (row.side === 'BUY' ? last.low > row.stopLoss : last.high < row.stopLoss));
+    const result = await runIchimokuCycle(deps as unknown as IchimokuDeps, {
+      ownerId: 'o', accountId: 'a', account: { platform: 'MT5', terminalId: 't' } as never, symbol: 'XAUUSD', timeframe: 15, volume, slippage: 30,
+      params: PARAMS, state, allowEntries: true, tick: async () => tick(),
+      persist: async (next) => { broker.saved.push(next.trade?.status ?? 'none'); state = structuredClone(next); },
+      log: (kind, message) => broker.logs.push(`${kind} ${message}`),
+      nowSec: last.time + M15 + late, ...more,
+    });
+    state = structuredClone(result.state);
+    return result;
+  };
+  return { broker, deps, pass, state: () => state, setState: (next: IchimokuState) => { state = next; } };
+}
+
+describe('Ichimoku Cloud auto trade on MT5', () => {
+  it('trades exactly what the backtest finds: same entries, thirds on the same candles', async () => {
+    const run = terminal();
+    const seen: Array<{ part: string; time: number }> = [];
+    for (let i = 90; i < BARS.length; i += 1) {
+      const before = run.state().trade?.closed.length ?? 0;
+      const open = Boolean(run.state().trade);
+      await run.pass(i + 1);
+      const now = run.state().trade;
+      if (now && now.closed.length > before) seen.push({ part: now.closed.at(-1)!.part, time: BARS[i].time });
+      if (open && !now) seen.push({ part: 'CLOUD', time: BARS[i].time });
+      await run.pass(i + 1, {}, 55); // a second pass on the same candle does nothing
+    }
+    const expected = scanIchimoku(BARS, PARAMS).trades;
+    expect(run.broker.orders.map((order) => order.side)).toEqual(expected.map((trade) => trade.side));
+    const which = expected.indexOf(expected.find((trade) => trade.time === buy.time)!);
+    expect(run.broker.orders[which]).toMatchObject({ symbol: 'XAUUSD', volume: 0.03, comment: `TAI-ICH-${buy.time}-B` });
+    expect(run.broker.orders[which].stopLoss).toBeCloseTo(buy.stopLoss, 2);
+    expect(run.broker.orders[which].takeProfit).toBeUndefined();
+    // Parts that leave on the same candle are one close.
+    const legs = expected.flatMap((trade) => trade.legs).map(({ reason, time }) => ({ part: reason as string, time }));
+    expect(seen).toEqual(legs.filter((leg, i) => leg.time !== legs[i + 1]?.time));
+    expect(Math.round(100 * run.broker.closes.reduce((sum, lots) => sum + lots, 0))).toBe(3 * expected.filter((trade) => !trade.open).length);
+    const row = run.broker.journal.find((one) => one.ticket === 501 + which)!;
+    expect(row).toMatchObject({ volume: 0.03, exitReason: 'OTHER', strategyId: 'ICHIMOKU_CLOUD' });
+    expect(row.exitPrice).toBeCloseTo(buy.legs.reduce((sum, leg) => sum + leg.price / 3, 0), 1);
+  });
+
+  it('starts from the next candle, and does not enter late', async () => {
+    const started = terminal();
+    await started.pass(at + 1);
+    await started.pass(at + 1, {}, 60);
+    expect(started.broker.orders).toHaveLength(0);
+    const late = terminal();
+    await late.pass(at);
+    expect((await late.pass(at + 1, {}, 600)).note).toMatch(/candle closed 10 minutes ago/);
+    expect(late.broker.orders).toHaveLength(0);
+  });
+
+  const enter = async (volume?: number) => {
+    const run = terminal(volume);
+    await run.pass(at);
+    await run.pass(at + 1);
+    expect(run.broker.orders).toHaveLength(1);
+    return run;
+  };
+  const [first, second, cloud] = buy.legs.map((leg) => indexOf(leg.time));
+
+  it('saves the trade before the order is sent, and never sends an unconfirmed one again', async () => {
+    const run = terminal();
+    await run.pass(at);
+    run.deps.brokerAccounts.placeOrder.mockImplementationOnce(async (_o, _a, order) => {
+      expect(run.broker.saved).toEqual(['SENDING']);
+      run.broker.orders.push(order);
+      run.broker.positions.push({ ...order, ticket: 900 });
+      throw new MetaRpcUnknownOutcomeError('/OrderSend');
+    });
+    await run.pass(at + 1);
+    expect(run.state().trade).toMatchObject({ status: 'UNKNOWN' });
+    await run.pass(at + 1, {}, 55);
+    expect(run.state().trade).toMatchObject({ status: 'OPEN', ticket: 900 });
+    expect(run.broker.orders).toHaveLength(1);
+    // Never found: given up after 15 minutes, without a second order.
+    const lost = terminal();
+    await lost.pass(at);
+    lost.deps.brokerAccounts.placeOrder.mockRejectedValueOnce(new MetaRpcUnknownOutcomeError('/OrderSend'));
+    await lost.pass(at + 1);
+    await lost.pass(at + 3);
+    expect(lost.state().trade).toBeUndefined();
+    expect(lost.deps.brokerAccounts.placeOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a refused order', async () => {
+    const run = terminal();
+    await run.pass(at);
+    run.deps.brokerAccounts.placeOrder.mockRejectedValueOnce(new Error('No money'));
+    await run.pass(at + 1);
+    expect(run.state()).toMatchObject({ entriesToday: 0 });
+    expect(run.state().trade).toBeUndefined();
+    expect(run.broker.logs.at(-1)).toMatch(/ERROR BUY 0.03 XAUUSD was not placed: No money/);
+  });
+
+  it('a close without an answer is checked first, so a third is never closed twice', async () => {
+    const run = await enter();
+    const close = run.deps.brokerAccounts.closePosition.getMockImplementation()!;
+    run.deps.brokerAccounts.closePosition.mockImplementationOnce(async (...args) => {
+      await close(...args);
+      throw new MetaRpcUnknownOutcomeError('/OrderClose');
+    });
+    await run.pass(first + 1);
+    await run.pass(first + 1, {}, 55);
+    expect(run.broker.closes).toEqual([0.01]);
+    expect(run.broker.positions[0].volume).toBe(0.02);
+    // Refused: tried again.
+    run.deps.brokerAccounts.closePosition.mockRejectedValueOnce(new Error('Requote'));
+    await run.pass(second + 1);
+    expect(run.broker.closes).toEqual([0.01]);
+    await run.pass(second + 1, {}, 55);
+    expect(run.broker.closes).toEqual([0.01, 0.01]);
+  });
+
+  it('lots closed by hand count as sold', async () => {
+    const run = await enter();
+    run.broker.positions[0].volume = 0.02;
+    await run.pass(first + 1);
+    expect(run.broker.closes).toEqual([]);
+    await run.pass(second + 1);
+    expect(run.broker.closes).toEqual([0.01]);
+  });
+
+  it('small lots: 0.02 closes half at the base line, 0.01 only at the cloud', async () => {
+    const two = await enter(0.02);
+    for (const i of [first, second, cloud]) await two.pass(i + 1);
+    expect(two.broker.closes).toEqual([0.01, 0.01]);
+    const one = await enter(0.01);
+    for (const i of [first, second]) await one.pass(i + 1);
+    expect(one.broker.closes).toEqual([]);
+    await one.pass(cloud + 1);
+    expect(one.broker.closes).toEqual([0.01]);
+    expect(volumeAfterParts({ volume: 1, volumeStep: 0.1, volumeMin: 0.1 }, 1)).toBe(0.3);
+    expect(volumeAfterParts({ volume: 0.2, volumeStep: 0.01, volumeMin: 0.1 }, 1)).toBe(0);
+  });
+
+  it('a position closed by the broker stop is written down once, after a second look', async () => {
+    const run = await enter();
+    const kept = run.broker.positions;
+    run.broker.positions = [];
+    await run.pass(at + 2);
+    expect(run.state().trade).toMatchObject({ missing: 1 });
+    run.broker.positions = kept; // the terminal had only answered empty
+    await run.pass(at + 2, {}, 55);
+    expect(run.state().trade?.missing).toBeUndefined();
+    run.broker.positions = [];
+    const stop = Number(run.broker.orders[0].stopLoss);
+    const tick = async () => ({ bid: stop - 1, ask: stop - 0.8 });
+    await run.pass(at + 3, { tick });
+    await run.pass(at + 3, { tick }, 55);
+    expect(run.state().trade).toBeUndefined();
+    expect(run.broker.journal).toEqual([expect.objectContaining({ exitReason: 'SL', exitPrice: stop })]);
+  });
+
+  it('after a stop or a change of symbol the open trade still ends by its own rules, and none is opened', async () => {
+    const run = await enter();
+    const other = { allowEntries: false, symbol: 'EURUSD', timeframe: 60, params: {} };
+    for (const i of [first, second, cloud]) await run.pass(i + 1, other);
+    expect(run.broker.closes).toEqual([0.01, 0.01, 0.01]);
+    expect(run.deps.connections.priceHistory).toHaveBeenLastCalledWith('MT5', 't', expect.objectContaining({ symbol: 'XAUUSD', timeframe: 15 }));
+    for (let i = cloud + 1; i < BARS.length; i += 1) await run.pass(i + 1, { allowEntries: false });
+    expect(run.broker.orders).toHaveLength(1);
+  });
+
+  it('keeps the chosen side and the daily limit, and stays out of a merged (netting) position', async () => {
+    const sells = terminal();
+    await sells.pass(at, { params: { ...PARAMS, tradeSide: 2 } });
+    await sells.pass(at + 1, { params: { ...PARAMS, tradeSide: 2 } });
+    expect(sells.broker.orders).toHaveLength(0);
+    const limited = terminal();
+    await limited.pass(at);
+    limited.setState({ ...limited.state(), day: Math.floor(buy.time / 86_400), entriesToday: 1 });
+    expect((await limited.pass(at + 1, { params: { ...PARAMS, maxTradesPerDay: 1 } })).note).toMatch(/already taken today/);
+    const netting = terminal();
+    netting.broker.margin = 'NETTING';
+    netting.broker.positions = [{ ticket: 7, symbol: 'XAUUSD', side: 'BUY', volume: 1, stopLoss: 0, comment: 'other' }];
+    await netting.pass(at);
+    expect((await netting.pass(at + 1)).note).toMatch(/no hedging/);
+    expect(netting.broker.orders).toHaveLength(0);
+  });
+});

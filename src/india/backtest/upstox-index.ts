@@ -17,6 +17,8 @@ const BASE_V2 = 'https://api.upstox.com/v2';
 /** Keys asked for in this time are fetched together, so all accounts share one request. */
 const WANTED_MS = 10_000;
 const PAUSE_MS = 5_000;
+/** Days asked for in one request of one-minute candles. */
+const MONTH_DAYS = 28;
 
 /** One strike of the Upstox option chain: open interest now and at the last close, and the last price. */
 export interface ChainSide {
@@ -133,23 +135,23 @@ export class UpstoxIndex {
   }
 
   /**
-   * Finished index candles of the last `LOOKBACK_DAYS` days up to `now` (epoch seconds), built from one-minute candles
+   * Finished index candles of the last `days` days up to `now` (epoch seconds), built from one-minute candles
    * exactly like a backtest does. A candle is left out until its last minute has arrived.
    */
-  async liveCandles(underlying: Underlying, timeframe: Timeframe, now: number): Promise<Bar[]> {
-    const minutes = [...await this.pastMinutes(underlying, now), ...await this.todayMinutes(underlying, now)]
+  async liveCandles(underlying: Underlying, timeframe: Timeframe, now: number, days = LOOKBACK_DAYS): Promise<Bar[]> {
+    const minutes = [...await this.pastMinutes(underlying, now, days), ...await this.todayMinutes(underlying, now)]
       .filter((bar) => bar.time + 60 <= now);
     const newest = minutes[minutes.length - 1];
     return groupMinutes(minutes, timeframe).filter((bar) => bar.time + timeframe * 60 <= newest.time + 60);
   }
 
   /** The days before today do not change, so they are read once a day. */
-  private pastMinutes(underlying: Underlying, now: number): Promise<Bar[]> {
-    const key = `${underlying}:${istClock(now).day}`;
+  private pastMinutes(underlying: Underlying, now: number, days: number): Promise<Bar[]> {
+    const key = `${underlying}:${days}:${istClock(now).day}`;
     let bars = this.past.get(key);
     if (!bars) {
-      for (const old of this.past.keys()) if (old.startsWith(`${underlying}:`)) this.past.delete(old);
-      bars = this.completePast(underlying, now);
+      for (const old of this.past.keys()) if (old.startsWith(`${underlying}:${days}:`)) this.past.delete(old);
+      bars = this.completePast(underlying, now, days);
       this.past.set(key, bars);
       bars.catch(() => this.past.delete(key));
     }
@@ -160,8 +162,13 @@ export class UpstoxIndex {
    * Upstox publishes a day's candles some hours after it ended. Without the last trading day a strategy would take the
    * high and low of an older one, so this fails until they are there.
    */
-  private async completePast(underlying: Underlying, now: number): Promise<Bar[]> {
-    const bars = await this.minutes(underlying, istClock(now - LOOKBACK_DAYS * 86_400).day, istClock(now - 86_400).day);
+  private async completePast(underlying: Underlying, now: number, days: number): Promise<Bar[]> {
+    const bars: Bar[] = [];
+    // One request holds at most a month.
+    for (let back = days; back >= 1; back -= MONTH_DAYS) {
+      const last = Math.max(1, back - MONTH_DAYS + 1);
+      bars.push(...await this.minutes(underlying, istClock(now - back * 86_400).day, istClock(now - last * 86_400).day));
+    }
     const newest = bars.length ? istClock(bars[bars.length - 1].time).day : '';
     for (let back = 1; back <= LOOKBACK_DAYS; back += 1) {
       const { day, weekday } = istClock(now - back * 86_400);
@@ -225,6 +232,42 @@ export class UpstoxIndex {
       .map((row) => ({ strike: Number(row.strike_price), call: side(row.call_options), put: side(row.put_options) }))
       .sort((a, b) => a.strike - b.strike);
     return { expiry, spot: Number(data?.[0]?.underlying_spot_price ?? 0), rows };
+  }
+
+  /**
+   * Many NSE stocks (at most 500 keys) in one request: the last price, the one-minute candle before the current one and
+   * the current one. Candle times are epoch seconds of the candle's start.
+   */
+  async stockMinutes(keys: string[]): Promise<Map<string, { price: number; candles: Bar[] }>> {
+    return this.ohlc(keys, 'I1');
+  }
+
+  /** Today's day candle of many stocks (at most 500 keys), started at IST midnight. */
+  async stockDays(keys: string[]): Promise<Map<string, { price: number; candles: Bar[] }>> {
+    return this.ohlc(keys, '1d');
+  }
+
+  private async ohlc(keys: string[], interval: 'I1' | '1d') {
+    type Candle = { open: number; high: number; low: number; close: number; ts: number } | null;
+    const data = await this.get<Record<string, { last_price: number; instrument_token: string; prev_ohlc?: Candle; live_ohlc?: Candle }>>(
+      `${BASE}/market-quote/ohlc?interval=${interval}&instrument_key=${encodeURIComponent(keys.join(','))}`, 'stock prices', 15_000,
+    );
+    return new Map(Object.values(data ?? {}).map((row) => [row.instrument_token, {
+      price: row.last_price,
+      candles: [row.prev_ohlc, row.live_ohlc].flatMap((one) => (one && one.close > 0
+        ? [{ time: one.ts / 1000, open: one.open, high: one.high, low: one.low, close: one.close }] : [])),
+    }] as const));
+  }
+
+  /** Finished days of one stock, both days included: 15 and 30 minute or day candles. */
+  stockHistory(key: string, candle: 15 | 30 | 'day', from: string, to: string): Promise<Bar[]> {
+    const unit = candle === 'day' ? 'days/1' : `minutes/${candle}`;
+    return this.candleRows(`${BASE}/historical-candle/${encodeURIComponent(key)}/${unit}/${to}/${from}`, 20_000);
+  }
+
+  /** Today's 15-minute candles of one stock, the one still forming included. */
+  stockToday(key: string): Promise<Bar[]> {
+    return this.candleRows(`${BASE}/historical-candle/intraday/${encodeURIComponent(key)}/minutes/15`, 15_000);
   }
 
   /** Accounts that ask in the same moment share one request. */

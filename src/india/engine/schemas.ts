@@ -56,6 +56,11 @@ export class Deployment {
   @Prop({ default: false }) trailRemoveTarget!: boolean;
   /** Strategies with entryUntil (India Fusion AI): no new setup from this IST time ("HH:MM"). */
   @Prop() entryUntil?: string;
+  /** Settings of a configurable strategy (StrategyOptions); missing = the strategy's own rule. */
+  @Prop() rangeFilter?: boolean;
+  @Prop() strictLagging?: boolean;
+  @Prop({ type: String, enum: ['BUY', 'SELL', 'BOTH'] }) tradeSide?: 'BUY' | 'SELL' | 'BOTH';
+  @Prop() maxTradesPerDay?: number;
   /** Set by the API from the user's role: platform staff may use paid strategies without the plan feature. */
   @Prop({ default: false }) staff!: boolean;
 }
@@ -66,6 +71,8 @@ export type TradeMode = 'PAPER' | 'LIVE';
 export type TradeStatus = 'WAITING' | 'OPEN' | 'CLOSED' | 'CANCELLED';
 export type ExitReason =
   | 'TARGET' | 'STOP_LOSS' | 'BREAKEVEN' | 'TRAILING_STOP' | 'SQUARE_OFF' | 'MANUAL' | 'LATE_SQUARE_OFF' | 'EXPIRED_NO_PRICE'
+  /** A strategy with its own exits closed the rest. */
+  | 'CLOUD'
   | 'INVALIDATED' | 'MISSED' | 'SESSION_END' | 'STOPPED' | 'PLAN_ENDED' | 'REVERSED'
   // Live only
   | 'DAILY_LOSS_LIMIT' | 'BROKER_STOP' | 'ORDER_REJECTED' | 'NOT_FILLED' | 'LIVE_BLOCKED' | 'NO_POSITION';
@@ -99,6 +106,13 @@ export interface LiveOrder {
  */
 export type LiveStep = 'ENTERING' | 'HOLDING' | 'EXITING';
 
+export interface PartSale {
+  part: string;
+  at: Date;
+  quantity: number;
+  price: number;
+}
+
 /** One setup and, when the index triggers it, the option bought for it. */
 @Schema({ collection: 'trades', timestamps: true })
 export class Trade {
@@ -121,7 +135,8 @@ export class Trade {
   @Prop({ required: true }) spotStop!: number;
   /** Only for strategies that sell half first; the stop is then moved to the entry. */
   @Prop() spotTarget1?: number;
-  @Prop({ required: true }) spotTarget!: number;
+  /** Missing when the strategy has its own exits. */
+  @Prop() spotTarget?: number;
 
   /** The option, set when the index reaches the entry. */
   @Prop() optionSegment?: string;
@@ -145,6 +160,15 @@ export class Trade {
   /** Sold at the first target. `quantity` stays the bought total. */
   @Prop() target1Quantity?: number;
   @Prop() target1Price?: number;
+  /**
+   * Strategies with their own exits (part-exits.ts): start of the last candle read, the parts it says to sell (one third
+   * each), the reason to sell the rest, and the sales made. Their total and average are also in target1Quantity and
+   * target1Price, so profit and charges are counted as with TP1; target1Done stays false (the stop does not move).
+   */
+  @Prop() partsReadTo?: number;
+  @Prop({ type: [String], default: undefined }) partsDue?: string[];
+  @Prop() partExit?: string;
+  @Prop({ type: [Object], default: undefined }) partSales?: PartSale[];
   @Prop() spotAtExit?: number;
   @Prop() exitPrice?: number;
   @Prop() exitAt?: Date;
@@ -167,7 +191,10 @@ export class Trade {
   @Prop() openQuantity?: number;
   @Prop() lotSize?: number;
   @Prop() exitQuantity?: number;
-  /** The exit being made: T1 sells half, anything else sells all. */
+  /**
+   * The exit being made: T1 sells half, PART sells thirds (both until `exitQuantity` is sold in all), anything else
+   * sells all.
+   */
   @Prop() pendingExit?: string;
   /** Index distance from entry to the strategy's stop when the option was bought, for the broker stop. */
   @Prop() riskPoints?: number;

@@ -4,8 +4,9 @@ import { impliedVolatility, optionPremium } from '../backtest/premium';
 export interface PremiumPlan {
   entry: number;
   stop: number;
-  target1: number;
-  target: number;
+  /** Missing when the strategy has no target. */
+  target1?: number;
+  target?: number;
 }
 
 /**
@@ -17,7 +18,7 @@ export function premiumPlan(
   option: { optionType: OptionType; strike: number; expiry: string },
   spot: number,
   ltp: number,
-  levels: { stop: number; target1?: number; target: number },
+  levels: { stop: number; target1?: number; target?: number },
   now: number,
 ): PremiumPlan {
   const at = { type: option.optionType, strike: option.strike, expiry: option.expiry, time: now };
@@ -26,8 +27,7 @@ export function premiumPlan(
   return {
     entry: ltp,
     stop: price(levels.stop),
-    target1: price(levels.target1 ?? (spot + levels.target) / 2),
-    target: price(levels.target),
+    ...(levels.target === undefined ? {} : { target1: price(levels.target1 ?? (spot + levels.target) / 2), target: price(levels.target) }),
   };
 }
 
@@ -39,7 +39,7 @@ export function setupPremiumPlan(
   option: { optionType: OptionType; strike: number; expiry: string },
   spot: number,
   ltp: number,
-  levels: { entry: number; stop: number; target1?: number; target: number },
+  levels: { entry: number; stop: number; target1?: number; target?: number },
   now: number,
 ): PremiumPlan {
   const at = { type: option.optionType, strike: option.strike, expiry: option.expiry, time: now };
@@ -48,7 +48,8 @@ export function setupPremiumPlan(
   return {
     entry: price(levels.entry),
     stop: price(levels.stop),
-    target1: price(levels.target1 ?? (levels.entry + levels.target) / 2),
-    target: price(levels.target),
+    ...(levels.target === undefined ? {} : {
+      target1: price(levels.target1 ?? (levels.entry + levels.target) / 2), target: price(levels.target),
+    }),
   };
 }

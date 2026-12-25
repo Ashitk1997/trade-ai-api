@@ -5,6 +5,7 @@ import { StrategyId, STRATEGY_IDS } from '../strategies/strategy.types';
 import { ManagedTradePlan } from './auto-trade-trailing.util';
 import type { PyramidSetup } from './auto-trade-pyramid.util';
 import { TelegramWatchEntry } from './telegram-watch.types';
+import type { IchimokuState } from './ichimoku-auto-trade';
 import type { PdLimitOrderRecord } from '../liquidity-sweep-fvg/pd-limit-orders';
 
 export type AutoTradeDocument = HydratedDocument<AutoTradeSession>;
@@ -373,6 +374,10 @@ export class AutoTradeSession {
   /** PDH_PDL_FVG_FIB broker/paper limit orders (latest 50). */
   @Prop({ type: SchemaTypes.Mixed, default: [] })
   pdLimitOrders!: PdLimitOrderRecord[];
+
+  /** ICHIMOKU_CLOUD: the last candle checked, today's entries and the open trade (ichimoku-auto-trade.ts). */
+  @Prop({ type: SchemaTypes.Mixed })
+  ichimoku?: IchimokuState;
 }
 
 export const AutoTradeSessionSchema = SchemaFactory.createForClass(AutoTradeSession);

@@ -219,7 +219,8 @@ describe('Strategy performance', () => {
     const website = (await service.forexEngine(true))!;
     expect(website.rows.map((row) => row.strategyId)).not.toEqual(expect.arrayContaining(['PDH_PDL_BREAKOUT_FVG']));
     expect(website.rows.map((row) => row.strategyId)).not.toEqual(expect.arrayContaining(['SMC_GOLD_CHALLENGE']));
-    expect(website.rows).toHaveLength(ENGINE_STRATEGY_IDS.length - 2);
+    expect(website.rows.map((row) => row.strategyId)).not.toEqual(expect.arrayContaining(['ICHIMOKU_CLOUD']));
+    expect(website.rows).toHaveLength(ENGINE_STRATEGY_IDS.length - 3);
     // Fresh: not run again within the day.
     expect(await service.refreshForexEngine(at('2026-12-18T15:00:00+05:30'))).toBe(false);
   });

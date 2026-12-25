@@ -118,8 +118,8 @@ export interface BrokerAdapter {
   /** A fresh token before the current one expires, when the broker supports it. */
   renewToken?(credentials: BrokerCredentials): Promise<string>;
   indexRef(underlying: Underlying): InstrumentRef;
-  /** Index candles, oldest first. May include the candle still forming. */
-  candles(credentials: BrokerCredentials, underlying: Underlying, timeframe: Timeframe, now: number): Promise<Bar[]>;
+  /** Index candles of the last `days` (default LOOKBACK_DAYS), oldest first. May include the candle still forming. */
+  candles(credentials: BrokerCredentials, underlying: Underlying, timeframe: Timeframe, now: number, days?: number): Promise<Bar[]>;
   /** Last prices keyed by priceKey(); instruments without a price are left out. */
   prices(credentials: BrokerCredentials, refs: InstrumentRef[]): Promise<Map<string, number>>;
   /** Backtest: index candles of past days, both days included, at most 90 days. */

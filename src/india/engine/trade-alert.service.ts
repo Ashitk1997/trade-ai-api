@@ -4,6 +4,7 @@ import { Model } from 'mongoose';
 import { PushNotificationService } from '../../notifications/push-notification.service';
 import type { NotificationKind } from '../../notifications/notification.types';
 import { INDIA_CONNECTION } from '../india-database.module';
+import { PART_LABEL } from './part-exits';
 import { Trade } from './schemas';
 
 const CHECK_MS = 5_000;
@@ -11,7 +12,7 @@ const CHECK_MS = 5_000;
 const RECENT_MS = 2 * 60_000;
 
 const EXIT_TITLE: Record<string, string> = {
-  TARGET: 'Target hit', STOP_LOSS: 'Stop loss hit', BREAKEVEN: 'Breakeven hit', TRAILING_STOP: 'Trailing SL hit', SQUARE_OFF: 'Closed at 3:15', MANUAL: 'Closed by you',
+  TARGET: 'Target hit', CLOUD: 'Back in the cloud', STOP_LOSS: 'Stop loss hit', BREAKEVEN: 'Breakeven hit', TRAILING_STOP: 'Trailing SL hit', SQUARE_OFF: 'Closed at 3:15', MANUAL: 'Closed by you',
   LATE_SQUARE_OFF: 'Closed late', EXPIRED_NO_PRICE: 'Expired without a price',
 };
 const rupees = (value: number) => `${value < 0 ? '-' : '+'}₹${Math.abs(value).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -45,24 +46,34 @@ export class TradeAlertService implements OnApplicationBootstrap, OnApplicationS
     const since = new Date(now - RECENT_MS);
     for (const [key, at] of this.sent) if (at < since.getTime()) this.sent.delete(key);
     const rows = await this.trades
-      .find({ $or: [{ entryAt: { $gt: since } }, { target1At: { $gt: since } }, { exitAt: { $gt: since } }] })
+      .find({ $or: [{ entryAt: { $gt: since } }, { target1At: { $gt: since } }, { 'partSales.at': { $gt: since } }, { exitAt: { $gt: since } }] })
       .lean().exec();
     for (const trade of rows) {
       const id = String(trade._id);
+      const label = trade.mode === 'LIVE' ? 'Live trade' : 'Paper trade';
       const levels = `Index entry ${trade.spotEntry}, SL ${trade.spotStop}, `
-        + (trade.spotTarget1 === undefined ? `target ${trade.spotTarget}` : `TP1 ${trade.spotTarget1}, TP2 ${trade.spotTarget}`);
+        + (trade.spotTarget === undefined ? 'sold in thirds at the conversion line, base line and cloud'
+          : trade.spotTarget1 === undefined ? `target ${trade.spotTarget}` : `TP1 ${trade.spotTarget1}, TP2 ${trade.spotTarget}`);
       if (trade.entryAt && trade.entryAt > since) {
         this.send(trade, `${id}:entry`, trade.entryAt, 'info', `Bought ${trade.optionSymbol}`,
-          `Paper trade: ${trade.quantity} at ₹${trade.entryPrice}. ${levels}.`);
+          `${label}: ${trade.quantity} at ₹${trade.entryPrice}. ${levels}.`);
       }
       if (trade.target1At && trade.target1At > since) {
         this.send(trade, `${id}:target1`, trade.target1At, 'success', `TP1 hit: ${trade.optionSymbol}`,
-          `Paper trade: sold ${trade.target1Quantity} at ₹${trade.target1Price}. The stop loss is now at the entry, ${trade.spotEntry}.`);
+          `${label}: sold ${trade.target1Quantity} at ₹${trade.target1Price}. The stop loss is now at the entry, ${trade.spotEntry}.`);
+      }
+      for (const sale of trade.partSales ?? []) {
+        const at = new Date(sale.at);
+        if (at > since) {
+          this.send(trade, `${id}:part:${sale.part}`, at, sale.price >= (trade.entryPrice ?? 0) ? 'success' : 'warn',
+            `Sold one third: ${trade.optionSymbol}`,
+            `${label}: ${sale.quantity} at ₹${sale.price}. The index closed beyond the ${PART_LABEL[sale.part] ?? sale.part}.`);
+        }
       }
       if (trade.exitAt && trade.exitAt > since) {
         const result = trade.pnl === undefined ? 'The result is unknown.' : `Result ${rupees(trade.pnl)} before charges.`;
         this.send(trade, `${id}:exit`, trade.exitAt, (trade.pnl ?? 0) >= 0 ? 'success' : 'warn',
-          `${EXIT_TITLE[trade.exitReason ?? ''] ?? 'Closed'}: ${trade.optionSymbol}`, `Paper trade. ${result}`);
+          `${EXIT_TITLE[trade.exitReason ?? ''] ?? 'Closed'}: ${trade.optionSymbol}`, `${label}. ${result}`);
       }
     }
   }

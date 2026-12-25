@@ -9,6 +9,7 @@ import { evaluateXauusdSessionBreakoutLive } from './xauusd-session-breakout.str
 import { evaluateBreakoutRetestFibLive } from './breakout-retest-fib.strategy';
 import { evaluatePdFvgFibVpLive } from './pd-fvg-fib-vp.strategy';
 import { evaluatePdMidSweepLive, PD_MID_SWEEP_ID } from './pd-mid-sweep.strategy';
+import { evaluateIchimokuLive } from './ichimoku-cloud.live';
 import { evaluateRangeTradingLive } from './range-trading.strategy';
 import { evaluateGoldScalpSweepLive } from './gold-scalp-sweep.strategy';
 import { evaluateGoldScalpingH1Live } from './gold-scalping-h1.strategy';
@@ -84,6 +85,7 @@ function barSignal(strategyId: StrategyId, bars: PriceBar[], index: number, para
     case 'PDH_PDL_FVG_FIB':
     case 'PDH_PDL_BREAKOUT_FVG':
     case 'PDH_PDL_MID_SWEEP':
+    case 'ICHIMOKU_CLOUD':
     case 'MTF_TREND_FOLLOWING':
     case 'SMART_SR_BREAKOUT':
     case 'XAUUSD_MRPC_SCALP':
@@ -181,6 +183,10 @@ export function evaluateLiveSignal(context: LiveStrategyContext): LiveSignalEval
       return { signal: 'HOLD', note: 'PDH/PDL 50% Sweep is waiting for M15 history.' };
     }
     return evaluatePdMidSweepLive({ symbol: context.symbol, params, bars, d1Bars: context.d1Bars });
+  }
+
+  if (strategyId === 'ICHIMOKU_CLOUD') {
+    return evaluateIchimokuLive({ symbol: context.symbol, params, bars: bars ?? [] });
   }
 
   if (strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3') {

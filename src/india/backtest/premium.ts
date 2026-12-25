@@ -4,12 +4,51 @@ import { Strategy } from '../strategy/strategy.types';
 /**
  * Calculated option prices (Black-Scholes) for backtests without a broker login: prices of expired options are
  * not free. The volatility comes from India VIX, which is the NIFTY's; FACTOR fits it to at-the-money options of
- * each index. Checked against real prices of 25 November to 15 December 2026: usually within 10 to 15 percent.
+ * each index. Checked against real prices of 25 November to 24 December 2026 (ATM call plus put, 94 contract days):
+ * about 4 percent off on average, and from 09:20 to 15:20 they lost 2.6 percent here and 2.7 percent in the market.
  */
-const FACTOR: Record<Underlying, number> = { NIFTY: 0.95, BANKNIFTY: 1.12, SENSEX: 1.05 };
+const FACTOR: Record<Underlying, number> = { NIFTY: 1.04, BANKNIFTY: 1.26, SENSEX: 1.04 };
 const RATE = 0.065;
 const YEAR = 365 * 86_400;
 const TICK = 0.05;
+
+/**
+ * An option loses its time value while the market moves, not evenly around the clock: counted in calendar hours the
+ * session would be a quarter of a day, and every bought option would look too good by the evening. So time to expiry is
+ * counted in trading days, split as the squared moves of the three indices were in 2022 to 2026.
+ */
+const TRADING_DAYS = 252;
+const SESSION = 0.52;
+const NIGHT = 0.25;
+const WEEKEND = 0.45;
+/** The session in half hours from 09:15 (the last one is 15 minutes): the open and the last hour move most. */
+const HALF_HOURS = [0.128, 0.047, 0.037, 0.029, 0.026, 0.025, 0.028, 0.027, 0.029, 0.033, 0.032, 0.052, 0.015];
+const HALF_HOURS_SUM = HALF_HOURS.reduce((sum, part) => sum + part, 0);
+const SESSION_MINUTES = 375;
+const DAY = 86_400;
+/** IST midnight is 18:30 UTC of the day before. */
+const IST = 19_800;
+
+/** Trading days (with fractions) from `time` to 15:30 of the expiry day. Holidays count as a session. */
+export function tradingDaysLeft(time: number, expiry: string): number {
+  const today = Math.floor((time + IST) / DAY);
+  const last = Date.parse(`${expiry}T00:00:00Z`) / 1000 / DAY;
+  const weekday = (day: number) => (day + 4) % 7; // 1970-01-01 was a Thursday
+  const isWeekend = (day: number) => weekday(day) === 0 || weekday(day) === 6;
+  let left = 0;
+  if (!isWeekend(today) && today <= last) {
+    const minutes = (time + IST - today * DAY) / 60 - 555;
+    HALF_HOURS.forEach((part, i) => {
+      const start = i * 30;
+      const end = Math.min(SESSION_MINUTES, start + 30);
+      left += (part / HALF_HOURS_SUM) * SESSION * Math.min(1, Math.max(0, (end - minutes) / (end - start)));
+    });
+  }
+  for (let day = today + 1; day <= last; day += 1) {
+    if (!isWeekend(day)) left += SESSION + (weekday(day) === 1 ? WEEKEND : NIGHT);
+  }
+  return left;
+}
 
 export const volatilityFromVix = (underlying: Underlying, vix: number) => (vix / 100) * FACTOR[underlying];
 
@@ -32,7 +71,7 @@ function normal(x: number): number {
 
 function exact({ type, strike, expiry, time }: OptionAt, spot: number, volatility: number): number {
   const years = Math.max(300, Date.parse(`${expiry}T15:30:00+05:30`) / 1000 - time) / YEAR;
-  const spread = volatility * Math.sqrt(years);
+  const spread = volatility * Math.sqrt(Math.max(0.005, tradingDaysLeft(time, expiry)) / TRADING_DAYS);
   const d1 = (Math.log(spot / strike) + RATE * years) / spread + spread / 2;
   const later = strike * Math.exp(-RATE * years);
   return type === 'CE'

@@ -14,6 +14,8 @@ export interface FollowedTrade {
   entry: Fill;
   /** Half was sold here, when the setup has a first target and it was reached. */
   partial?: Fill;
+  /** Sold in thirds, in order (strategies with their own exits); the last one is also `exit`. */
+  parts?: Array<{ fill: Fill; reason: string }>;
   exit: Fill;
   reason: string;
 }
@@ -55,6 +57,7 @@ export function runDay(
   const dayStart = Date.parse(`${day}T00:00:00+05:30`) / 1000;
   let start = 0;
   let freeFrom = 0;
+  let entered = 0;
   for (let i = 0; i < candles.length && candles[i].time < dayStart + 86_400; i += 1) {
     if (candles[i].time < dayStart) continue;
     const { seconds } = istClock(candles[i].time);
@@ -64,10 +67,13 @@ export function runDay(
     while (candles[start].time < dayStart - lookbackDays * 86_400) start += 1;
     const setup = strategy.evaluate(candles.slice(start, i + 1), params, freeFrom);
     if (!setup) continue;
-    const result = followSetup(setup, knownAt, minutes, trail);
+    const result = strategy.partExits
+      ? followParts(strategy.partExits, setup, i, candles, size, minutes) : followSetup(setup, knownAt, minutes, trail);
     out.push({ setup, result });
     if (!strategy.oneAtATime) continue;
     if (result === 'NO_DATA') break;
+    if (result) entered += 1;
+    if (params.maxTradesPerDay && entered >= params.maxTradesPerDay) break;
     if (result) {
       freeFrom = result.exit.bar.time;
       continue;
@@ -156,10 +162,53 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
       if (breakeven) return breakeven;
     }
     if (decideExit(trade, best, bar.time) === 'TARGET') {
-      return { entry, partial, exit: { bar, spot: setup.target, atOpen: false }, reason: 'TARGET' };
+      return { entry, partial, exit: { bar, spot: setup.target!, atOpen: false }, reason: 'TARGET' };
     }
     // From the next minute on: the order of prices inside this one is unknown.
     trade.trailStop = nextTrailStop(trade, best) ?? trade.trailStop;
+  }
+  return entry ? 'NO_DATA' : null;
+}
+
+/**
+ * Follows a setup whose strategy has its own exits. It is bought at the first minute after the setup candle `from`.
+ * A part is sold at the first minute after the candle that says so; the stop and 15:15 sell everything left.
+ */
+function followParts(
+  partExits: NonNullable<Strategy['partExits']>, setup: Setup, from: number, candles: Bar[], size: number, minutes: Bar[],
+): Followed {
+  const knownAt = candles[from].time + size;
+  const trade = asTrade(setup, istClock(knownAt).day);
+  const parts: NonNullable<FollowedTrade['parts']> = [];
+  const sold = new Set<string>();
+  let entry: Fill | null = null;
+  let next = from + 1;
+  const finish = (fill: Fill, reason: string): FollowedTrade => {
+    while (parts.length < 3) parts.push({ fill, reason });
+    return { entry: entry!, parts, exit: fill, reason };
+  };
+  for (const bar of minutes) {
+    if (bar.time < knownAt) continue;
+    const open: Fill = { bar, spot: bar.open, atOpen: true };
+    if (!entry) {
+      if (decideWaiting(trade, bar.open, bar.time) !== 'ENTER') return null;
+      entry = open;
+    } else {
+      const reason = decideExit(trade, bar.open, bar.time);
+      if (reason) return finish(open, reason);
+      for (; next < candles.length && candles[next].time + size <= bar.time; next += 1) {
+        const exits = partExits(candles, next, setup.side);
+        const last = exits.find(({ all }) => all);
+        if (last) return finish(open, last.part);
+        for (const { part } of exits) {
+          if (sold.has(part)) continue;
+          sold.add(part);
+          parts.push({ fill: open, reason: part });
+        }
+      }
+    }
+    const worst = setup.side === 'BUY' ? bar.low : bar.high;
+    if (decideExit(trade, worst, bar.time) === 'STOP_LOSS') return finish({ bar, spot: currentStop(trade), atOpen: false }, 'STOP_LOSS');
   }
   return entry ? 'NO_DATA' : null;
 }

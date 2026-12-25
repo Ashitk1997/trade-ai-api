@@ -1,6 +1,7 @@
 import { premiumPlan } from './alert-premium';
 import { Underlying } from '../broker/broker.types';
-import { strategyCode } from '../strategy/strategy.registry';
+import { PART_LABEL, PARTS } from '../engine/part-exits';
+import { findStrategy, strategyCode } from '../strategy/strategy.registry';
 import { AlertSignal } from './alert.schemas';
 
 /** Telegram HTML (parse_mode HTML): only these three characters must be escaped. */
@@ -30,12 +31,17 @@ const strike = (s: AlertSignal) => s.strike ?? s.setupStrike ?? Math.round(s.spo
 export const tag = (s: AlertSignal) => `#${strategyCode(s.strategyId)}`;
 /** "NIFTY 25650 CE" */
 export const contract = (s: AlertSignal) => `${s.underlying} ${strike(s)} ${optionType(s)}`;
+/** No target: sold in thirds at the strategy's own lines. */
+const ownExits = (s: AlertSignal) => s.spotTarget === undefined;
+const OWN_EXITS = '🎯 Exit in 3 parts: <b>conversion line</b> → <b>base line</b> → <b>cloud</b>';
+const targets = (s: AlertSignal, tp1: string, tp2: string) => (ownExits(s) ? [OWN_EXITS] : [`🎯 TP1   <b>${tp1}</b>`, `🎯 TP2   <b>${tp2}</b>`]);
 const hasPremiums = (s: AlertSignal) => s.premiumEntry !== undefined && s.premiumStop !== undefined
-  && s.premiumTarget1 !== undefined && s.premiumTarget !== undefined;
+  && (ownExits(s) || (s.premiumTarget1 !== undefined && s.premiumTarget !== undefined));
 const hasSetupPremiums = (s: AlertSignal) => s.setupPremiumEntry !== undefined && s.setupPremiumStop !== undefined
-  && s.setupPremiumTarget1 !== undefined && s.setupPremiumTarget !== undefined;
+  && (ownExits(s) || (s.setupPremiumTarget1 !== undefined && s.setupPremiumTarget !== undefined));
 const index = (s: AlertSignal, value: number) => `${s.underlying} ${num(value)}`;
-const tp1Index = (s: AlertSignal) => s.spotTarget1 ?? s.alertTarget1 ?? (s.spotEntry + s.spotTarget) / 2;
+const tp1Index = (s: AlertSignal) => s.spotTarget1 ?? s.alertTarget1 ?? (s.spotEntry + (s.spotTarget ?? s.spotEntry)) / 2;
+const tp2Index = (s: AlertSignal) => index(s, s.spotTarget ?? s.spotEntry);
 function clock(at?: Date): string {
   return new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true })
     .format(at ?? new Date()).toUpperCase();
@@ -94,7 +100,11 @@ export const freeText = {
 /** Option points from the whole-rupee prices the messages show; with TP1 reached, half was booked there. */
 export function optionPoints(s: AlertSignal, exit: number): number | undefined {
   if (s.premiumEntry === undefined) return undefined;
-  const out = s.target1Done && s.premiumTarget1 !== undefined ? (whole(s.premiumTarget1) + whole(exit)) / 2 : whole(exit);
+  const marks = s.partMarks ?? [];
+  if (marks.some((mark) => mark.premium === undefined)) return undefined;
+  const out = marks.length
+    ? (marks.reduce((sum, mark) => sum + whole(mark.premium!), 0) + whole(exit) * (PARTS - marks.length)) / PARTS
+    : s.target1Done && s.premiumTarget1 !== undefined ? (whole(s.premiumTarget1) + whole(exit)) / 2 : whole(exit);
   return whole(out - whole(s.premiumEntry));
 }
 
@@ -123,13 +133,14 @@ export function exitPremium(s: AlertSignal): number | undefined {
 
 /** Short result for a report: TP2, SL, cost, 3:15. */
 export const EXIT_SHORT: Record<string, string> = {
-  TARGET: 'TP2', STOP_LOSS: 'SL', BREAKEVEN: 'Cost', SQUARE_OFF: '3:15 exit', LATE_SQUARE_OFF: 'Next day',
+  TARGET: 'TP2', CLOUD: 'Cloud', STOP_LOSS: 'SL', BREAKEVEN: 'Cost', SQUARE_OFF: '3:15 exit', LATE_SQUARE_OFF: 'Next day',
 };
 
 /** Title of the exit message, and the planned premium at that exit. */
 function exitTitle(s: AlertSignal): { title: string; planned?: number } {
   switch (s.exitReason) {
     case 'TARGET': return { title: '🏆 TP2 HIT', planned: s.premiumTarget };
+    case 'CLOUD': return { title: '☁️ EXIT: BACK IN THE CLOUD' };
     case 'STOP_LOSS': return { title: '🛑 SL HIT', planned: s.premiumStop };
     case 'BREAKEVEN': return { title: '🛡️ SL HIT AT COST', planned: s.premiumEntry };
     case 'SQUARE_OFF': return { title: '⏰ EXIT 3:15 PM' };
@@ -158,8 +169,7 @@ export const alertText = {
         `${dot(s)} <b>${tag(s)}  ${contract(s)}</b>`,
         `<b>BUY ~${rs(s.setupPremiumEntry!)}</b>`,
         '',
-        `🎯 TP1   <b>~${rs(s.setupPremiumTarget1!)}</b>`,
-        `🎯 TP2   <b>~${rs(s.setupPremiumTarget!)}</b>`,
+        ...targets(s, `~${rs(s.setupPremiumTarget1 ?? 0)}`, `~${rs(s.setupPremiumTarget ?? 0)}`),
         '',
         `🛑 SL     <b>~${rs(s.setupPremiumStop!)}</b>`,
         '',
@@ -168,7 +178,7 @@ export const alertText = {
         ...footer(s),
       ]);
     }
-    const trigger = s.entryType === 'LIMIT' ? 'when it comes back to' : s.side === 'BUY' ? 'above' : 'below';
+    const trigger = s.entryType === 'MARKET' ? 'now, near' : s.entryType === 'LIMIT' ? 'when it comes back to' : s.side === 'BUY' ? 'above' : 'below';
     return withDisclaimer([
       `<b>🇮🇳 INDEX OPTION SIGNAL</b>`,
       LINE,
@@ -176,8 +186,7 @@ export const alertText = {
       `${dot(s)} <b>${tag(s)}  ${contract(s)}</b>`,
       `<b>BUY</b> <i>${s.underlying} ${trigger}</i> <b>${num(s.spotEntry)}</b>`,
       '',
-      `🎯 TP1   <b>${index(s, tp1)}</b>`,
-      `🎯 TP2   <b>${index(s, s.spotTarget)}</b>`,
+      ...targets(s, index(s, tp1), tp2Index(s)),
       '',
       `🛑 SL     <b>${index(s, s.spotStop)}</b>`,
       '',
@@ -190,9 +199,9 @@ export const alertText = {
   entry: (s: AlertSignal) => {
     const tp1 = tp1Index(s);
     const levels = hasPremiums(s)
-      ? { buy: rs(s.premiumEntry!), tp1: rs(s.premiumTarget1!), tp2: rs(s.premiumTarget!), sl: rs(s.premiumStop!) }
+      ? { buy: rs(s.premiumEntry!), tp1: rs(s.premiumTarget1 ?? 0), tp2: rs(s.premiumTarget ?? 0), sl: rs(s.premiumStop!) }
       : {
-        buy: `at ${index(s, s.spotAtEntry ?? s.spotEntry)}`, tp1: index(s, tp1), tp2: index(s, s.spotTarget), sl: index(s, s.spotStop),
+        buy: `at ${index(s, s.spotAtEntry ?? s.spotEntry)}`, tp1: index(s, tp1), tp2: tp2Index(s), sl: index(s, s.spotStop),
       };
     return reply([
       `<b>✅ ACTIVE</b>  ·  <b>${tag(s)}</b>`,
@@ -200,8 +209,7 @@ export const alertText = {
       '',
       `${dot(s)} <b>${contract(s)}  BUY ${levels.buy}</b>`,
       '',
-      `🎯 TP1   <b>${levels.tp1}</b>`,
-      `🎯 TP2   <b>${levels.tp2}</b>`,
+      ...targets(s, levels.tp1, levels.tp2),
       '',
       `🛑 SL     <b>${levels.sl}</b>`,
       ...(s.expiry ? ['', expiryText(s.expiry).replace(/ {2}· {2}$/, '')] : []),
@@ -216,7 +224,7 @@ export const alertText = {
       ? `✅ Book half  ·  SL moved to cost${s.premiumEntry === undefined ? '' : ` <b>${rs(s.premiumEntry)}</b>`}`
       : s.premiumTarget !== undefined && s.premiumStop !== undefined
         ? `➡️ Next TP2 <b>${rs(s.premiumTarget)}</b>  ·  SL <b>${rs(s.premiumStop)}</b>`
-        : `➡️ Next TP2 <b>${index(s, s.spotTarget)}</b>  ·  SL <b>${index(s, s.spotStop)}</b>`;
+        : `➡️ Next TP2 <b>${tp2Index(s)}</b>  ·  SL <b>${index(s, s.spotStop)}</b>`;
     return reply([
       `<b>🎯 TP1 HIT</b>  ·  <b>${tag(s)}</b>`,
       LINE,
@@ -227,12 +235,29 @@ export const alertText = {
       next,
     ]);
   },
+  /** The last `count` parts were just due: one third each. */
+  parts: (s: AlertSignal, count: number) => {
+    const marks = s.partMarks ?? [];
+    const now = marks.slice(-count);
+    const { premium, spot } = now[now.length - 1];
+    const gain = premium === undefined || s.premiumEntry === undefined ? undefined : whole(premium) - whole(s.premiumEntry);
+    return reply([
+      `<b>✂️ BOOK ${count}/${PARTS}</b>  ·  <b>${tag(s)}</b>`,
+      LINE,
+      '',
+      `${dot(s)} <b>${contract(s)}</b>`,
+      gain === undefined ? `<b>${index(s, spot)}</b>` : `${rs(s.premiumEntry!)} → <b>${rs(premium!)}</b>   <b>${signed(gain, 'pts')}</b>`,
+      `<i>Closed beyond the ${now.map((mark) => PART_LABEL[mark.part] ?? mark.part).join(' and ')}</i>`,
+      '',
+      `➡️ ${PARTS - marks.length}/${PARTS} left  ·  SL <b>${s.premiumStop === undefined ? index(s, s.spotStop) : rs(s.premiumStop)}</b>`,
+    ]);
+  },
   exit: (s: AlertSignal) => {
     const { title } = exitTitle(s);
     const price = exitPremium(s);
     const gained = price === undefined ? undefined : optionPoints(s, price);
     const result = gained !== undefined
-      ? `${gained > 0 ? '✅' : gained < 0 ? '❌' : '➖'} <b>${signed(gained, 'points')}</b>${s.target1Done ? '  <i>(both halves)</i>' : ''}`
+      ? `${gained > 0 ? '✅' : gained < 0 ? '❌' : '➖'} <b>${signed(gained, 'points')}</b>${s.target1Done ? '  <i>(both halves)</i>' : s.partMarks?.length ? '  <i>(all parts)</i>' : ''}`
       : s.points !== undefined ? `${s.points > 0 ? '✅' : s.points < 0 ? '❌' : '➖'} <b>${signed(s.points, 'index points')}</b>` : '';
     return reply([
       `<b>${title}</b>  ·  <b>${tag(s)}</b>`,
@@ -269,6 +294,20 @@ const SAMPLE_MARK = '🧪 <i>SAMPLE: a test of the message format, not a real si
  */
 export function sampleAlerts(strategyId: string, underlying: Underlying, timeframe: number, day: string, side: 'BUY' | 'SELL', halves: boolean): string[] {
   const { base, waiting, open, closed } = sampleSignals(strategyId, underlying, timeframe, day, side, halves);
+  if (ownExits(base)) {
+    const spot = (steps: number) => base.spotEntry + (base.spotEntry - base.spotStop) * steps;
+    const marks = [
+      { part: 'CONVERSION', spot: spot(1.5), premium: open.premiumEntry! + 20 }, { part: 'BASE', spot: spot(1), premium: open.premiumEntry! + 14 },
+    ];
+    return [
+      alertText.setup(waiting),
+      alertText.entry(open),
+      alertText.parts({ ...open, partMarks: marks.slice(0, 1) }, 1),
+      alertText.parts({ ...open, partMarks: marks }, 1),
+      alertText.exit({ ...closed, exitReason: 'CLOUD', partMarks: marks, spotAtExit: spot(0.4), premiumAtExit: open.premiumEntry! + 6 }),
+      alertText.cancelled({ ...base, status: 'CANCELLED', exitReason: 'INVALIDATED' }),
+    ].map((text) => `${SAMPLE_MARK}\n\n${text}`);
+  }
   const messages = [
     alertText.setup(waiting),
     alertText.entry(open),
@@ -289,7 +328,7 @@ export function sampleFreeAlerts(
     freeText.entry(open, link),
     freeText.rise(open, entry + FREE_STEP),
     freeText.rise(open, entry + 2 * FREE_STEP),
-    freeText.target(open, open.premiumTarget!, link),
+    ...(open.premiumTarget === undefined ? [] : [freeText.target(open, open.premiumTarget, link)]),
   ];
   return messages.map((text) => `${SAMPLE_MARK.replace('SAMPLE', 'FREE GROUP SAMPLE')}\n\n${text}`);
 }
@@ -300,11 +339,13 @@ function sampleSignals(strategyId: string, underlying: Underlying, timeframe: nu
   const risk = Math.round(spot * 0.001);
   const entry = spot + dir * 5;
   const step = STRIKE_STEP[underlying];
+  const inParts = Boolean(findStrategy(strategyId)?.partExits);
   const base: AlertSignal = {
     ownerId: '', settingId: '', strategyId, underlying, timeframe, side, tradingDay: day, barTime: 0, status: 'WAITING',
-    entryType: 'STOP', spotEntry: entry, spotStop: entry - dir * risk, spotTarget: entry + dir * risk * 2,
-    ...(halves ? { spotTarget1: entry + dir * risk } : { alertTarget1: entry + dir * risk }),
-    target1Done: false, alertTarget1Done: false, exitRequested: false, lots: halves ? 2 : 1, freeStep: 0, freeDone: false,
+    entryType: inParts ? 'MARKET' : 'STOP', spotEntry: entry, spotStop: entry - dir * risk,
+    ...(inParts ? {} : { spotTarget: entry + dir * risk * 2 }),
+    ...(inParts ? {} : halves ? { spotTarget1: entry + dir * risk } : { alertTarget1: entry + dir * risk }),
+    target1Done: false, alertTarget1Done: false, exitRequested: false, lots: inParts ? 3 : halves ? 2 : 1, freeStep: 0, freeDone: false,
   };
   const strikeNow = Math.round(entry / step) * step;
   const optionType = side === 'BUY' ? 'CE' : 'PE';

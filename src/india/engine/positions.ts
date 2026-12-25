@@ -2,7 +2,7 @@ import { optionCharges } from '../backtest/charges';
 import { Underlying } from '../broker/broker.types';
 import { findStrategy } from '../strategy/strategy.registry';
 import { heldByOrders } from './live-orders.service';
-import { Trade } from './schemas';
+import { PartSale, Trade } from './schemas';
 
 type TradeRow = Trade & { _id: unknown; updatedAt?: Date; createdAt?: Date };
 
@@ -50,11 +50,26 @@ export function tradeCharges(trade: Trade, exitPrice: number | undefined, held: 
   if (trade.entryPrice === undefined || !trade.quantity || exitPrice === undefined) return undefined;
   const sold = trade.target1Quantity ?? 0;
   const sales = [
-    ...(sold && trade.target1Price !== undefined ? [trade.target1Price * sold] : []),
+    ...(trade.partSales?.length ? orderValues(trade.partSales)
+      : sold && trade.target1Price !== undefined ? [trade.target1Price * sold] : []),
     ...(held > 0 ? [exitPrice * held] : []),
   ];
   return optionCharges(trade.underlying as Underlying, trade.entryPrice * trade.quantity, sales);
 }
+
+/** Rupees of each sell order: parts sold together are one order. */
+function orderValues(sales: PartSale[]): number[] {
+  const orders = new Map<number, number>();
+  for (const { at, price, quantity } of sales) {
+    const time = new Date(at).getTime();
+    orders.set(time, (orders.get(time) ?? 0) + price * quantity);
+  }
+  return [...orders.values()];
+}
+
+/** Thirds sold so far and their average price, for strategies that sell in three parts. */
+const partsView = (trade: Trade) => (trade.partSales?.length
+  ? { partsSold: trade.partSales.length, partsPrice: round2(trade.target1Price ?? 0) } : {});
 
 const net = (pnl: number | undefined, charges: number | undefined) => (
   pnl === undefined || charges === undefined ? undefined : round2(pnl - charges));
@@ -103,6 +118,7 @@ export function positionView(trade: TradeRow) {
     spotTarget: trade.spotTarget,
     lastSpot: trade.lastSpot,
     target1Done: trade.target1Done,
+    ...partsView(trade),
     entryAt: trade.entryAt,
     closing: trade.exitRequested || trade.liveStep === 'EXITING',
     liveError: trade.liveError || undefined,
@@ -130,6 +146,7 @@ export function closedView(trade: TradeRow) {
     exitPrice: trade.exitPrice,
     target1Done: trade.target1Done,
     target1Price: trade.target1Price,
+    ...partsView(trade),
     points: trade.entryPrice === undefined || trade.exitPrice === undefined ? undefined : round2(trade.exitPrice - trade.entryPrice),
     pnl: trade.pnl,
     ...tradeHigh(trade),

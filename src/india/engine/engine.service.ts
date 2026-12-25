@@ -4,16 +4,17 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { BrokerRegistry } from '../broker/broker.registry';
 import {
-  BrokerAdapter, BrokerAuthError, BrokerCredentials, InstrumentRef, OptionContract, priceKey, Underlying,
+  BrokerAdapter, BrokerAuthError, BrokerCredentials, InstrumentRef, LOOKBACK_DAYS, OptionContract, priceKey, Underlying,
 } from '../broker/broker.types';
 import { decrypt, encrypt, indiaEncryptionKey } from '../common/encryption';
 import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../market/session';
 import { findStrategy } from '../strategy/strategy.registry';
-import { Bar, StrategyContext, Timeframe } from '../strategy/strategy.types';
+import { Bar, optionsOf, StrategyContext, Timeframe } from '../strategy/strategy.types';
 import { tokenExpiry } from './accounts.service';
 import { heldByOrders, LiveContext, LiveOrdersService } from './live-orders.service';
+import { PARTS, readPartExits } from './part-exits';
 import { decideExit, decideWaiting, firstTargetReached, nextTrailStop } from './rules';
 import { BrokerAccount, BrokerAccountDocument, Deployment, DeploymentDocument, Trade, TradeDocument } from './schemas';
 
@@ -129,6 +130,7 @@ export class EngineService {
   ) {
     const active = await this.trades.find({ ownerId: account.ownerId, status: { $in: ['WAITING', 'OPEN'] } }).exec();
     if (!active.length) return;
+    await this.readParts(account, broker, credentials, active, now);
     const enabled = new Set(
       (await this.deployments.find({ ownerId: account.ownerId, enabled: true }).select('_id').lean().exec())
         .map((row) => String(row._id)),
@@ -178,6 +180,40 @@ export class EngineService {
       }
     }
     if (entering.length) await this.enter(broker, credentials, entering, now);
+  }
+
+  /**
+   * Open trades of strategies with their own exits: reads the candles that closed since the last look and saves what
+   * must be sold. Without candles the stop and 3:15 still work, and it is asked again a few seconds later.
+   */
+  private async readParts(
+    account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, active: TradeDocument[], now: number,
+  ): Promise<void> {
+    const fetched = new Map<string, Bar[]>();
+    for (const trade of active) {
+      const strategy = findStrategy(trade.strategyId);
+      if (trade.status !== 'OPEN' || !strategy?.partExits || trade.partExit) continue;
+      const due = lastClosedBarStart(now - CANDLE_DELAY, trade.timeframe);
+      if (due === null || due <= (trade.partsReadTo ?? trade.barTime)) continue;
+      const days = strategy.lookbackDays ?? LOOKBACK_DAYS;
+      const key = `parts:${String(account._id)}:${trade.underlying}:${trade.timeframe}:${days}`;
+      if (now < (this.candleRetryAt.get(key) ?? 0)) continue;
+      try {
+        if (!fetched.has(key)) {
+          fetched.set(key, await broker.candles(credentials, trade.underlying as Underlying, trade.timeframe as Timeframe, now, days));
+        }
+        const state = readPartExits(strategy, trade, fetched.get(key)!, due);
+        if (!state) {
+          this.candleRetryAt.set(key, now + 5);
+          continue;
+        }
+        await this.trades.updateOne({ _id: trade._id, status: 'OPEN' }, { $set: state }).exec();
+        trade.set(state);
+      } catch (error) {
+        this.candleRetryAt.set(key, now + 5);
+        this.logger.warn(`No candles for the exits of ${trade.underlying}: ${String(error)}`);
+      }
+    }
   }
 
   /**
@@ -248,6 +284,10 @@ export class EngineService {
     }
     if (price === undefined) return;
     const reason = decideExit(trade, spot, now);
+    if (!reason && (trade.partsDue?.length ?? 0) > (trade.partSales?.length ?? 0)) {
+      await this.sellParts(trade, price, exitAt);
+      return;
+    }
     if (!reason && firstTargetReached(trade, spot)) {
       await this.trades.updateOne({ ...open, target1Done: false }, {
         $set: { target1Done: true, target1At: exitAt, target1Quantity: trade.quantity! / 2, target1Price: price, lastPrice: price },
@@ -276,6 +316,19 @@ export class EngineService {
     }).exec();
   }
 
+  /** Sells one third for every part that is due and not sold yet. */
+  private async sellParts(trade: TradeDocument, price: number, at: Date): Promise<void> {
+    const before = trade.partSales ?? [];
+    const quantity = trade.quantity! / PARTS;
+    const partSales = [...before, ...trade.partsDue!.slice(before.length).map((part) => ({ part, at, quantity, price }))];
+    const sold = partSales.reduce((sum, sale) => sum + sale.quantity, 0);
+    const value = partSales.reduce((sum, sale) => sum + sale.quantity * sale.price, 0);
+    await this.trades.updateOne(
+      { _id: trade._id, status: 'OPEN', ...(before.length ? { partSales: { $size: before.length } } : { partSales: { $exists: false } }) },
+      { $set: { partSales, target1Quantity: sold, target1Price: value / sold, lastPrice: price }, $max: { premiumHigh: price } },
+    ).exec();
+  }
+
   private async scan(
     account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, now: number, liveAllowed = false,
   ) {
@@ -284,24 +337,29 @@ export class EngineService {
     for (const row of rows) {
       const due = lastClosedBarStart(now - CANDLE_DELAY, row.timeframe);
       if (due === null || due <= row.lastBarTime) continue;
-      const key = `${String(account._id)}:${row.underlying}:${row.timeframe}`;
+      const days = findStrategy(row.strategyId)?.lookbackDays ?? LOOKBACK_DAYS;
+      const key = `${String(account._id)}:${row.underlying}:${row.timeframe}:${days}`;
       if (!fetched.has(key)) {
         if (now < (this.candleRetryAt.get(key) ?? 0)) continue;
         fetched.set(
           key,
-          await broker.candles(credentials, row.underlying as Underlying, row.timeframe as Timeframe, now),
+          await broker.candles(credentials, row.underlying as Underlying, row.timeframe as Timeframe, now, days),
         );
       }
       await this.evaluate(account, broker, row, fetched.get(key)!.filter((bar) => bar.time <= due), due, now, key, liveAllowed);
     }
   }
 
-  /** When the strategy's last trade of today ended (epoch seconds), 0 without one, null while one is waiting or open. */
-  private async freeFrom(deploymentId: string, now: number): Promise<number | null> {
+  /**
+   * When the strategy's last trade of today ended (epoch seconds), 0 without one. Null while one is waiting or open, and
+   * when today's trades have reached `maxTrades`.
+   */
+  private async freeFrom(deploymentId: string, now: number, maxTrades = 0): Promise<number | null> {
     const today = await this.trades
       .find({ deploymentId, $or: [{ tradingDay: istClock(now).day }, { status: { $in: ['WAITING', 'OPEN'] } }] })
       .lean<Array<Trade & { updatedAt: Date }>>().exec();
     if (today.some((trade) => trade.status === 'WAITING' || trade.status === 'OPEN')) return null;
+    if (maxTrades > 0 && today.filter((trade) => trade.status === 'CLOSED').length >= maxTrades) return null;
     return Math.max(0, ...today.map((trade) => (trade.exitAt ?? trade.updatedAt).getTime() / 1000));
   }
 
@@ -389,9 +447,9 @@ export class EngineService {
       // Not known whether today is expiry day: the candle is not marked as seen, so it is asked again.
       if (!reverse) return;
     }
-    const freeFrom = strategy?.oneAtATime ? await this.freeFrom(String(row._id), now) : 0;
+    const freeFrom = strategy?.oneAtATime ? await this.freeFrom(String(row._id), now, row.maxTradesPerDay) : 0;
     let setup = fresh && freeFrom !== null
-      ? strategy?.evaluate(bars, { slBufferPoints: row.slBufferPoints, entryUntil: row.entryUntil }, freeFrom, reverse?.context) ?? null
+      ? strategy?.evaluate(bars, { slBufferPoints: row.slBufferPoints, entryUntil: row.entryUntil, ...optionsOf(row) }, freeFrom, reverse?.context) ?? null
       : null;
     if (setup && strategy?.expiryDayOnly?.some((one) => one === row.underlying)) {
       const today = istClock(now).day;
@@ -425,7 +483,7 @@ export class EngineService {
           spotEntry: setup.entry,
           spotStop: setup.stopLoss,
           ...(setup.target1 === undefined ? {} : { spotTarget1: setup.target1 }),
-          spotTarget: setup.target,
+          ...(setup.target === undefined ? {} : { spotTarget: setup.target }),
           ...(row.trailDistanceR === undefined ? {} : {
             trailStartR: row.trailStartR, trailDistanceR: row.trailDistanceR, trailRemoveTarget: row.trailRemoveTarget,
           }),

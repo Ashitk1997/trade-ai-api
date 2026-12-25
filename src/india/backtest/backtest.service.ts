@@ -7,6 +7,7 @@ import { AccountsService } from '../engine/accounts.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock } from '../market/session';
 import { settingsProblem } from '../strategy/strategy.registry';
+import { optionsOf } from '../strategy/strategy.types';
 import { CreateBacktestDto } from './backtest.dto';
 import { indiaBacktestModel } from './backtest-export';
 import { backtestFile, type DownloadFile, type FileFormat } from './backtest-file';
@@ -84,9 +85,9 @@ export class BacktestService {
       throw new BadRequestException('Prices are available from 1 January 2022.');
     }
     const { strategies, underlyings, lots, from, to } = input;
-    const items = strategies.flatMap(({ strategyId, timeframe, slBufferPoints, trailStartR, trailDistanceR, trailRemoveTarget }) =>
+    const items = strategies.flatMap(({ strategyId, timeframe, slBufferPoints, trailStartR, trailDistanceR, trailRemoveTarget, ...options }) =>
       underlyings.map((underlying) => ({
-        strategyId, underlying, timeframe, slBufferPoints,
+        strategyId, underlying, timeframe, slBufferPoints, ...optionsOf(options),
         ...(trailDistanceR === undefined ? {} : { trailStartR, trailDistanceR, trailRemoveTarget: Boolean(trailRemoveTarget) }),
       })));
     try {

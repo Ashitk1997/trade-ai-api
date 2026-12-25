@@ -21,6 +21,7 @@ import {
   getBacktestPreset,
   resolveBacktestRunPreset,
 } from './backtest-report';
+import { ICHIMOKU_LIVE_BARS } from './ichimoku-cloud.live';
 import { mergedStrategyCatalog, mergeStrategyParams, STRATEGY_CATALOG, visibleStrategyCatalog, VISIBLE_STRATEGY_IDS } from './strategy-catalog';
 import { StrategyProfile, StrategyProfileDocument } from './strategy-profile.schema';
 import { evaluateLiveSignal, runBacktest, toForwardTestResult } from './strategy-runner';
@@ -208,6 +209,9 @@ export class StrategiesService {
         : undefined;
     if (!basePreset) {
       throw new BadRequestException('Select a strategy for the backtest.');
+    }
+    if (input.profitProtection && basePreset.strategyId === 'ICHIMOKU_CLOUD') {
+      throw new BadRequestException('Ichimoku Cloud has its own three-part exit: turn profit protection off for this backtest.');
     }
     const preset = applyBacktestRunOptions(basePreset, {
       timeframe: input.timeframe,
@@ -646,7 +650,7 @@ export class StrategiesService {
       });
       return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
     } else if (input.strategyId !== 'AI_MOMENTUM') {
-      const history = input.maxBars ?? (input.strategyId === 'SILVER_BULLET' && (input.timeframe ?? 5) <= 1
+      const history = input.strategyId === 'ICHIMOKU_CLOUD' ? ICHIMOKU_LIVE_BARS : input.maxBars ?? (input.strategyId === 'SILVER_BULLET' && (input.timeframe ?? 5) <= 1
         ? 960
         : input.strategyId === 'SIDEWAYS_BREAKOUT' || input.strategyId === 'SIDEWAYS_BREAKOUT_V2' || input.strategyId === 'SIDEWAYS_BREAKOUT_V3' || input.strategyId === 'VOLATILITY_BREAKOUT' || input.strategyId === 'BREAKOUT_RETEST_FIB' || input.strategyId === 'SILVER_BULLET' || input.strategyId === 'XAUUSD_SESSION_BREAKOUT' || input.strategyId === 'RANGE_TRADING'
           ? 300

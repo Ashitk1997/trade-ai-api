@@ -43,7 +43,7 @@ export type PositionReport = {
 };
 
 export const EXIT_LABEL: Record<string, string> = {
-  TARGET: 'Target', STOP_LOSS: 'Stop loss', BREAKEVEN: 'Cost (SL at entry)', TRAILING_STOP: 'Trailing stop',
+  TARGET: 'Target', CLOUD: 'Back in the cloud', STOP_LOSS: 'Stop loss', BREAKEVEN: 'Cost (SL at entry)', TRAILING_STOP: 'Trailing stop',
   SQUARE_OFF: '3:15 square-off', LATE_SQUARE_OFF: 'Late square-off', MANUAL: 'Closed by you', DAILY_LOSS_LIMIT: 'Daily loss limit',
   BROKER_STOP: 'Broker stop', SESSION_END: 'Session end', STOPPED: 'Strategy stopped', PLAN_ENDED: 'Plan ended',
   EXPIRED_NO_PRICE: 'Expired without a price',
@@ -207,11 +207,11 @@ const csvCell = (value: unknown) => {
 export function positionsCsv(report: PositionReport): string {
   const head = [
     'Date', 'Entry time (IST)', 'Exit time (IST)', 'Mode', 'Index', 'Contract', 'Strategy', 'Timeframe (min)', 'Lots', 'Quantity',
-    'Buy price', 'Sell price', 'TP1 price', 'Points', 'Capital', 'P&L', 'Charges', 'Net P&L', 'Exit', 'High price', 'High points', 'High P&L',
+    'Buy price', 'Sell price', 'TP1 / parts price', 'Points', 'Capital', 'P&L', 'Charges', 'Net P&L', 'Exit', 'High price', 'High points', 'High P&L',
   ];
   const lines = report.rows.map((row) => [
     row.tradingDay, istClockText(row.entryAt), istClockText(row.exitAt), row.mode, row.underlying, row.contract, row.strategyName,
-    row.timeframe, row.lots, row.quantity, row.entryPrice, row.exitPrice, row.target1Done ? row.target1Price : '', row.points,
+    row.timeframe, row.lots, row.quantity, row.entryPrice, row.exitPrice, row.target1Done ? row.target1Price : row.partsPrice ?? '', row.points,
     row.capital, row.pnl, row.charges, row.netPnl, EXIT_LABEL[row.exitReason ?? ''] ?? row.exitReason ?? '',
     row.premiumHigh, row.highPoints, row.highPnl,
   ]);
@@ -449,7 +449,7 @@ function tradesPage(report: PositionReport, lines: Line[]): string {
       ${t(cols[1].x, ry + 22, cut(row.contract, 22), 15, STRONG, 700)}
       ${t(cols[1].x, ry + 37, `${row.mode === 'LIVE' ? 'LIVE' : 'PAPER'} · ${cut(exit, 20)}`, 11, row.mode === 'LIVE' ? GOLD : '#64748b', 600)}
       ${t(cols[2].x, ry + 22, cut(row.strategyName, 22), 14, '#cbd5e1')}
-      ${t(cols[2].x, ry + 37, `${row.timeframe}m${row.target1Done ? ` · TP1 ₹${num(row.target1Price)}` : ''}`, 11, '#64748b')}
+      ${t(cols[2].x, ry + 37, `${row.timeframe}m${row.target1Done ? ` · TP1 ₹${num(row.target1Price)}` : row.partsSold ? ` · ${row.partsSold}/3 ₹${num(row.partsPrice)}` : ''}`, 11, '#64748b')}
       ${t(cols[3].x, ry + 22, `${row.lots} lot${row.lots === 1 ? '' : 's'}`, 14, '#cbd5e1', 400, 'end')}
       ${t(cols[3].x, ry + 37, `${row.quantity ?? '—'} qty`, 11, '#64748b', 400, 'end')}
       ${t(cols[4].x, ry + 22, `₹${num(row.entryPrice)} → ₹${num(row.exitPrice)}`, 14, '#cbd5e1', 400, 'end')}

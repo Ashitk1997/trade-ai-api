@@ -23,6 +23,7 @@ export const VISIBLE_STRATEGY_IDS = [
   'PDH_PDL_FVG_FIB',
   'PDH_PDL_BREAKOUT_FVG',
   'PDH_PDL_MID_SWEEP',
+  'ICHIMOKU_CLOUD',
 ] as const satisfies readonly StrategyId[];
 
 const visibleSet = new Set<string>(VISIBLE_STRATEGY_IDS);
@@ -594,6 +595,28 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
       takeProfitPoints: 0,
       takeProfit2Points: 0,
       takeProfit3Points: 0,
+    },
+  },
+  {
+    id: 'ICHIMOKU_CLOUD',
+    name: 'Ichimoku Cloud',
+    description:
+      'Any symbol, any timeframe (9/26/52/26, as on TradingView). BUY when a candle closes above the cloud with the conversion line above the base line, a green cloud ahead and the lagging line (Chikou) free: above the 5 candles on each side of it and above the cloud there; SELL is the mirror. No trade in consolidation (thin cloud, flat base line, repeated crosses) or when the SL is more than 5 ATR away. SL beyond the cloud. Exit on candle closes: 33% beyond the conversion line, 33% beyond the base line, the rest when price closes back in the cloud. No alerts yet.',
+    noAlerts: true,
+    defaults: {
+      conversionPeriod: 9,
+      basePeriod: 26,
+      spanBPeriod: 52,
+      displacement: 26,
+      slBufferAtr: 0.2,
+      maxStopAtr: 5,
+      rangeFilter: 1,
+      strictLagging: 1,
+      minCloudAtr: 0.5,
+      minBaseMoveAtr: 0.25,
+      maxCrosses: 2,
+      tradeSide: 0,
+      maxTradesPerDay: 0,
     },
   },
   {

@@ -145,3 +145,41 @@ describe('auto-trade paper bridge', () => {
     expect(session.activityLog.some((entry) => entry.message.includes('No broker order was sent.'))).toBe(true);
   });
 });
+
+describe('Ichimoku settings on save', () => {
+  /** The strategy parameters that a save would store. */
+  const saved = async (previousStrategy: string, input: Record<string, unknown>) => {
+    const ownerId = new Types.ObjectId();
+    const accountId = new Types.ObjectId();
+    let stored: Record<string, number> = {};
+    const service = new AutoTradeService(
+      {
+        findOne: () => ({ exec: async () => ({
+          enabled: true, strategyId: previousStrategy, strategyParams: { rangeFilter: 0, tradeSide: 1, maxTradesPerDay: 2 },
+        }) }),
+        findOneAndUpdate: (_filter: unknown, update: { $set: { strategyParams: Record<string, number> } }) => {
+          stored = update.$set.strategyParams;
+          throw new Error('saved');
+        },
+      } as never,
+      { findOne: () => ({ exec: async () => ({ platform: 'MT5' }) }) } as never, {} as never, {} as never, {} as never, {} as never, {} as never,
+      { defaultChatId: () => '' } as never,
+      {} as never, {} as never, {} as never, {} as never,
+      { countActiveStrategySlots: async () => 0, assertCanEnableStrategy: async () => undefined } as never,
+      {} as never, {} as never,
+    );
+    await expect(service.upsert(String(ownerId), {
+      accountId: String(accountId), enabled: false, strategyId: 'ICHIMOKU_CLOUD', symbol: 'XAUUSD', volume: 0.03, timeframe: 15, ...input,
+    } as never)).rejects.toThrow('saved');
+    return stored;
+  };
+
+  it('keeps the settings when a quick stop or start sends none', async () => {
+    expect(await saved('ICHIMOKU_CLOUD', {})).toMatchObject({ rangeFilter: 0, strictLagging: 1, tradeSide: 1, maxTradesPerDay: 2 });
+  });
+
+  it('takes new settings, and the defaults after another strategy', async () => {
+    expect(await saved('ICHIMOKU_CLOUD', { params: { tradeSide: 2 } })).toMatchObject({ rangeFilter: 1, tradeSide: 2, maxTradesPerDay: 0 });
+    expect(await saved('GOLD_SCALP', {})).toMatchObject({ rangeFilter: 1, tradeSide: 0, maxTradesPerDay: 0 });
+  });
+});

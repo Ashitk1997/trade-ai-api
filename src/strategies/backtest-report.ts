@@ -80,6 +80,9 @@ import {
 } from '../auto-trade/gold-1000-challenge.util';
 import { isPdFvgStrategyId, PriceBar, StrategyId, StrategyParams, usesPdDayBars } from './strategy.types';
 import { PD_MID_SWEEP_ID, scanPdMidSweep } from './pd-mid-sweep.strategy';
+import { closedIchimokuBars, roundIchimokuPrice } from './ichimoku-cloud.live';
+import { ICHIMOKU_ID, scanIchimoku } from './ichimoku-cloud.strategy';
+import { pointsToUsd } from './points-to-usd.util';
 import { BacktestProfitProtection, simulateProfitProtection } from './profit-protection-backtest';
 
 export { istCalendarDate, istWeekdayShort, tradeOnSelectedDays } from './strategy-ist-calendar.util';
@@ -88,7 +91,7 @@ export { isIstMarketWeekend } from './strategy-ist-calendar.util';
 export type BacktestExitMode = 'TP1' | 'TP2' | 'TP3';
 /** TP4: PDH/PDL sweep only (Fib TP1–TP4); other strategies score it as TP3. */
 export type BacktestExitChoice = BacktestExitMode | 'TP4' | 'ALL' | 'LADDER';
-export type BacktestExit = 'TARGET_1' | 'TARGET_2' | 'TARGET_3' | 'STOP_LOSS' | 'PROFIT_PROTECT' | 'OPEN';
+export type BacktestExit = 'TARGET_1' | 'TARGET_2' | 'TARGET_3' | 'STOP_LOSS' | 'PROFIT_PROTECT' | 'LINE_EXIT' | 'OPEN';
 
 export interface BacktestPreset {
   id: string;
@@ -233,7 +236,7 @@ export function resolveBacktestRunPreset(strategyId: StrategyId): BacktestPreset
       : entry.description,
     timeframe: isSmcGoldStrategy(strategyId)
       ? 15
-      : strategyId === 'BREAKOUT_RETEST_FIB' || usesPdDayBars(strategyId) || strategyId === 'SMART_SR_BREAKOUT'
+      : strategyId === 'BREAKOUT_RETEST_FIB' || usesPdDayBars(strategyId) || strategyId === 'SMART_SR_BREAKOUT' || strategyId === ICHIMOKU_ID
         ? 15
         : strategyId === 'MSM_SCALP'
           ? 1
@@ -279,6 +282,7 @@ export function backtestTimeframeLabel(timeframe: number): string {
   if (timeframe === 1) return 'M1';
   if (timeframe === 5) return 'M5';
   if (timeframe === 15) return 'M15';
+  if (timeframe === 30) return 'M30';
   return mt5TimeframeLabel(timeframe) ?? `TF${timeframe}`;
 }
 
@@ -318,7 +322,7 @@ export interface StrategyTradeSetup {
 function engineOutcome(setup: RawSetup) {
   const engine = setup.engineExit!;
   // "Hit" = closed in profit through that target; targets only touched before a stop are reported separately.
-  const closedAtTarget = engine.exit === 'TARGET_1' || engine.exit === 'TARGET_2' || engine.exit === 'TARGET_3';
+  const closedAtTarget = engine.exit === 'LINE_EXIT' || engine.exit === 'TARGET_1' || engine.exit === 'TARGET_2' || engine.exit === 'TARGET_3';
   const hits = closedAtTarget
     ? engine.targetsHit ?? [true, engine.exit !== 'TARGET_1', engine.exit === 'TARGET_3']
     : [false, false, false];
@@ -1060,6 +1064,43 @@ function pdMidSweepSetups(bars: PriceBar[], params: StrategyParams, symbol: stri
   }));
 }
 
+/**
+ * Ichimoku Cloud: the strategy's own exits. It has no fixed targets, so TP1 / TP2 / TP3 are the prices where its three
+ * parts were closed, in order; "hit" means that part closed in profit.
+ */
+function ichimokuSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string, maxStopPoints?: number): RawSetup[] {
+  const closed = closedIchimokuBars(bars);
+  const px = (value: number) => roundIchimokuPrice(symbol, value);
+  return scanIchimoku(closed, maxStopPoints ? { ...params, maxStopPoints } : params).trades.map((trade) => {
+    const dir = trade.side === 'BUY' ? 1 : -1;
+    const partPrice = (index: number) => px(trade.legs[index]?.price ?? closed[closed.length - 1].close);
+    const stopped = trade.legs.length > 0 && trade.legs.every((leg) => leg.reason === 'STOP_LOSS');
+    return {
+      time: trade.time,
+      side: trade.side,
+      entry: px(trade.entry),
+      stopLoss: px(trade.stopLoss),
+      tp1: partPrice(0),
+      tp2: partPrice(1),
+      tp3: partPrice(2),
+      timeframe,
+      bars: closed,
+      entryAtBarOpen: false,
+      engineExit: {
+        exit: trade.open ? 'OPEN' : stopped ? 'STOP_LOSS' : 'LINE_EXIT',
+        exitPrice: trade.exitPrice,
+        exitTime: trade.exitTime,
+        targetsHit: [0, 1, 2].map((index) => {
+          const leg = trade.legs[index];
+          return Boolean(leg && (leg.price - trade.entry) * dir > 0);
+        }),
+        maxFavorablePrice: trade.maxFavorablePrice,
+        maxFavorablePoints: px(trade.maxFavorablePoints),
+      },
+    };
+  });
+}
+
 function sidewaysSetups(
   bars: PriceBar[],
   params: StrategyParams,
@@ -1382,6 +1423,9 @@ export function collectSetups(input: {
     const label = backtestTimeframeLabel(preset.timeframe);
     return finalizeSetups(symbol, breakoutRetestFibSetups(bars, params, symbol, label), params);
   }
+  if (preset.strategyId === ICHIMOKU_ID) {
+    return ichimokuSetups(bars, params, symbol, backtestTimeframeLabel(preset.timeframe), input.maxStopLossPoints);
+  }
   if (preset.strategyId === PD_MID_SWEEP_ID) {
     return pdMidSweepSetups(bars, params, symbol, backtestTimeframeLabel(preset.timeframe), d1Bars);
   }
@@ -1458,6 +1502,9 @@ function buildOneBacktestTradeRow(
   extra?: Pick<BacktestTradeRow, 'challengeDay' | 'challengeLots'>,
 ): BacktestTradeRow {
   const cost = input.spread + input.slippage;
+  // The other strategies are scored as gold: 2 decimals and 100 oz per lot.
+  const anySymbol = strategyId === ICHIMOKU_ID;
+  const points = anySymbol ? (value: number) => roundIchimokuPrice(input.symbol, value) : round2;
   const protection = input.profitProtection
     ? simulateProfitProtection(setup, input.lots, input.profitProtection, input.toSec)
     : undefined;
@@ -1526,9 +1573,9 @@ function buildOneBacktestTradeRow(
         },
         outcome,
       )
-    : round2(setup.side === 'BUY' ? outcome.exitPrice - setup.entry : setup.entry - outcome.exitPrice);
-  const netPoints = protection?.exit === 'OPEN' ? 0 : round2(grossPoints - cost * (protection?.costVolume ?? 1));
-  const pnlUsd = round2(netPoints * input.lots * 100);
+    : points(setup.side === 'BUY' ? outcome.exitPrice - setup.entry : setup.entry - outcome.exitPrice);
+  const netPoints = protection?.exit === 'OPEN' ? 0 : points(grossPoints - cost * (protection?.costVolume ?? 1));
+  const pnlUsd = anySymbol ? round2(pointsToUsd(input.symbol, netPoints, input.lots, setup.entry) ?? 0) : round2(netPoints * input.lots * 100);
   const hit = (label: string) => targets.find((target) => target.label === label)?.result === 'HIT';
   const utcTime = input.toUtc ? input.toUtc(setup.time) : setup.time;
   return {
@@ -1569,15 +1616,16 @@ function summarizeBacktestTradeRows(
   trades: BacktestTradeRow[],
   usdInr: number,
   targetLabels: string[],
+  round: (value: number) => number = round2,
 ): BacktestReport['summary'] {
   const closed = trades.filter((trade) => trade.exit !== 'OPEN');
   const wins = closed.filter((trade) => trade.netPoints > 0);
   const losses = closed.filter((trade) => trade.netPoints < 0);
   const breakeven = closed.filter((trade) => trade.netPoints === 0);
-  const grossPoints = round2(closed.reduce((sum, trade) => sum + trade.grossPoints, 0));
-  const netPoints = round2(closed.reduce((sum, trade) => sum + trade.netPoints, 0));
-  const winPoints = round2(wins.reduce((sum, trade) => sum + trade.netPoints, 0));
-  const lossPoints = round2(losses.reduce((sum, trade) => sum + trade.netPoints, 0));
+  const grossPoints = round(closed.reduce((sum, trade) => sum + trade.grossPoints, 0));
+  const netPoints = round(closed.reduce((sum, trade) => sum + trade.netPoints, 0));
+  const winPoints = round(wins.reduce((sum, trade) => sum + trade.netPoints, 0));
+  const lossPoints = round(losses.reduce((sum, trade) => sum + trade.netPoints, 0));
   const pnlUsd = round2(closed.reduce((sum, trade) => sum + trade.pnlUsd, 0));
   const pnlInr = round2(closed.reduce((sum, trade) => sum + trade.pnlInr, 0));
   const profitGross = wins.reduce((sum, trade) => sum + trade.netPoints, 0);
@@ -1626,9 +1674,10 @@ function scoreBacktestTrades(
   strategyId: StrategyId,
 ): { trades: BacktestTradeRow[]; summary: BacktestReport['summary'] } {
   const trades = setups.map((setup) => buildOneBacktestTradeRow(setup, exitMode, input, targetLabels, ladderExits, strategyId));
+  const round = strategyId === ICHIMOKU_ID ? (value: number) => roundIchimokuPrice(input.symbol, value) : round2;
   return {
     trades: trades.slice().reverse(),
-    summary: summarizeBacktestTradeRows(trades, input.usdInr, targetLabels),
+    summary: summarizeBacktestTradeRows(trades, input.usdInr, targetLabels, round),
   };
 }
 
@@ -1768,6 +1817,13 @@ function buildChallengeDailyBreakdown(
   return out;
 }
 
+function ichimokuNote(symbol: string): string {
+  const money = pointsToUsd(symbol, 1, 1, 1) === undefined
+    ? ' USD P/L is not available for this symbol (use the points).'
+    : ' USD P/L uses standard lot sizes (FX 100,000 · gold 100 oz · crypto 1 coin); your broker may differ.';
+  return ` TP1 / TP2 / TP3 show where the three parts closed, in order; the exit is their average price.${money}`;
+}
+
 export function buildBacktestReport(reportInput: {
   preset: BacktestPreset;
   symbol: string;
@@ -1813,9 +1869,11 @@ export function buildBacktestReport(reportInput: {
     return setupInBacktestRange(time, input.fromSec, input.toSec, input.fromDate, input.toDate)
       && tradeOnSelectedDays(time, tradingDays);
   };
+  // Ichimoku skips a trade whose SL is wider than the typed maximum; every other strategy moves its SL closer.
+  const ichimoku = reportInput.preset.strategyId === ICHIMOKU_ID;
   const setupsInRange = (exit: BacktestExitChoice) => {
     const setups = collectSetups({ ...input, exitMode: exit, maxStopLossPoints: maxStop }).filter(inRange);
-    if (!maxStop) return setups;
+    if (!maxStop || ichimoku) return setups;
     return setups.map((setup) => ({
       ...setup,
       stopLoss: applyGlobalMaxStopLoss(input.symbol, setup.side, setup.entry, setup.stopLoss, maxStop),
@@ -1828,9 +1886,8 @@ export function buildBacktestReport(reportInput: {
     || input.preset.strategyId === 'SMART_SR_BREAKOUT'
     || input.preset.strategyId === 'XAUUSD_MRPC_SCALP'
     || isXauusdMrpcSwingStrategyId(input.preset.strategyId)
-    || input.exitMode === 'ALL'
-    || input.exitMode === 'LADDER';
-  const exitMode: BacktestExitChoice = ladderExits ? 'LADDER' : input.exitMode;
+    || (!ichimoku && (input.exitMode === 'ALL' || input.exitMode === 'LADDER'));
+  const exitMode: BacktestExitChoice = ladderExits ? 'LADDER' : ichimoku ? 'ALL' : input.exitMode;
   const targetLabels = ['TP1', 'TP2', 'TP3'];
   // TP4 is only a PDH/PDL sweep exit (set on its setups); everything else scores it as TP3.
   const singleMode: BacktestExitMode = input.exitMode === 'TP4' ? 'TP3' : (input.exitMode as BacktestExitMode);
@@ -1933,7 +1990,7 @@ export function buildBacktestReport(reportInput: {
     tradingDays,
     exitResults,
     challengePlan,
-    historyNote: `${historyNote}${maxStop ? ` Max SL: the strategy SL is used, but never wider than ${maxStop} points from entry.` : ''}${protectionNote} Pips: XAUUSD 0.1 · JPY 0.01 · other 0.0001 per pip.`,
+    historyNote: `${historyNote}${maxStop ? ichimoku ? ` Max SL: trades with an SL wider than ${maxStop} points were skipped.` : ` Max SL: the strategy SL is used, but never wider than ${maxStop} points from entry.` : ''}${ichimoku ? ichimokuNote(input.symbol) : ''}${protectionNote} Pips: XAUUSD 0.1 · JPY 0.01 · other 0.0001 per pip.`,
     profitProtection: input.profitProtection,
     dataHealth: {
       status: input.bars.length ? 'ok' : 'empty',
