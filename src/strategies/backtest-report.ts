@@ -1065,35 +1065,31 @@ function pdMidSweepSetups(bars: PriceBar[], params: StrategyParams, symbol: stri
 }
 
 /**
- * Ichimoku Cloud: the strategy's own exits. It has no fixed targets, so TP1 / TP2 / TP3 are the prices where its three
- * parts were closed, in order; "hit" means that part closed in profit.
+ * Ichimoku Cloud: the strategy's own exits. It has no fixed target, so TP1 / TP2 / TP3 all are the price where
+ * the trade ended; "hit" means that was in profit.
  */
 function ichimokuSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string, maxStopPoints?: number): RawSetup[] {
   const closed = closedIchimokuBars(bars);
   const px = (value: number) => roundIchimokuPrice(symbol, value);
   return scanIchimoku(closed, maxStopPoints ? { ...params, maxStopPoints } : params).trades.map((trade) => {
-    const dir = trade.side === 'BUY' ? 1 : -1;
-    const partPrice = (index: number) => px(trade.legs[index]?.price ?? closed[closed.length - 1].close);
-    const stopped = trade.legs.length > 0 && trade.legs.every((leg) => leg.reason === 'STOP_LOSS');
+    const end = px(trade.exitPrice);
+    const won = !trade.open && trade.points > 0;
     return {
       time: trade.time,
       side: trade.side,
       entry: px(trade.entry),
       stopLoss: px(trade.stopLoss),
-      tp1: partPrice(0),
-      tp2: partPrice(1),
-      tp3: partPrice(2),
+      tp1: end,
+      tp2: end,
+      tp3: end,
       timeframe,
       bars: closed,
       entryAtBarOpen: false,
       engineExit: {
-        exit: trade.open ? 'OPEN' : stopped ? 'STOP_LOSS' : 'LINE_EXIT',
+        exit: trade.open ? 'OPEN' : trade.exitReason === 'STOP_LOSS' ? 'STOP_LOSS' : 'LINE_EXIT',
         exitPrice: trade.exitPrice,
         exitTime: trade.exitTime,
-        targetsHit: [0, 1, 2].map((index) => {
-          const leg = trade.legs[index];
-          return Boolean(leg && (leg.price - trade.entry) * dir > 0);
-        }),
+        targetsHit: [won, won, won],
         maxFavorablePrice: trade.maxFavorablePrice,
         maxFavorablePoints: px(trade.maxFavorablePoints),
       },
@@ -1821,7 +1817,7 @@ function ichimokuNote(symbol: string): string {
   const money = pointsToUsd(symbol, 1, 1, 1) === undefined
     ? ' USD P/L is not available for this symbol (use the points).'
     : ' USD P/L uses standard lot sizes (FX 100,000 · gold 100 oz · crypto 1 coin); your broker may differ.';
-  return ` TP1 / TP2 / TP3 show where the three parts closed, in order; the exit is their average price.${money}`;
+  return ` There is no fixed target: the trade ends when the cloud crosses back, and TP1 / TP2 / TP3 all show that price.${money}`;
 }
 
 export function buildBacktestReport(reportInput: {

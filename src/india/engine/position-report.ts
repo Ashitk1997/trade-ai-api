@@ -43,7 +43,7 @@ export type PositionReport = {
 };
 
 export const EXIT_LABEL: Record<string, string> = {
-  TARGET: 'Target', CONVERSION: 'Conversion line', BASE: 'Base line', CLOUD: 'Back in the cloud', STOP_LOSS: 'Stop loss', BREAKEVEN: 'Cost (SL at entry)', TRAILING_STOP: 'Trailing stop',
+  TARGET: 'Target', CONVERSION: 'Conversion line', BASE: 'Base line', CLOUD: 'Cloud exit', STOP_LOSS: 'Stop loss', BREAKEVEN: 'Cost (SL at entry)', TRAILING_STOP: 'Trailing stop',
   SQUARE_OFF: '3:15 square-off', LATE_SQUARE_OFF: 'Late square-off', MANUAL: 'Closed by you', DAILY_LOSS_LIMIT: 'Daily loss limit',
   BROKER_STOP: 'Broker stop', SESSION_END: 'Session end', STOPPED: 'Strategy stopped', PLAN_ENDED: 'Plan ended',
   EXPIRED_NO_PRICE: 'Expired without a price',

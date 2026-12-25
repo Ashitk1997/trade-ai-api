@@ -364,6 +364,11 @@ export class EngineService {
     return Math.max(0, ...today.map((trade) => (trade.exitAt ?? trade.updatedAt).getTime() / 1000));
   }
 
+  /** Side of the trade still waiting or open, if any. */
+  private async activeSide(deploymentId: string): Promise<'BUY' | 'SELL' | undefined> {
+    return (await this.trades.findOne({ deploymentId, status: { $in: ['WAITING', 'OPEN'] } }).lean().exec())?.side;
+  }
+
   /**
    * For a strategy that reverses: its own trade still waiting or open, the last setup of today, and whether today is
    * expiry day. Null when the broker could not say which expiry is the nearest.
@@ -449,6 +454,15 @@ export class EngineService {
       if (!reverse) return;
     }
     const freeFrom = strategy?.oneAtATime ? await this.freeFrom(String(row._id), now, row.maxTradesPerDay) : 0;
+    if (fresh && strategy?.flips && freeFrom === null) {
+      const side = await this.activeSide(String(row._id));
+      const next = side && strategy.evaluate(bars, { slBufferPoints: row.slBufferPoints, ...optionsOf(row) }, 0);
+      if (next && next.side !== side) {
+        // The trade on the other side is still being closed: the candle is not marked as seen, so it is asked again.
+        this.candleRetryAt.set(retryKey, now + 2);
+        return;
+      }
+    }
     let setup = fresh && freeFrom !== null
       ? strategy?.evaluate(bars, { slBufferPoints: row.slBufferPoints, entryUntil: row.entryUntil, ...optionsOf(row) }, freeFrom, reverse?.context) ?? null
       : null;

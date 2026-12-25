@@ -65,7 +65,7 @@ export function runDay(
     const { seconds } = istClock(candles[i].time);
     const knownAt = candles[i].time + size;
     if (seconds < SESSION_OPEN || (seconds - SESSION_OPEN) % size !== 0 || !isEntryAllowed(knownAt)) continue;
-    if (knownAt <= freeFrom) continue;
+    if (strategy.flips ? knownAt < freeFrom : knownAt <= freeFrom) continue;
     while (candles[start].time < dayStart - lookbackDays * 86_400) start += 1;
     const setup = strategy.evaluate(candles.slice(start, i + 1), params, freeFrom);
     if (!setup) continue;

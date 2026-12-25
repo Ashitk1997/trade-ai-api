@@ -9,8 +9,8 @@ import type { BacktestTrade } from './report';
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
-/** The settings that differ from the strategy's own rules, in words; '' when none does. */
-export const changedOptions = (item: StrategyOptions) => [
+/** The settings that differ from the strategy's own rules, in words; '' when none does. The first two are of older backtests. */
+export const changedOptions = (item: StrategyOptions & { rangeFilter?: boolean; strictLagging?: boolean }) => [
   item.rangeFilter === false ? 'consolidation filter off' : '',
   item.strictLagging === false ? 'strict Chikou off' : '',
   item.tradeSide && item.tradeSide !== 'BOTH' ? `${item.tradeSide} only` : '',
@@ -121,7 +121,7 @@ export function indiaBacktestModel(run: Backtest & { _id?: unknown }, items: Bac
       ? 'No real option prices were available: premiums marked ≈ are calculated from the index, India VIX and the days to expiry. Expect the real result to be lower.'
       : 'Real option prices from the broker. Every trade uses today’s lot size and charges (brokerage ₹20 per order, STT, exchange fees, GST, stamp duty).',
     ...(rows.some((row) => row.spotTarget1 !== undefined) ? ['Half is sold at TP1 and the stop loss then moves to the entry; points are the average of both halves.'] : []),
-    ...(rows.some((row) => row.parts) ? ['Ichimoku Cloud exits by lots: 1 lot at the conversion line, 2 lots one by one, 3 or more in thirds, each at the next line that breaks; its exit price and points are averages.'] : []),
+    ...(rows.some((row) => (row.parts?.length ?? 0) > 1) ? ['Ichimoku Cloud exited by lots: 1 lot at the conversion line, 2 lots one by one, 3 or more in thirds, each at the next line that breaks; its exit price and points are averages.'] : []),
     ...(changed.length ? [`Ichimoku Cloud settings: ${changed.join(' · ')}.`] : []),
   ];
 

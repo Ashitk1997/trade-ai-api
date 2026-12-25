@@ -459,7 +459,7 @@ export class StockEngineService {
 
   /** Follows the open signals, finds new ones (`fresh`), and saves the board of the timeframe. */
   private async evaluate(timeframe: number, due: number, now: number, fresh: boolean): Promise<StockEvents> {
-    const events: StockEvents = { entries: [], parts: [], exits: [] };
+    const events: StockEvents = { entries: [], exits: [] };
     const open = new Map((await this.signals.find({ timeframe, open: true }).exec()).map((signal) => [signal.symbol, signal]));
     const { midnight } = istClock(now);
     const rows: StockView[] = [];
@@ -473,16 +473,17 @@ export class StockEngineService {
       const signal = open.get(stock.symbol);
       let current: StockTrade | null = null;
       if (signal) {
-        const followed = followStock(signal.toObject(), bars, lines);
-        current = followed.trade;
+        current = followStock(signal.toObject(), bars, lines);
         if (current.readTo !== signal.readTo) {
           const saved = await this.saveSignal(signal, current);
           if (current.exitReason) events.exits.push(saved);
-          else if (followed.fresh.length) events.parts.push({ signal: saved, count: followed.fresh.length });
         }
-      } else if (fresh && bars[bars.length - 1].time === due) {
-        current = newStockTrade(bars, lines);
-        if (current) {
+      }
+      // The candle that ends a signal can start the opposite one.
+      if ((!current || current.exitReason) && fresh && bars[bars.length - 1].time === due) {
+        const next = newStockTrade(bars, lines);
+        if (next) {
+          current = next;
           const result = await this.signals.updateOne(
             { symbol: stock.symbol, timeframe, barTime: current.barTime }, { $setOnInsert: { ...current, open: true, seeded: false } }, { upsert: true },
           ).exec();
@@ -510,7 +511,7 @@ export class StockEngineService {
 
   /** One digest per user for the closed candle. Claimed before it is sent, so a restart never sends it twice. */
   private async announce(timeframe: number, due: number, closedAt: number, events: StockEvents): Promise<void> {
-    if (!events.entries.length && !events.parts.length && !events.exits.length) return;
+    if (!events.entries.length && !events.exits.length) return;
     for (const row of await this.alerts.find({ timeframe, enabled: true }).exec()) {
       const claimed = await this.alerts.updateOne({ _id: row._id, lastBarTime: { $lt: due } }, { $set: { lastBarTime: due } }).exec();
       if (!claimed.modifiedCount) continue;
@@ -538,7 +539,6 @@ export class StockEngineService {
     const known = (signal: StockSignal) => wanted(signal) && !signal.seeded && signal.barTime > row.since;
     const messages = stockDigest(row.timeframe, closedAt, {
       entries: events.entries.filter(wanted),
-      parts: events.parts.filter(({ signal }) => known(signal)),
       exits: events.exits.filter(known),
     });
     if (!messages.length) return;

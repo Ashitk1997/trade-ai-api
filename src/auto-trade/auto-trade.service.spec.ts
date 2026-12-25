@@ -155,7 +155,7 @@ describe('Ichimoku settings on save', () => {
     const service = new AutoTradeService(
       {
         findOne: () => ({ exec: async () => ({
-          enabled: true, strategyId: previousStrategy, strategyParams: { rangeFilter: 0, tradeSide: 1, maxTradesPerDay: 2 },
+          enabled: true, strategyId: previousStrategy, strategyParams: { basePeriod: 30, tradeSide: 1, maxTradesPerDay: 2 },
         }) }),
         findOneAndUpdate: (_filter: unknown, update: { $set: { strategyParams: Record<string, number> } }) => {
           stored = update.$set.strategyParams;
@@ -175,11 +175,11 @@ describe('Ichimoku settings on save', () => {
   };
 
   it('keeps the settings when a quick stop or start sends none', async () => {
-    expect(await saved('ICHIMOKU_CLOUD', {})).toMatchObject({ rangeFilter: 0, strictLagging: 1, tradeSide: 1, maxTradesPerDay: 2 });
+    expect(await saved('ICHIMOKU_CLOUD', {})).toMatchObject({ basePeriod: 30, spanBPeriod: 52, tradeSide: 1, maxTradesPerDay: 2 });
   });
 
   it('takes new settings, and the defaults after another strategy', async () => {
-    expect(await saved('ICHIMOKU_CLOUD', { params: { tradeSide: 2 } })).toMatchObject({ rangeFilter: 1, tradeSide: 2, maxTradesPerDay: 0 });
-    expect(await saved('GOLD_SCALP', {})).toMatchObject({ rangeFilter: 1, tradeSide: 0, maxTradesPerDay: 0 });
+    expect(await saved('ICHIMOKU_CLOUD', { params: { tradeSide: 2 } })).toMatchObject({ basePeriod: 26, tradeSide: 2, maxTradesPerDay: 0 });
+    expect(await saved('GOLD_SCALP', {})).toMatchObject({ basePeriod: 26, tradeSide: 0, maxTradesPerDay: 0 });
   });
 });

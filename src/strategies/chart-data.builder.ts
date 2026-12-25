@@ -1379,7 +1379,7 @@ function buildPdMidSweepChartData(input: {
   };
 }
 
-/** The Ichimoku lines (cloud drawn ahead of price), every trade with its part exits, and the strategy's own P&L. */
+/** The Ichimoku lines (cloud drawn ahead of price), every trade with its exit, and the strategy's own P&L. */
 function buildIchimokuChartData(input: {
   strategyId: StrategyId;
   symbol: string;
@@ -1410,23 +1410,16 @@ function buildIchimokuChartData(input: {
   ];
   const markers: ChartMarker[] = trades.slice(-20).flatMap((trade): ChartMarker[] => {
     const buy = trade.side === 'BUY';
-    // Parts closed on the same candle share one marker.
-    const exits = new Map<number, string[]>();
-    for (const leg of trade.legs) {
-      const label = { CONVERSION: 'Conv', BASE: 'Base', CLOUD: 'Cloud', STOP_LOSS: 'SL' }[leg.reason];
-      const labels = exits.get(leg.time) ?? [];
-      if (!labels.includes(label)) labels.push(label);
-      exits.set(leg.time, labels);
-    }
+    const stopped = trade.exitReason === 'STOP_LOSS';
     return [
       {
         time: trade.time, position: buy ? 'belowBar' : 'aboveBar', shape: buy ? 'arrowUp' : 'arrowDown',
         text: trade.side, color: buy ? '#78d7ae' : '#d59a8e',
       },
-      ...[...exits].map(([time, labels]): ChartMarker => ({
-        time, position: buy ? 'aboveBar' : 'belowBar', shape: 'circle', text: labels.join(' + '),
-        color: labels.includes('SL') ? '#ef5350' : '#ffb74d',
-      })),
+      ...(trade.open ? [] : [{
+        time: trade.exitTime, position: buy ? 'aboveBar' : 'belowBar', shape: 'circle', text: stopped ? 'SL' : 'Exit',
+        color: stopped ? '#ef5350' : '#ffb74d',
+      } satisfies ChartMarker]),
     ];
   }).sort((a, b) => a.time - b.time);
   const latest = trades.at(-1);
@@ -1445,7 +1438,7 @@ function buildIchimokuChartData(input: {
     overlays,
     rsi: [],
     markers,
-    // No fixed targets: the entry, SL and part exits above are the whole setup.
+    // No fixed targets: the entry, SL and exit above are the whole setup.
     tradeSetups: [],
     showRsi: false,
     signalNote: note,

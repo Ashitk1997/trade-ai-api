@@ -1,8 +1,8 @@
-import { ichimokuEntry, ichimokuExits, ichimokuLines, IchimokuLines, resolveIchimokuSettings } from '../../strategies/ichimoku-cloud.strategy';
+import { ichimokuEntry, ichimokuExit, ichimokuLines, IchimokuLines, resolveIchimokuSettings } from '../../strategies/ichimoku-cloud.strategy';
 import type { StrategyParams as IchimokuParams } from '../../strategies/strategy.types';
 import { Bar, Strategy } from './strategy.types';
 
-/** Candles read for a new setup: the cloud needs 77, the rest settles the ATR. */
+/** Candles read for a new setup: the cloud needs 52, the rest is for equal spans. */
 const HISTORY = 250;
 const round = (value: number) => Math.round(value * 100) / 100;
 
@@ -19,20 +19,19 @@ export function ichimokuCloud(params: IchimokuParams = {}): Strategy {
   return {
     id: 'ICHIMOKU_CLOUD',
     name: 'Ichimoku Cloud',
-    summary: 'Enters when a candle closes beyond the cloud with all lines aligned and the Chikou line free of candles and cloud; no trade in consolidation. SL beyond the cloud. Exits go by lots: 1 lot leaves at the conversion line, 2 lots one by one, 3 or more in thirds, each part when a candle closes beyond the next line (conversion or base; a line can sell again after the price came back over it). A close back in the cloud or 3:15 sells everything left.',
+    summary: 'Buys a CE when leading span A of the cloud crosses above span B, a PE when it crosses below, at the close of that candle. SL at the low (CE) or high (PE) of the candle before. The target is the opposite cross: it sells everything and opens the other side. 3:15 closes the day.',
     side: 'BOTH',
     configurable: true,
     oneAtATime: true,
+    flips: true,
     defaultSlBuffer: 0,
     // 60-minute candles: seven a day.
     lookbackDays: 45,
-    evaluate(closedBars, { slBufferPoints, rangeFilter, strictLagging, tradeSide }) {
+    evaluate(closedBars, { slBufferPoints, tradeSide }) {
       const bars = closedBars.slice(-HISTORY);
       const last = bars.length - 1;
       const chosen = {
         ...settings,
-        rangeFilter: rangeFilter ?? settings.rangeFilter,
-        strictLagging: strictLagging ?? settings.strictLagging,
         ...(tradeSide === undefined ? {} : { onlySide: tradeSide === 'BOTH' ? undefined : tradeSide }),
       };
       const setup = last > 0 ? ichimokuEntry(bars, ichimokuLines(bars, chosen), last, chosen) : null;
@@ -46,8 +45,7 @@ export function ichimokuCloud(params: IchimokuParams = {}): Strategy {
         barTime: bars[last].time,
       };
     },
-    partExits: (candles, i, side) => ichimokuExits(candles, linesOf(candles), i, side)
-      .map((part) => ({ part, ...(part === 'CLOUD' ? { all: true } : {}) })),
+    partExits: (candles, i, side) => (ichimokuExit(linesOf(candles), i, side) ? [{ part: 'CLOUD', all: true }] : []),
   };
 }
 

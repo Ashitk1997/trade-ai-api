@@ -17,12 +17,21 @@ const path = (closes: number[], scale = 1, base = 0): PriceBar[] => closes.map((
 });
 const steps = (from: number, count: number, step: number) => Array.from({ length: count }, (_, i) => from + (i + 1) * step);
 
-/** Falls for 100 candles, then rises for 80 (a BUY), then falls back through all lines. */
+/** Falls for 100 candles, rises for 80 (the spans cross up: BUY), then falls (they cross back: exit and SELL). */
 const reversal = [...steps(300, 100, -1), ...steps(200, 80, 2), ...steps(360, 60, -2)];
 const mirror = reversal.map((value) => 600 - value);
 
-/** A straight V puts the cloud far from price, so the stop limit is off except where it is tested. */
-const ANY_STOP = { maxStopAtr: 0 };
+/** A repeatable random walk with trends. */
+function walk(seed: number, count = 1_500): PriceBar[] {
+  let state = seed;
+  const random = () => { state = (state * 48_271) % 2_147_483_647; return state / 2_147_483_647 - 0.5; };
+  let drift = 0;
+  let last = 500;
+  return path(Array.from({ length: count }, (_, i) => {
+    if (i % 45 === 0) drift = random() * 1.6;
+    return (last += drift + random() * 5);
+  }));
+}
 
 describe('Ichimoku Cloud', () => {
   it('draws the lines as TradingView does: midpoints, cloud 25 candles ahead', () => {
@@ -41,106 +50,88 @@ describe('Ichimoku Cloud', () => {
     expect(lines.cloudB[75]).toBeNaN();
   });
 
-  it('BUY: enters above the cloud, SL below it, closes 33% / 33% / the rest', () => {
+  it('BUY: enters when span A crosses above span B, SL at the low of the candle before, leaves when they cross back', () => {
     const bars = path(reversal);
-    const { trades, lines } = scanIchimoku(bars, ANY_STOP);
+    const { trades, lines } = scanIchimoku(bars);
     const trade = trades.find((row) => row.side === 'BUY')!;
     const at = bars.findIndex((bar) => bar.time === trade.time);
-    expect(trade.entry).toBe(bars[at].close);
-    expect(trade.entry).toBeGreaterThan(Math.max(lines.cloudA[at], lines.cloudB[at]));
-    expect(trade.stopLoss).toBeLessThan(Math.min(lines.cloudA[at], lines.cloudB[at]));
-    expect(trade.legs.map((leg) => [leg.reason, leg.share])).toEqual([['CONVERSION', 0.33], ['BASE', 0.33], ['CLOUD', 0.34]]);
-    // Every part leaves on the first close beyond its own line.
-    const line = { CONVERSION: lines.conversion, BASE: lines.base };
-    for (const leg of trade.legs.slice(0, 2)) {
-      const values = line[leg.reason as 'CONVERSION' | 'BASE'];
-      const first = bars.findIndex((bar, i) => i > at && bar.close < values[i]);
-      expect(leg).toMatchObject({ time: bars[first].time, price: bars[first].close });
-    }
-    const weighted = trade.legs.reduce((sum, leg) => sum + leg.share * (leg.price - trade.entry), 0);
-    expect(trade.points).toBeCloseTo(weighted, 8);
+    const above = (i: number) => lines.aheadA[i] > lines.aheadB[i];
+    expect([above(at - 1), above(at)]).toEqual([false, true]);
+    expect(trade).toMatchObject({ entry: bars[at].close, stopLoss: bars[at - 1].low, exitReason: 'CLOUD', open: false });
+    const out = bars.findIndex((_, i) => i > at && !above(i));
+    expect(trade).toMatchObject({ exitTime: bars[out].time, exitPrice: bars[out].close });
+    expect(trade.points).toBeCloseTo(bars[out].close - bars[at].close, 8);
     expect(trade.points).toBeGreaterThan(0);
+    // The same candle opens the other side.
+    expect(trades[trades.indexOf(trade) + 1]).toMatchObject({ side: 'SELL', time: bars[out].time, stopLoss: bars[out - 1].high });
+  });
+
+  it('trades every cross, one at a time, and nothing else', () => {
+    let trades = 0;
+    let stopped = 0;
+    for (const seed of [2, 9, 23, 41]) {
+      const bars = walk(seed);
+      const { lines, trades: found } = scanIchimoku(bars);
+      // Spans that only touch keep the side they had.
+      let side = 0;
+      const sides = bars.map((_, i) => (side = Math.sign(lines.aheadA[i] - lines.aheadB[i]) || side));
+      const sign = (i: number) => sides[i];
+      const crosses = bars.flatMap((bar, i) => (i > 51 && sign(i) * sign(i - 1) < 0 ? [{ i, side: sign(i) > 0 ? 'BUY' : 'SELL' }] : []));
+      const wanted = crosses.filter(({ i, side }) => (side === 'BUY' ? bars[i].close > bars[i - 1].low : bars[i].close < bars[i - 1].high));
+      expect(found.map((trade) => [trade.time, trade.side])).toEqual(wanted.map(({ i, side }) => [bars[i].time, side]));
+      for (const [n, trade] of found.entries()) if (n) expect(found[n - 1].exitTime).toBeLessThanOrEqual(trade.time);
+      trades += found.length;
+      stopped += found.filter((trade) => trade.exitReason === 'STOP_LOSS').length;
+    }
+    expect(trades).toBeGreaterThan(40);
+    expect(stopped).toBeGreaterThan(5);
   });
 
   it('SELL is the exact mirror', () => {
-    const buys = scanIchimoku(path(reversal), ANY_STOP).trades;
+    const buys = scanIchimoku(path(reversal)).trades;
     expect(buys.length).toBeGreaterThan(0);
-    const sells = scanIchimoku(path(mirror), ANY_STOP).trades;
+    const sells = scanIchimoku(path(mirror)).trades;
     expect(sells.map((t) => t.time)).toEqual(buys.map((t) => t.time));
     expect(sells.map((t) => t.side)).toEqual(buys.map((t) => (t.side === 'BUY' ? 'SELL' : 'BUY')));
     sells.forEach((sell, i) => expect(sell.points).toBeCloseTo(buys[i].points, 8));
   });
 
-  it('the stop closes everything left, at the open when price gaps beyond it', () => {
-    const { trades } = scanIchimoku(path(reversal), ANY_STOP);
-    const buy = trades.find((row) => row.side === 'BUY')!;
+  it('the stop closes the trade, at the open when price gaps beyond it', () => {
     const bars = path(reversal);
+    const buy = scanIchimoku(bars).trades.find((row) => row.side === 'BUY')!;
     const at = bars.findIndex((bar) => bar.time === buy.time);
     const next = (open: number, low: number): PriceBar => ({ time: bars[at + 1].time, open, high: open + 0.1, low, close: low + 0.05 });
-    const touched = scanIchimoku([...bars.slice(0, at + 1), next(buy.entry, buy.stopLoss - 1)], ANY_STOP).trades.at(-1)!;
-    expect(touched).toMatchObject({ open: false, exitTime: bars[at + 1].time });
-    expect(touched.legs.map((leg) => leg.reason)).toEqual(['STOP_LOSS', 'STOP_LOSS', 'STOP_LOSS']);
+    const touched = scanIchimoku([...bars.slice(0, at + 1), next(buy.entry, buy.stopLoss - 1)]).trades.at(-1)!;
+    expect(touched).toMatchObject({ open: false, exitTime: bars[at + 1].time, exitReason: 'STOP_LOSS', exitPrice: buy.stopLoss });
     expect(touched.points).toBeCloseTo(buy.stopLoss - buy.entry, 8);
-    const gapped = scanIchimoku([...bars.slice(0, at + 1), next(buy.stopLoss - 5, buy.stopLoss - 6)], ANY_STOP).trades.at(-1)!;
+    const gapped = scanIchimoku([...bars.slice(0, at + 1), next(buy.stopLoss - 5, buy.stopLoss - 6)]).trades.at(-1)!;
     expect(gapped.points).toBeCloseTo(buy.stopLoss - 5 - buy.entry, 8);
   });
 
-  it('does not trade a sideways market, and the filter is what stops it', () => {
-    const sideways = path(Array.from({ length: 400 }, (_, i) => 100 + 2 * Math.sin(i / 6) + 1.5 * Math.sin(i * 1.7)));
-    expect(scanIchimoku(sideways, { ...ANY_STOP, rangeFilter: 0 }).trades.length).toBeGreaterThan(20);
-    expect(scanIchimoku(sideways, ANY_STOP).trades).toEqual([]);
-    const flat = scanIchimoku(path(Array.from({ length: 300 }, (_, i) => 100 + (i % 2) * 0.2)));
-    expect(flat.trades).toEqual([]);
-  });
-
-  it('waits until the lagging line is free of the candles around it and of the cloud', () => {
-    for (const seed of [2, 9, 23, 41]) {
-      let state = seed;
-      const random = () => { state = (state * 48_271) % 2_147_483_647; return state / 2_147_483_647 - 0.5; };
-      let drift = 0;
-      let last = 500;
-      const bars = path(Array.from({ length: 1_500 }, (_, i) => {
-        if (i % 45 === 0) drift = random() * 1.6;
-        return (last += drift + random() * 5);
-      }));
-      const free = (scan: ReturnType<typeof scanIchimoku>) => scan.trades.map((trade) => {
-        const i = bars.findIndex((bar) => bar.time === trade.time);
-        const around = bars.slice(i - 30, i - 19); // 25 back, 5 on each side
-        const cloud = [scan.lines.cloudA[i - 25], scan.lines.cloudB[i - 25]];
-        return trade.side === 'BUY'
-          ? trade.entry > Math.max(...around.map((bar) => bar.high), ...cloud) : trade.entry < Math.min(...around.map((bar) => bar.low), ...cloud);
-      });
-      const strict = free(scanIchimoku(bars, ANY_STOP));
-      expect(strict.length).toBeGreaterThan(3);
-      expect(strict.every(Boolean)).toBe(true);
-      expect(free(scanIchimoku(bars, { ...ANY_STOP, strictLagging: 0 })).every(Boolean)).toBe(false);
-    }
-  });
-
-  it('skips a trade whose SL is too far away', () => {
-    expect(scanIchimoku(path(reversal), {}).trades).toEqual([]);
-    expect(scanIchimoku(path(reversal), { ...ANY_STOP, maxStopPoints: 0.1 }).trades).toEqual([]);
+  it('skips a trade whose SL is wider than the chosen maximum', () => {
+    expect(scanIchimoku(path(reversal)).trades.length).toBeGreaterThan(0);
+    expect(scanIchimoku(path(reversal), { maxStopPoints: 0.1 }).trades).toEqual([]);
   });
 
   it('never looks ahead: the entries and closed parts do not change when later candles arrive', () => {
     const bars = path(reversal);
-    const full = scanIchimoku(bars, ANY_STOP).trades;
+    const full = scanIchimoku(bars).trades;
     expect(full.length).toBeGreaterThan(0);
     for (let end = 80; end <= bars.length; end += 1) {
       const last = bars[end - 1].time;
       const known = full.filter((trade) => trade.time <= last)
-        .map((t) => ({ time: t.time, entry: t.entry, stopLoss: t.stopLoss, legs: t.legs.filter((leg) => leg.time <= last) }));
-      const seen = scanIchimoku(bars.slice(0, end), ANY_STOP).trades
-        .map((t) => ({ time: t.time, entry: t.entry, stopLoss: t.stopLoss, legs: t.legs }));
+        .map((t) => ({ time: t.time, entry: t.entry, stopLoss: t.stopLoss, ...(t.exitTime <= last && !t.open ? { exit: t.exitPrice, reason: t.exitReason } : {}) }));
+      const seen = scanIchimoku(bars.slice(0, end)).trades
+        .map((t) => ({ time: t.time, entry: t.entry, stopLoss: t.stopLoss, ...(t.open ? {} : { exit: t.exitPrice, reason: t.exitReason }) }));
       expect(seen).toEqual(known);
     }
   });
 
   it('live: signals once, when the entry candle has closed', () => {
     const bars = path(reversal);
-    const buy = scanIchimoku(bars, ANY_STOP).trades.find((row) => row.side === 'BUY')!;
+    const buy = scanIchimoku(bars).trades.find((row) => row.side === 'BUY')!;
     const upTo = bars.filter((bar) => bar.time <= buy.time);
-    const at = (nowSec: number, rows = upTo) => evaluateIchimokuLive({ symbol: 'XAUUSD', params: ANY_STOP, bars: rows, nowSec });
+    const at = (nowSec: number, rows = upTo) => evaluateIchimokuLive({ symbol: 'XAUUSD', params: {}, bars: rows, nowSec });
     expect(at(buy.time + M15)).toMatchObject({ signal: 'BUY', entryPrice: buy.entry, alertKey: `ICHIMOKU_CLOUD:${buy.time}:BUY` });
     expect(at(buy.time + M15 - 1).signal).toBe('HOLD');
     expect(at(buy.time + 2 * M15, bars.filter((bar) => bar.time <= buy.time + M15)).signal).toBe('HOLD');
@@ -151,11 +142,11 @@ describe('Ichimoku Cloud', () => {
     const bars = path(reversal, 0.0001, 1.05);
     const report = buildBacktestReport({
       preset: applyBacktestRunOptions(resolveBacktestRunPreset('ICHIMOKU_CLOUD'), { timeframe: 15 }),
-      symbol: 'EURUSD', params: ANY_STOP, bars, fromDate: '2026-01-05', toDate: '2026-01-09',
+      symbol: 'EURUSD', params: {}, bars, fromDate: '2026-01-05', toDate: '2026-01-09',
       fromSec: T0, toSec: T0 + 5 * 86_400, lots: 0.1, usdInr: 1, rateSource: 'manual', spread: 0.0001, slippage: 0,
       exitMode: 'ALL', loadedAt: new Date().toISOString(),
     });
-    const buy = scanIchimoku(bars, ANY_STOP).trades.find((row) => row.side === 'BUY')!;
+    const buy = scanIchimoku(bars).trades.find((row) => row.side === 'BUY')!;
     const row = report.trades.find((trade) => trade.side === 'BUY')!;
     expect(row.exit).toBe('LINE_EXIT');
     expect(row.netPoints).toBeCloseTo(buy.points - 0.0001, 4);
@@ -172,24 +163,24 @@ describe('Ichimoku Cloud', () => {
     expect(pointsToUsd('EURGBP', 0.001, 1, 0.85)).toBeUndefined();
   });
 
-  it('chart: all five lines, the cloud drawn ahead of the last candle, and the part exits', () => {
+  it('chart: all five lines, the cloud drawn ahead of the last candle, and the exits', () => {
     const bars = path(reversal);
-    const chart = buildChartData({ strategyId: 'ICHIMOKU_CLOUD', symbol: 'XAUUSD', timeframe: 15, bars, params: ANY_STOP });
+    const chart = buildChartData({ strategyId: 'ICHIMOKU_CLOUD', symbol: 'XAUUSD', timeframe: 15, bars, params: {} });
     expect(chart.overlays.map((row) => row.id)).toEqual(expect.arrayContaining(['ichi-conversion', 'ichi-base', 'ichi-a', 'ichi-b', 'ichi-lagging']));
     const cloud = chart.overlays.find((row) => row.id === 'ichi-a')!.points;
     expect(cloud.at(-1)!.time).toBe(bars.at(-1)!.time + 25 * M15);
     expect(cloud.every((point, i) => i === 0 || point.time > cloud[i - 1].time)).toBe(true);
-    expect(chart.markers.some((marker) => marker.text === 'Conv')).toBe(true);
+    expect(chart.markers.some((marker) => marker.text === 'Exit')).toBe(true);
   });
 
   it('takes only the chosen side, and no more trades a day than allowed', () => {
     const bars = path(reversal);
-    const sides = (params: Record<string, number>) => scanIchimoku(bars, { ...ANY_STOP, ...params }).trades.map((trade) => trade.side);
+    const sides = (params: Record<string, number>) => scanIchimoku(bars, params).trades.map((trade) => trade.side);
     const both = sides({});
     expect(both).toEqual(expect.arrayContaining(['BUY', 'SELL']));
     expect(new Set(sides({ tradeSide: 1 }))).toEqual(new Set(['BUY']));
     expect(new Set(sides({ tradeSide: 2 }))).toEqual(new Set(['SELL']));
-    const days = scanIchimoku(bars, { ...ANY_STOP, maxTradesPerDay: 1 }).trades.map((trade) => ichimokuDay(trade.time));
+    const days = scanIchimoku(bars, { maxTradesPerDay: 1 }).trades.map((trade) => ichimokuDay(trade.time));
     expect(days.length).toBeGreaterThan(0);
     expect(new Set(days).size).toBe(days.length);
   });

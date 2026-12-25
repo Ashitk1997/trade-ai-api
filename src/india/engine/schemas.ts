@@ -57,8 +57,6 @@ export class Deployment {
   /** Strategies with entryUntil (India Fusion AI): no new setup from this IST time ("HH:MM"). */
   @Prop() entryUntil?: string;
   /** Settings of a configurable strategy (StrategyOptions); missing = the strategy's own rule. */
-  @Prop() rangeFilter?: boolean;
-  @Prop() strictLagging?: boolean;
   @Prop({ type: String, enum: ['BUY', 'SELL', 'BOTH'] }) tradeSide?: 'BUY' | 'SELL' | 'BOTH';
   @Prop() maxTradesPerDay?: number;
   /** Set by the API from the user's role: platform staff may use paid strategies without the plan feature. */

@@ -55,7 +55,7 @@ export class AlertsService {
         strategies: STRATEGIES.map((strategy) => ({
           id: strategy.id, name: strategy.name, code: strategyCode(strategy.id), side: strategy.side, summary: strategy.summary ?? '',
           timeframes: [...(strategy.timeframes ?? TIMEFRAMES)], defaultSlBuffer: strategy.defaultSlBuffer ?? 0,
-          expiryDayOnly: [...(strategy.expiryDayOnly ?? [])], evenLots: Boolean(strategy.evenLots), sellsByLots: Boolean(strategy.partExits),
+          expiryDayOnly: [...(strategy.expiryDayOnly ?? [])], evenLots: Boolean(strategy.evenLots), sellsByLots: Boolean(strategy.partExits) && !strategy.flips,
         })),
         underlyings: [...UNDERLYINGS],
       },
@@ -95,7 +95,7 @@ export class AlertsService {
     if (strategy.timeframes && !strategy.timeframes.some((tf) => tf === body.timeframe)) {
       throw new BadRequestException(`${strategy.name} works on ${strategy.timeframes.join(', ')} minute candles only.`);
     }
-    const lots = body.lots ?? (strategy.partExits ? 3 : strategy.evenLots ? 2 : 1);
+    const lots = body.lots ?? (strategy.partExits && !strategy.flips ? 3 : strategy.evenLots ? 2 : 1);
     if (strategy.evenLots && lots % 2 !== 0) throw new BadRequestException(`${strategy.name} sells half at TP1, so use 2, 4, 6… lots.`);
     try {
       const row = await this.settings.create({

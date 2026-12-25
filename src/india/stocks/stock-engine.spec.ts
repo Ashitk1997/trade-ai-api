@@ -46,7 +46,7 @@ describe('Nifty 500 engine', () => {
   const session = (day: number, size: number) => Array.from({ length: Math.ceil(375 / size) }, (_, i) => day + (555 + i * size) * 60);
   const TODAY = ist('00:00');
 
-  /** 15-minute candles of UP, ten days and today: a day that starts without a signal, has a BUY before noon and ends it. */
+  /** 15-minute candles of UP, ten days and today: a day that starts without a signal, has a BUY before noon and ends it with the opposite signal. */
   const times15 = [...days(10), TODAY].flatMap((day) => session(day, 15));
   const up15 = (() => {
     for (let seed = 1; seed < 5_000; seed += 1) {
@@ -55,8 +55,8 @@ describe('Nifty 500 engine', () => {
       const today = all.filter((trade) => trade.time >= TODAY);
       const before = all.filter((trade) => trade.time < TODAY);
       const [first] = today;
-      if (before.every((trade) => !trade.open && trade.legs.at(-1)!.time < TODAY) && first?.side === 'BUY' && first.time < ist('11:30')
-        && !first.open && first.legs[0].reason === 'CONVERSION' && first.legs[0].time < first.legs.at(-1)!.time) return bars;
+      if (before.every((trade) => !trade.open && trade.exitTime < TODAY) && first?.side === 'BUY' && first.time < ist('11:30')
+        && first.exitReason === 'CLOUD' && today[1]?.time === first.exitTime) return bars;
     }
     throw new Error('no such day');
   })();
@@ -144,10 +144,7 @@ describe('Nifty 500 engine', () => {
   const sameAsBacktest = async () => {
     const found = await signals.find({ symbol: 'UP', timeframe: 15, barTime: { $gte: TODAY } }).sort({ barTime: 1 }).lean();
     expect(found.map((one) => [one.side, one.barTime, one.entry, one.exitTime, one.exitReason]))
-      .toEqual(expected.map((one) => {
-        const end = one.open ? undefined : one.legs.at(-1);
-        return [one.side, one.time, one.entry, end?.time, end?.reason];
-      }));
+      .toEqual(expected.map((one) => [one.side, one.time, one.entry, one.open ? undefined : one.exitTime, one.exitReason]));
   };
   const buys = expected.filter((trade) => trade.side === 'BUY').length;
 
@@ -212,15 +209,15 @@ describe('Nifty 500 engine', () => {
     expect(chart.candles.at(-1)!.cloudA).not.toBeNull();
   });
 
-  it('says when to book parts and when to leave', async () => {
+  it('says when to enter and when to leave', async () => {
     today();
     await tick('08:00');
     await service.saveAlert('u1', { timeframe: 15, enabled: true });
     await run('09:16', '15:31');
     const text = sent.map((one) => one.text).join('\n');
     expect(text).toContain('NEW BUY');
-    expect(text).toContain('BOOK A PART');
-    expect(text).toContain('EXIT THE REST');
+    expect(text).toContain('Cloud cross');
+    expect(text).not.toContain('BOOK');
     const done = (await signals.findOne({ symbol: 'UP', timeframe: 15, side: 'BUY', barTime: { $gte: TODAY } }).lean())!;
     expect(done).toMatchObject({ open: false, exitReason: expect.any(String), percent: expect.any(Number) });
     // SELL is off by default.

@@ -1,5 +1,5 @@
 import {
-  consolidationReason, ichimokuEntry, ichimokuExits, IchimokuLines, ichimokuLines, IchimokuPart, resolveIchimokuSettings, scanIchimoku,
+  consolidationReason, ichimokuEntry, ichimokuExit, IchimokuLines, ichimokuLines, resolveIchimokuSettings, scanIchimoku,
 } from '../../strategies/ichimoku-cloud.strategy';
 import { istClock, SESSION_CLOSE, SESSION_OPEN } from '../market/session';
 import type { Bar } from '../strategy/strategy.types';
@@ -139,6 +139,7 @@ export interface StockTrade {
   barTime: number;
   entry: number;
   stopLoss: number;
+  /** Only in signals from before the exit became one cross for all: thirds already booked. */
   parts: PartMark[];
   /** Start of the newest candle read. */
   readTo: number;
@@ -157,11 +158,10 @@ export function tradePercent(trade: Pick<StockTrade, 'side' | 'entry' | 'parts'>
 
 /**
  * Reads the candles after `trade.readTo` with the rules of the backtest (scanIchimoku): first the stop inside the
- * candle, then the lines at its close. Returns the trade as it is now and the parts that were new.
+ * candle, then the cross at its close.
  */
-export function followStock(trade: StockTrade, bars: Bar[], lines: IchimokuLines): { trade: StockTrade; fresh: PartMark[] } {
-  const next: StockTrade = { ...trade, parts: [...trade.parts] };
-  const fresh: PartMark[] = [];
+export function followStock(trade: StockTrade, bars: Bar[], lines: IchimokuLines): StockTrade {
+  const next: StockTrade = { ...trade };
   const buy = trade.side === 'BUY';
   for (let i = 0; i < bars.length && !next.exitReason; i += 1) {
     const bar = bars[i];
@@ -172,19 +172,9 @@ export function followStock(trade: StockTrade, bars: Bar[], lines: IchimokuLines
       Object.assign(next, { exitReason: 'STOP_LOSS', exitPrice: round(price), exitTime: bar.time });
       break;
     }
-    const exits = ichimokuExits(bars, lines, i, trade.side);
-    if (exits.includes('CLOUD')) {
-      Object.assign(next, { exitReason: 'CLOUD', exitPrice: bar.close, exitTime: bar.time });
-      break;
-    }
-    for (const part of exits as IchimokuPart[]) {
-      if (next.parts.some((one) => one.part === part)) continue;
-      const mark = { part, price: bar.close, time: bar.time };
-      next.parts.push(mark);
-      fresh.push(mark);
-    }
+    if (ichimokuExit(lines, i, trade.side)) Object.assign(next, { exitReason: 'CLOUD', exitPrice: bar.close, exitTime: bar.time });
   }
-  return { trade: next, fresh };
+  return next;
 }
 
 /** The signal the newest candle completes, or null. */
@@ -202,7 +192,7 @@ export function runningTrade(bars: Bar[]): StockTrade | null {
   if (!trade?.open || !bars.length) return null;
   return {
     side: trade.side, barTime: trade.time, entry: trade.entry, stopLoss: round(trade.stopLoss),
-    parts: trade.legs.map(({ reason, price, time }) => ({ part: reason, price, time })), readTo: bars[bars.length - 1].time,
+    parts: [], readTo: bars[bars.length - 1].time,
   };
 }
 
@@ -229,7 +219,7 @@ export function stockView(symbol: string, bars: Bar[], lines: IchimokuLines, tra
   const { close } = bars[i];
   const cloudTop = Math.max(lines.cloudA[i], lines.cloudB[i]);
   const cloudBottom = Math.min(lines.cloudA[i], lines.cloudB[i]);
-  const range = consolidationReason(lines, i, STOCK_SETTINGS);
+  const range = consolidationReason(lines, i);
   return {
     symbol, close, zone: close > cloudTop ? 'ABOVE' : close < cloudBottom ? 'BELOW' : 'INSIDE', ...(range ? { range } : {}),
     conversion: round(lines.conversion[i]), base: round(lines.base[i]), cloudTop: round(cloudTop), cloudBottom: round(cloudBottom),

@@ -1,13 +1,10 @@
 import { ALERT_DISCLAIMER, escapeHtml } from '../alerts/alert-messages';
-import { PART_LABEL } from '../engine/part-exits';
 import { DAY_TF, MONTH_TF, tradePercent, WEEK_TF, YEAR_TF } from './stock-rules';
 import type { StockSignal } from './stock.schemas';
 
 /** What happened on one candle, for all stocks. */
 export interface StockEvents {
   entries: StockSignal[];
-  /** Signals of which one or two parts were just due, with how many. */
-  parts: Array<{ signal: StockSignal; count: number }>;
   exits: StockSignal[];
 }
 
@@ -25,22 +22,15 @@ const clock = (time: number) => new Intl.DateTimeFormat('en-IN', {
 
 const entryLine = (s: StockSignal) =>
   `<b>${escapeHtml(s.symbol)}</b> ${rs(s.entry)} · SL ${rs(s.stopLoss)} (${pct(((s.stopLoss - s.entry) / s.entry) * 100)})`;
-const partLine = ({ signal, count }: StockEvents['parts'][number]) => {
-  const now = signal.parts.slice(-count);
-  const mark = now[now.length - 1];
-  const gain = ((mark.price - signal.entry) / signal.entry) * 100 * (signal.side === 'BUY' ? 1 : -1);
-  return `<b>${escapeHtml(signal.symbol)}</b> ${rs(mark.price)} (${pct(gain)}) · ${count}/3 at ${now.map((one) => PART_LABEL[one.part] ?? one.part).join(' + ')}`;
-};
 const exitLine = (s: StockSignal) =>
-  `${s.exitReason === 'STOP_LOSS' ? '🛑 SL' : '☁️ Cloud'} <b>${escapeHtml(s.symbol)}</b> ${rs(s.exitPrice ?? 0)} · result ${pct(s.percent ?? tradePercent(s, s.exitPrice ?? s.entry))}`;
+  `${s.exitReason === 'STOP_LOSS' ? '🛑 SL' : '☁️ Cloud cross'} <b>${escapeHtml(s.symbol)}</b> ${rs(s.exitPrice ?? 0)} · result ${pct(s.percent ?? tradePercent(s, s.exitPrice ?? s.entry))}`;
 
 /** One digest for a closed candle, in as many messages as Telegram needs; empty when nothing happened. */
 export function stockDigest(timeframe: number, closedAt: number, events: StockEvents): string[] {
   const sections: Array<[string, string[]]> = [
     ['🟢 <b>NEW BUY</b>', events.entries.filter((s) => s.side === 'BUY').map(entryLine)],
     ['🔴 <b>WEAK (SELL signal)</b> <i>information only</i>', events.entries.filter((s) => s.side === 'SELL').map(entryLine)],
-    ['✂️ <b>BOOK A PART</b>', events.parts.map(partLine)],
-    ['🏁 <b>EXIT THE REST</b>', events.exits.map(exitLine)],
+    ['🏁 <b>EXIT</b>', events.exits.map(exitLine)],
   ];
   const head = [`<b>📊 NIFTY 500 · Ichimoku · ${timeframeName(timeframe)}</b>`, `🕐 ${clock(closedAt)} IST`, LINE];
   const messages: string[][] = [];

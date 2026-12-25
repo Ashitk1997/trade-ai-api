@@ -334,7 +334,7 @@ describe('India paper trading', () => {
 
     it('is offered with its settings, takes any lots and can go live within the lot limit', async () => {
       const { options } = (await call('GET', '/india/overview')).body;
-      expect(options.strategies.find((s: { id: string }) => s.id === 'ICHIMOKU_CLOUD')).toMatchObject({ sellsByLots: true, configurable: true, tradeOnly: false });
+      expect(options.strategies.find((s: { id: string }) => s.id === 'ICHIMOKU_CLOUD')).toMatchObject({ sellsByLots: false, configurable: true, tradeOnly: false });
       expect((await call('POST', '/india/deployments', { ...body, timeframe: 5, lots: 1 })).status).toBe(201);
       const created = await call('POST', '/india/deployments', body);
       expect(created.status).toBe(201);
@@ -359,18 +359,20 @@ describe('India paper trading', () => {
     it('saves its settings, hands them to the strategy from the next candle, and refuses them elsewhere', async () => {
       const seen = jest.spyOn(findStrategy('ICHIMOKU_CLOUD')!, 'evaluate').mockReturnValue(null);
       const plain = (await deployments.findOne().lean())!;
-      expect((await call('PATCH', `/india/deployments/${String(plain._id)}`, { rangeFilter: false })).body.message).toMatch(/has no filter/);
+      expect((await call('PATCH', `/india/deployments/${String(plain._id)}`, { tradeSide: 'BUY' })).body.message).toMatch(/has no side/);
       await deployments.deleteMany({});
       const created = await call('POST', '/india/deployments', { ...body, strictLagging: false });
-      expect(created.body).toMatchObject({ strictLagging: false });
+      // Older apps still send the two rules that are gone: taken without an error, not saved.
+      expect(created.status).toBe(201);
+      expect(created.body.strictLagging).toBeUndefined();
       const path = `/india/deployments/${created.body._id}`;
       expect((await call('PATCH', path, { maxTradesPerDay: -1 })).status).toBe(400);
       expect((await call('PATCH', path, { tradeSide: 'UP' })).status).toBe(400);
-      const saved = { rangeFilter: false, tradeSide: 'SELL', maxTradesPerDay: 2, lots: 6, slBufferPoints: 4 };
-      expect((await call('PATCH', path, saved)).body).toMatchObject({ ...saved, strictLagging: false });
+      const saved = { tradeSide: 'SELL', maxTradesPerDay: 2, lots: 6, slBufferPoints: 4 };
+      expect((await call('PATCH', path, saved)).body).toMatchObject(saved);
       await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
       await run(ist('10:30:05'));
-      expect(seen.mock.calls[0][1]).toMatchObject({ slBufferPoints: 4, rangeFilter: false, strictLagging: false, tradeSide: 'SELL' });
+      expect(seen.mock.calls[0][1]).toMatchObject({ slBufferPoints: 4, tradeSide: 'SELL' });
     });
 
     it('takes no more trades than the daily limit', async () => {
@@ -451,6 +453,36 @@ describe('India paper trading', () => {
       expect(JSON.stringify(position)).toContain('"partsSold":2');
       await next('11:00:00', '11:15:05', entry - 5);
       expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'CLOUD', pnl: 65 * (30 + 10 - 5) });
+    });
+
+    it('turns round on one candle, also when the old trade could not be sold on the first pass', async () => {
+      const strategy = findStrategy('ICHIMOKU_CLOUD')!;
+      jest.spyOn(strategy, 'evaluate').mockImplementation((bars) => {
+        const { time } = bars[bars.length - 1];
+        return time === ist('10:15:00') ? { side: 'BUY', entryType: 'MARKET', entry: 25025, stopLoss: 24900, barTime: time }
+          : time === ist('10:30:00') ? { side: 'SELL', entryType: 'MARKET', entry: 25025, stopLoss: 25100, barTime: time } : null;
+      });
+      jest.spyOn(strategy as Required<typeof strategy>, 'partExits').mockImplementation((bars, i, side) => (
+        side === 'BUY' && bars[i].time === ist('10:30:00') ? [{ part: 'CLOUD', all: true }] : []));
+      await deployments.deleteMany({});
+      await call('POST', '/india/deployments', { ...body, lots: 1 });
+      await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+      dhan.prices.IDX_I[13] = 25025;
+      await run(ist('10:30:05'));
+      await run(ist('10:30:06'));
+      const bought = await only();
+      expect(bought).toMatchObject({ status: 'OPEN', side: 'BUY' });
+      dhan.candles = [...dhan.candles.filter((row) => row[0] < ist('10:30:00')), [ist('10:30:00'), 25025, 25030, 25020, 25025]];
+      const price = dhan.prices.NSE_FNO[Number(bought.optionId)];
+      // No option price on this pass: the trade cannot be sold yet.
+      delete dhan.prices.NSE_FNO[Number(bought.optionId)];
+      await run(ist('10:45:05'));
+      expect(await only()).toMatchObject({ status: 'OPEN', side: 'BUY', partExit: 'CLOUD' });
+      dhan.prices.NSE_FNO[Number(bought.optionId)] = price;
+      await run(ist('10:45:08'));
+      await run(ist('10:45:09'));
+      const both = await trades.find().sort({ barTime: 1 }).lean();
+      expect(both.map((trade) => [trade.side, trade.exitReason ?? trade.status])).toEqual([['BUY', 'CLOUD'], ['SELL', 'OPEN']]);
     });
 
     it('without candles the stop still ends the trade', async () => {

@@ -42,7 +42,7 @@ export function settingsProblem(
     return strategy?.entryUntil ? `Entries can stop at ${strategy.entryUntil.join(' or ')}.` : `${strategy?.name ?? 'This strategy'} has no entry end time.`;
   }
   if (!strategy?.configurable && Object.keys(optionsOf(trail)).length) {
-    return `${strategy?.name ?? 'This strategy'} has no filter, side or trades-per-day settings.`;
+    return `${strategy?.name ?? 'This strategy'} has no side or trades-per-day settings.`;
   }
   if (strategy?.evenLots && lots % 2 !== 0) {
     return `${strategy.name} sells half at the first target, so use 2, 4, 6… lots.`;

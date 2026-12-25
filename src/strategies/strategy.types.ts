@@ -203,20 +203,13 @@ export interface StrategyParams {
   exitTarget?: number;
   /** PDH/PDL sweep: move SL to entry after a close N×risk in profit (0 = off). */
   breakEvenAtR?: number;
-  /** ICHIMOKU_CLOUD: line periods, stop limit in ATR and the consolidation filter. */
+  /** ICHIMOKU_CLOUD: line periods. */
   conversionPeriod?: number;
   basePeriod?: number;
   spanBPeriod?: number;
   displacement?: number;
-  maxStopAtr?: number;
-  rangeFilter?: number;
-  /** 1 = the lagging line (Chikou) must be clear of the candles around it and of the cloud. */
-  strictLagging?: number;
   /** ICHIMOKU_CLOUD: 0 = both sides, 1 = BUY only, 2 = SELL only. */
   tradeSide?: number;
-  minCloudAtr?: number;
-  minBaseMoveAtr?: number;
-  maxCrosses?: number;
   showPdRange?: number;
   rangeHistoryDays?: number;
   showBullishFvg?: number;

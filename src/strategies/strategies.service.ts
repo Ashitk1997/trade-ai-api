@@ -211,7 +211,7 @@ export class StrategiesService {
       throw new BadRequestException('Select a strategy for the backtest.');
     }
     if (input.profitProtection && basePreset.strategyId === 'ICHIMOKU_CLOUD') {
-      throw new BadRequestException('Ichimoku Cloud has its own three-part exit: turn profit protection off for this backtest.');
+      throw new BadRequestException('Ichimoku Cloud has its own exit: turn profit protection off for this backtest.');
     }
     const preset = applyBacktestRunOptions(basePreset, {
       timeframe: input.timeframe,

@@ -31,9 +31,8 @@ export class BrokerSettingsDto {
 
 /** Settings of a configurable strategy (Ichimoku Cloud). Checked in settingsProblem. */
 export class StrategyOptionsDto {
-  /** Skip consolidation. */
+  /** Sent by older apps; the strategy no longer has these two rules, so they are not saved. */
   @IsOptional() @IsBoolean() rangeFilter?: boolean;
-  /** The lagging line (Chikou) must be free of the candles around it and of the cloud. */
   @IsOptional() @IsBoolean() strictLagging?: boolean;
   @IsOptional() @IsIn(['BUY', 'SELL', 'BOTH']) tradeSide?: 'BUY' | 'SELL' | 'BOTH';
   /** Trades entered in one day; 0 = no limit. */

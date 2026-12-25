@@ -72,19 +72,15 @@ describe('Nifty 500 rules', () => {
         const part = bars.slice(Math.max(0, end - 400), end);
         const lines = stockLines(part);
         if (open) {
-          open = followStock(open, part, lines).trade;
+          open = followStock(open, part, lines);
           if (open.exitReason) { found.push(open); open = null; }
-        } else open = newStockTrade(part, lines);
+        }
+        open ??= newStockTrade(part, lines);
       }
       if (open) found.push(open);
       const expected = scanIchimoku(bars, {}).trades.filter((trade) => trade.time >= bars[80].time);
-      expect(found.map((trade) => [trade.side, trade.barTime, trade.entry, trade.exitTime, trade.exitReason, trade.parts.map((part) => [part.part, part.time])]))
-        .toEqual(expected.map((trade) => {
-          const last = trade.legs[trade.legs.length - 1];
-          const end = trade.open ? undefined : last;
-          return [trade.side, trade.time, trade.entry, end?.time, end?.reason,
-            trade.legs.filter((leg) => (leg.reason === 'CONVERSION' || leg.reason === 'BASE') && !(end && leg.time === end.time)).map((leg) => [leg.reason, leg.time])];
-        }));
+      expect(found.map((trade) => [trade.side, trade.barTime, trade.entry, trade.exitTime, trade.exitReason]))
+        .toEqual(expected.map((trade) => [trade.side, trade.time, trade.entry, trade.open ? undefined : trade.exitTime, trade.exitReason]));
       compared += found.length;
     }
     expect(compared).toBeGreaterThan(15);
@@ -110,10 +106,10 @@ describe('Nifty 500 rules', () => {
     const entries = Array.from({ length: 200 }, (_, i): StockSignal => ({
       symbol: `S${i}&`, timeframe: 1440, side: 'BUY', barTime: 1, entry: 100, stopLoss: 95, parts: [], readTo: 1, open: true, seeded: false,
     }));
-    const messages = stockDigest(1440, ist('15:30'), { entries, parts: [], exits: [] });
+    const messages = stockDigest(1440, ist('15:30'), { entries, exits: [] });
     expect(messages.length).toBeGreaterThan(1);
     expect(Math.max(...messages.map((text) => text.length))).toBeLessThan(4_096);
     expect(messages.join('\n').match(/<b>S\d+&amp;<\/b>/g)).toHaveLength(200);
-    expect(stockDigest(15, 1, { entries: [], parts: [], exits: [] })).toEqual([]);
+    expect(stockDigest(15, 1, { entries: [], exits: [] })).toEqual([]);
   });
 });

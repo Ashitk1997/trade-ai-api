@@ -773,7 +773,7 @@ export class AutoTradeService {
         session,
         enabled ? 'START' : 'STOP',
         enabled && tradeStrategyId === ICHIMOKU_ID
-          ? `Started · Ichimoku Cloud · ${input.symbol.trim()} · ${input.volume} lots · SL beyond the cloud, exit in thirds`
+          ? `Started · Ichimoku Cloud · ${input.symbol.trim()} · ${input.volume} lots · SL at the candle before, exit when the cloud crosses back`
           : enabled
           ? `Started · ${tradeStrategyId} · ${input.symbol.trim()} · ${input.volume} lots · SL ${risk.stopLossPoints} / TP1 ${risk.takeProfitPoints} / TP2 ${risk.takeProfit2Points} pts${enableTargetTrailing ? ' · trailing ON' : ''}${enablePyramidLayers ? ' · pyramid layers ON' : ''}`
           : session.ichimoku?.trade
@@ -1304,7 +1304,7 @@ export class AutoTradeService {
     this.appendLogOnce(session, result.note);
   }
 
-  /** Ichimoku Cloud: its own entries, SL at the broker, and exits in thirds on candle closes. */
+  /** Ichimoku Cloud: its own entries, SL at the broker, and exit when the cloud crosses back. */
   private async runIchimokuSession(
     session: AutoTradeDocument,
     account: BrokerAccountDocument,

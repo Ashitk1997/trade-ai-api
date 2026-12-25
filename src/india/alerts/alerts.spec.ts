@@ -243,7 +243,7 @@ describe('India Index Strategies alerts', () => {
       expect(sent[3].text).toContain('beyond the base line');
       await step('10:10', 99, 90, '10:15:05');
       expect(sent).toHaveLength(5);
-      expect(sent[4].text).toContain('BACK IN THE CLOUD');
+      expect(sent[4].text).toContain('EXIT: CLOUD');
       // (130 + 120 + 90) / 3 − 100
       expect(sent[4].text).toContain('+13 points  (all parts)');
       const closed = (await signals.findOne({ strategyId: own.id }).lean())!;
@@ -255,9 +255,42 @@ describe('India Index Strategies alerts', () => {
     }
   });
 
+  it('the opposite signal opens on the candle that ends the one before, also when that one was not closed yet', async () => {
+    const own: Strategy = {
+      id: 'ALERT_TEST_FLIPS', name: 'Flips', side: 'BOTH', oneAtATime: true, flips: true,
+      evaluate: (bars) => {
+        const { close, time } = bars[bars.length - 1];
+        return close === 102 ? { side: 'BUY', entryType: 'MARKET', entry: 102, stopLoss: 95, barTime: time }
+          : close === 99 ? { side: 'SELL', entryType: 'MARKET', entry: 99, stopLoss: 104, barTime: time } : null;
+      },
+      partExits: (bars, i, side) => (side === 'BUY' && bars[i].close === 99 ? [{ part: 'CLOUD', all: true }] : []),
+    };
+    STRATEGIES.push(own);
+    try {
+      await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+      await addSetting({ strategyId: own.id, lots: 1 });
+      const both = async () => (await signals.find({ strategyId: own.id }).sort({ barTime: 1 }).lean()).map((one) => [one.side, one.status, one.exitReason]);
+      Object.assign(market, { bars: [bar('09:50', 99.5), bar('09:55', 102)], spot: 102, premium: 100 });
+      await engine.tick(ist('10:00:05'));
+      await engine.tick(ist('10:00:06'));
+      expect(await both()).toEqual([['BUY', 'OPEN', undefined]]);
+      market.bars = [...market.bars, bar('10:00', 99)];
+      // The candles for the exits do not come on this pass: the first signal cannot end yet.
+      jest.spyOn(engine as unknown as { readParts: () => Promise<void> }, 'readParts').mockResolvedValueOnce(undefined);
+      Object.assign(market, { spot: 99, premium: 80 });
+      await engine.tick(ist('10:05:05'));
+      expect(await both()).toEqual([['BUY', 'OPEN', undefined]]);
+      await engine.tick(ist('10:05:08'));
+      await engine.tick(ist('10:05:09'));
+      expect(await both()).toEqual([['BUY', 'CLOSED', 'CLOUD'], ['SELL', 'OPEN', undefined]]);
+    } finally {
+      STRATEGIES.splice(STRATEGIES.indexOf(own), 1);
+    }
+  });
+
   it('says how much to book by the lots of the setting, and closes at the line that sells the last part', () => {
     const signal = (lots: number, partMarks: Array<{ part: string; spot: number; premium: number }>) => ({
-      strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', side: 'BUY', spotEntry: 25000, spotStop: 24900, strike: 25000, optionType: 'CE',
+      strategyId: 'BY_LOTS', underlying: 'NIFTY', side: 'BUY', spotEntry: 25000, spotStop: 24900, strike: 25000, optionType: 'CE',
       premiumEntry: 100, premiumStop: 60, lots, partMarks, status: 'OPEN', barTime: 0, target1Done: false,
     }) as unknown as AlertSignal;
     const mark = { part: 'CONVERSION', spot: 25050, premium: 130 };
@@ -270,18 +303,19 @@ describe('India Index Strategies alerts', () => {
     expect(text(alertText.exit(closed))).toMatch(/EXIT: CONVERSION LINE[^]*\+25 points/);
   });
 
-  it('Ichimoku Cloud: can be added with any lots, and its sample messages have no targets', async () => {
+  it('Ichimoku Cloud: can be added with any lots, and its sample messages name the opposite cross as the target', async () => {
     await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: '-100777' });
     const body = { strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, slBufferPoints: 0 };
     const small = await service.create('u1', { ...body, timeframe: 5, lots: 1 });
     await service.update('u1', small.id, { lots: 4 });
     expect((await settings.findById(small.id))!.lots).toBe(4);
     const { id } = await service.create('u1', body);
-    expect((await settings.findById(id))!.lots).toBe(3);
+    expect((await settings.findById(id))!.lots).toBe(1);
     service.sampleGapMs = 0;
     await service.test('u1', { strategyId: 'ICHIMOKU_CLOUD' });
-    expect(sent.length).toBeGreaterThanOrEqual(9);
-    expect(sent.map((one) => one.text).join()).not.toMatch(/TP1|TP2|NaN|undefined/);
+    expect(sent.length).toBeGreaterThanOrEqual(7);
+    expect(sent[0].text).toContain('Target: the opposite cloud cross');
+    expect(sent.map((one) => one.text).join()).not.toMatch(/TP1|TP2|BOOK|conversion|NaN|undefined/);
   });
 
   describe('free group', () => {
@@ -581,7 +615,7 @@ describe('India Index Strategies alerts', () => {
     for (const strategy of STRATEGIES) {
       sent.length = 0;
       const result = await service.test('u1', { strategyId: strategy.id, underlying: 'BANKNIFTY' });
-      const expected = strategy.partExits ? 6 : 5;
+      const expected = strategy.partExits ? 4 : 5;
       expect(result).toEqual({ ok: true, sent: expected });
       expect(sent).toHaveLength(expected);
       for (const message of sent) {
@@ -593,7 +627,7 @@ describe('India Index Strategies alerts', () => {
       expect(sent.map((m) => m.html.endsWith(ALERT_DISCLAIMER))).toEqual([true, ...Array(expected - 1).fill(false)]);
       expect(sent.map((m) => m.text.split('\n')[2]).map((line) => line.replace(/^\S+ /, '').replace(/  ·  #\w+$/, '')))
         .toEqual(strategy.partExits
-          ? ['INDEX OPTION SIGNAL', 'ACTIVE', 'BOOK 1/3', 'BOOK 1/3', 'EXIT: BACK IN THE CLOUD', 'SETUP CANCELLED']
+          ? ['INDEX OPTION SIGNAL', 'ACTIVE', 'EXIT: CLOUD', 'SETUP CANCELLED']
           : ['INDEX OPTION SIGNAL', 'ACTIVE', 'TP1 HIT', 'TP2 HIT', 'SETUP CANCELLED']);
       // The card first, the next ones reply to it; the cancelled one is a card of its own.
       expect(sent.map((m) => m.replyTo)).toEqual([undefined, ...Array(expected - 2).fill(sent[0].id), undefined]);

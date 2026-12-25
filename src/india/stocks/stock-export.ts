@@ -176,7 +176,7 @@ export function yearsTable(
 
 function result(signal: ExportSignal): string {
   if (signal.open) return signal.parts.length ? `${signal.parts.length}/3 booked · open` : 'Open';
-  return signal.exitReason === 'STOP_LOSS' ? 'Stop loss' : signal.exitReason === 'CLOUD' ? 'Back at the cloud' : 'Left the index';
+  return signal.exitReason === 'STOP_LOSS' ? 'Stop loss' : signal.exitReason === 'CLOUD' ? 'Cloud exit' : 'Left the index';
 }
 
 export function signalsTable(rows: ExportSignal[], { timeframe, now }: { timeframe: number; now: number }): StockTable {

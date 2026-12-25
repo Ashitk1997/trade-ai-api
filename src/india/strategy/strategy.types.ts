@@ -21,16 +21,14 @@ export interface StrategyParams {
   /** Strategies with `entryUntil`: no new setup at or after this IST time ("HH:MM"). */
   entryUntil?: string;
   /** Only for strategies that are `configurable`; missing = the strategy's own rule. */
-  rangeFilter?: boolean;
-  strictLagging?: boolean;
   tradeSide?: Side | 'BOTH';
   /** Most trades entered in one day; 0 or missing = no limit. Kept by the engine and the backtest, not the strategy. */
   maxTradesPerDay?: number;
 }
 
 /** The settings of a `configurable` strategy, as they are saved on it. */
-export type StrategyOptions = Pick<StrategyParams, 'rangeFilter' | 'strictLagging' | 'tradeSide' | 'maxTradesPerDay'>;
-export const OPTION_KEYS = ['rangeFilter', 'strictLagging', 'tradeSide', 'maxTradesPerDay'] as const;
+export type StrategyOptions = Pick<StrategyParams, 'tradeSide' | 'maxTradesPerDay'>;
+export const OPTION_KEYS = ['tradeSide', 'maxTradesPerDay'] as const;
 /** Only the options that are set. */
 export const optionsOf = (from: StrategyOptions): StrategyOptions =>
   Object.fromEntries(OPTION_KEYS.filter((key) => from[key] !== undefined && from[key] !== null).map((key) => [key, from[key]]));
@@ -92,12 +90,17 @@ export interface Strategy {
    * (engine/part-exits.ts); the stop and 15:15 still end the trade.
    */
   readonly partExits?: (candles: Bar[], i: number, side: Side) => PartExit[];
-  /** Takes the StrategyOptions (consolidation filter, strict lagging line, side, trades per day). Needs oneAtATime. */
+  /** Takes the StrategyOptions (side, trades per day). Needs oneAtATime. */
   readonly configurable?: boolean;
   /** Suggested SL buffer in index points. */
   readonly defaultSlBuffer?: number;
   /** No new setup while the last one is waiting or open. */
   readonly oneAtATime?: boolean;
+  /**
+   * Its exit (`partExits`, always everything) and its next setup on the other side come from the same candle: the new
+   * trade opens as soon as the old one is closed. Needs oneAtATime.
+   */
+  readonly flips?: boolean;
   /** On these indices it trades only on the day their nearest options expire. */
   readonly expiryDayOnly?: readonly Underlying[];
   /**

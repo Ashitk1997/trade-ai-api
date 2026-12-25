@@ -35,7 +35,8 @@ export const contract = (s: AlertSignal) => `${s.underlying} ${strike(s)} ${opti
 const ownExits = (s: AlertSignal) => s.spotTarget === undefined;
 /** Signals without saved lots are old ones, sold in thirds. */
 export const lotsOf = (s: Pick<AlertSignal, 'lots'>) => s.lots ?? 3;
-const exitPlan = (s: AlertSignal) => (partsOf(lotsOf(s)) === 1 ? '🎯 Exit at the <b>conversion line</b>'
+const flips = (s: AlertSignal) => Boolean(findStrategy(s.strategyId)?.flips);
+const exitPlan = (s: AlertSignal) => (flips(s) ? '🎯 Target: the <b>opposite cloud cross</b> (span A / span B)' : partsOf(lotsOf(s)) === 1 ? '🎯 Exit at the <b>conversion line</b>'
   : `🎯 Exit in ${partsOf(lotsOf(s))} parts, each at the next line: <b>conversion</b> / <b>base</b>, all at the <b>cloud</b>`);
 /** Lots as a part of the whole position, in the smallest numbers: 2 of 6 is 1/3. */
 function fraction(some: number, all: number): string {
@@ -151,7 +152,7 @@ function exitTitle(s: AlertSignal): { title: string; planned?: number } {
     case 'TARGET': return { title: '🏆 TP2 HIT', planned: s.premiumTarget };
     case 'CONVERSION': return { title: '✂️ EXIT: CONVERSION LINE' };
     case 'BASE': return { title: '✂️ EXIT: BASE LINE' };
-    case 'CLOUD': return { title: '☁️ EXIT: BACK IN THE CLOUD' };
+    case 'CLOUD': return { title: '☁️ EXIT: CLOUD' };
     case 'STOP_LOSS': return { title: '🛑 SL HIT', planned: s.premiumStop };
     case 'BREAKEVEN': return { title: '🛡️ SL HIT AT COST', planned: s.premiumEntry };
     case 'SQUARE_OFF': return { title: '⏰ EXIT 3:15 PM' };
@@ -312,12 +313,12 @@ export function sampleAlerts(strategyId: string, underlying: Underlying, timefra
     const marks = [
       { part: 'CONVERSION', spot: spot(1.5), premium: open.premiumEntry! + 20 }, { part: 'BASE', spot: spot(1), premium: open.premiumEntry! + 14 },
     ];
+    const whole = flips(base);
     return [
       alertText.setup(waiting),
       alertText.entry(open),
-      alertText.parts({ ...open, partMarks: marks.slice(0, 1) }, 1),
-      alertText.parts({ ...open, partMarks: marks }, 1),
-      alertText.exit({ ...closed, exitReason: 'CLOUD', partMarks: marks, spotAtExit: spot(0.4), premiumAtExit: open.premiumEntry! + 6 }),
+      ...(whole ? [] : [alertText.parts({ ...open, partMarks: marks.slice(0, 1) }, 1), alertText.parts({ ...open, partMarks: marks }, 1)]),
+      alertText.exit({ ...closed, exitReason: 'CLOUD', ...(whole ? {} : { partMarks: marks }), spotAtExit: spot(0.4), premiumAtExit: open.premiumEntry! + 6 }),
       alertText.cancelled({ ...base, status: 'CANCELLED', exitReason: 'INVALIDATED' }),
     ].map((text) => `${SAMPLE_MARK}\n\n${text}`);
   }

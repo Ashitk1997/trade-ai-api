@@ -336,6 +336,11 @@ export class AlertEngineService {
     return Math.max(0, ...today.map((signal) => (signal.exitAt ?? signal.updatedAt).getTime() / 1000));
   }
 
+  /** Side of the signal still waiting or open, if any. */
+  private async activeSide(settingId: string): Promise<'BUY' | 'SELL' | undefined> {
+    return (await this.signals.findOne({ settingId, status: { $in: ['WAITING', 'OPEN'] } }).lean().exec())?.side;
+  }
+
   /** Same steps as EngineService.evaluate, with a signal instead of a paper trade. */
   private async evaluate(row: AlertSettingDocument, bars: Bar[], due: number, now: number, retryKey: string) {
     if (bars[bars.length - 1]?.time !== due) {
@@ -347,6 +352,15 @@ export class AlertEngineService {
     const fresh = now - due < row.timeframe * 120;
     const strategy = findStrategy(row.strategyId);
     const freeFrom = strategy?.oneAtATime ? await this.freeFrom(String(row._id), now) : 0;
+    if (fresh && strategy?.flips && freeFrom === null) {
+      const side = await this.activeSide(String(row._id));
+      const next = side && strategy.evaluate(bars, { slBufferPoints: row.slBufferPoints }, 0);
+      if (next && next.side !== side) {
+        // The signal on the other side is still being closed: the candle is not marked as seen, so it is asked again.
+        this.candleRetryAt.set(retryKey, now + 2);
+        return;
+      }
+    }
     let setup = fresh && freeFrom !== null
       ? strategy?.evaluate(bars, { slBufferPoints: row.slBufferPoints }, freeFrom) ?? null
       : null;
