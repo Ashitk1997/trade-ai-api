@@ -12,7 +12,7 @@ const CHECK_MS = 5_000;
 const RECENT_MS = 2 * 60_000;
 
 const EXIT_TITLE: Record<string, string> = {
-  TARGET: 'Target hit', CLOUD: 'Back in the cloud', STOP_LOSS: 'Stop loss hit', BREAKEVEN: 'Breakeven hit', TRAILING_STOP: 'Trailing SL hit', SQUARE_OFF: 'Closed at 3:15', MANUAL: 'Closed by you',
+  TARGET: 'Target hit', CONVERSION: 'Closed at the conversion line', BASE: 'Closed at the base line', CLOUD: 'Back in the cloud', STOP_LOSS: 'Stop loss hit', BREAKEVEN: 'Breakeven hit', TRAILING_STOP: 'Trailing SL hit', SQUARE_OFF: 'Closed at 3:15', MANUAL: 'Closed by you',
   LATE_SQUARE_OFF: 'Closed late', EXPIRED_NO_PRICE: 'Expired without a price',
 };
 const rupees = (value: number) => `${value < 0 ? '-' : '+'}₹${Math.abs(value).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -52,7 +52,7 @@ export class TradeAlertService implements OnApplicationBootstrap, OnApplicationS
       const id = String(trade._id);
       const label = trade.mode === 'LIVE' ? 'Live trade' : 'Paper trade';
       const levels = `Index entry ${trade.spotEntry}, SL ${trade.spotStop}, `
-        + (trade.spotTarget === undefined ? 'sold in thirds at the conversion line, base line and cloud'
+        + (trade.spotTarget === undefined ? 'sold by lots at the conversion line and base line, the rest at the cloud'
           : trade.spotTarget1 === undefined ? `target ${trade.spotTarget}` : `TP1 ${trade.spotTarget1}, TP2 ${trade.spotTarget}`);
       if (trade.entryAt && trade.entryAt > since) {
         this.send(trade, `${id}:entry`, trade.entryAt, 'info', `Bought ${trade.optionSymbol}`,
@@ -62,11 +62,11 @@ export class TradeAlertService implements OnApplicationBootstrap, OnApplicationS
         this.send(trade, `${id}:target1`, trade.target1At, 'success', `TP1 hit: ${trade.optionSymbol}`,
           `${label}: sold ${trade.target1Quantity} at ₹${trade.target1Price}. The stop loss is now at the entry, ${trade.spotEntry}.`);
       }
-      for (const sale of trade.partSales ?? []) {
+      for (const [i, sale] of (trade.partSales ?? []).entries()) {
         const at = new Date(sale.at);
         if (at > since) {
-          this.send(trade, `${id}:part:${sale.part}`, at, sale.price >= (trade.entryPrice ?? 0) ? 'success' : 'warn',
-            `Sold one third: ${trade.optionSymbol}`,
+          this.send(trade, `${id}:part:${i}:${sale.part}`, at, sale.price >= (trade.entryPrice ?? 0) ? 'success' : 'warn',
+            `Sold a part: ${trade.optionSymbol}`,
             `${label}: ${sale.quantity} at ₹${sale.price}. The index closed beyond the ${PART_LABEL[sale.part] ?? sale.part}.`);
         }
       }

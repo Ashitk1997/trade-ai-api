@@ -6,13 +6,13 @@ import { BrokerRegistry } from '../broker/broker.registry';
 import { OptionContract, Underlying } from '../broker/broker.types';
 import { upstoxOptionKey } from '../broker/upstox-priced';
 import { decideExit, decideWaiting, firstTargetReached } from '../engine/rules';
-import { PARTS, readPartExits } from '../engine/part-exits';
+import { averageExit, readPartExits } from '../engine/part-exits';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../market/session';
 import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, Timeframe } from '../strategy/strategy.types';
 import { AlertAccessService } from './alert-access.service';
-import { alertText, FREE_STEP, freeText } from './alert-messages';
+import { alertText, FREE_STEP, freeText, lotsOf } from './alert-messages';
 import { premiumPlan, setupPremiumPlan } from './alert-premium';
 import { AlertSender } from './alert-sender.service';
 import {
@@ -433,7 +433,7 @@ export function points(signal: AlertSignal, exitSpot: number): number {
   const sign = signal.side === 'BUY' ? 1 : -1;
   const from = signal.spotAtEntry ?? signal.spotEntry;
   const marks = signal.partMarks ?? [];
-  const out = marks.length ? (marks.reduce((sum, mark) => sum + mark.spot, 0) + exitSpot * (PARTS - marks.length)) / PARTS
+  const out = marks.length ? averageExit(lotsOf(signal), marks.map((mark) => mark.spot), exitSpot)
     : signal.target1Done && signal.spotTarget1 !== undefined ? (signal.spotTarget1 + exitSpot) / 2 : exitSpot;
   return Math.round((out - from) * sign * 100) / 100;
 }

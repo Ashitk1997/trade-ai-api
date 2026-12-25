@@ -36,7 +36,10 @@ const shiftDay = (day: string, days: number) =>
 
 /** Every sale of a trade and its share of the position. */
 function salesOf({ partial, parts, exit }: FollowedTrade): Array<{ fill: Fill; share: number }> {
-  if (parts) return parts.map(({ fill }) => ({ fill, share: 1 / parts.length }));
+  if (parts) {
+    const total = parts.reduce((sum, { lots }) => sum + lots, 0);
+    return parts.map(({ fill, lots }) => ({ fill, share: lots / total }));
+  }
   return partial ? [{ fill: partial, share: 1 / 2 }, { fill: exit, share: 1 / 2 }] : [{ fill: exit, share: 1 }];
 }
 
@@ -63,7 +66,7 @@ function describe(trade: Entered, underlying: Underlying): BacktestTrade {
     spotStop: setup.stopLoss,
     ...(setup.target1 === undefined ? {} : { spotTarget1: setup.target1 }),
     ...(setup.target !== undefined ? { spotTarget: setup.target } : {}),
-    ...(parts ? { parts: parts.map((part) => ({ at: part.fill.bar.time, spot: part.fill.spot, reason: part.reason })) } : {}),
+    ...(parts ? { parts: parts.map((part) => ({ at: part.fill.bar.time, spot: part.fill.spot, reason: part.reason, lots: part.lots })) } : {}),
     spotAtEntry: entry.spot,
     spotAtExit: exit.spot,
     exitReason: reason,
@@ -175,7 +178,7 @@ export class BacktestRunner {
           const entered: Entered[] = [];
           const found = tradesOn(strategy, underlying, day, tradingDays) ? runDay(
             strategy, { slBufferPoints: item.slBufferPoints, ...optionsOf(item) }, candles.get(item.timeframe)!, byDay.get(day)!, item.timeframe, day,
-            strategy.lookbackDays ?? LOOKBACK_DAYS, item,
+            strategy.lookbackDays ?? LOOKBACK_DAYS, item, job.lots,
           ) : [];
           for (const { setup, result: followed } of found) {
             result.setups += 1;
@@ -255,7 +258,7 @@ export class BacktestRunner {
     row.estimate = round(sales.reduce((sum, value) => sum + value, 0) - bought - row.charges);
   }
 
-  /** `exitPrice` is the last sale, or the average when the trade was sold in thirds (each price is then in `parts`). */
+  /** `exitPrice` is the last sale, or the average when the trade was sold in parts (each price is then in `parts`). */
   private setPrices(row: BacktestTrade, trade: Entered, sold: Array<{ share: number }>, prices: number[]): void {
     row.exitPrice = trade.parts
       ? round(prices.reduce((sum, price, i) => sum + price * sold[i].share, 0)) : prices[prices.length - 1];

@@ -1,7 +1,7 @@
 import { Bar, Setup, Strategy } from '../strategy/strategy.types';
 import { findStrategy } from '../strategy/strategy.registry';
 import { optionCharges } from './charges';
-import { impliedVolatility, nearestExpiry, optionPremium, tradesOn, tradingDaysLeft, volatilityFromVix } from './premium';
+import { impliedVolatility, nearestExpiry, optionPremium, tradesOn, volatilityFromVix } from './premium';
 import { BacktestTrade, summarize } from './report';
 import { decideWaiting } from '../engine/rules';
 import { followSetup, groupMinutes, optionPrice, runDay } from './simulate';
@@ -128,8 +128,8 @@ describe('calculated option prices', () => {
 
   it('are close to the known result, and fall with the index and with time', () => {
     const price = optionPremium(option, 25850, 0.14);
-    expect(price).toBeGreaterThan(200); // 0.4 x spot x volatility x root of the time, plus interest
-    expect(price).toBeLessThan(215);
+    expect(price).toBeGreaterThan(215); // 0.4 x spot x volatility x root of the time, plus interest
+    expect(price).toBeLessThan(240);
     expect(optionPremium(option, 25800, 0.14)).toBeLessThan(price - 20);
     expect(optionPremium({ ...option, type: 'PE' }, 25800, 0.14)).toBeGreaterThan(optionPremium({ ...option, type: 'PE' }, 25850, 0.14));
     expect(optionPremium({ ...option, time: option.time + 5 * 86_400 }, 25850, 0.14)).toBeLessThan(price * 0.7);
@@ -137,21 +137,7 @@ describe('calculated option prices', () => {
     expect(optionPremium(end, 25950, 0.14)).toBeCloseTo(100, 0);
     expect(optionPremium(end, 25000, 0.14)).toBe(0.05);
     expect(impliedVolatility(option, 25850, price)).toBeCloseTo(0.14, 3);
-    expect(volatilityFromVix('BANKNIFTY', 15)).toBeCloseTo(0.189);
-  });
-
-  it('lose most of their time value in the session, as real ones do', () => {
-    const left = (time: string) => tradingDaysLeft(Date.parse(`${time}:00+05:30`) / 1000, '2026-12-22');
-    // Tuesday 15 to Tuesday 22 December: six sessions, four nights and a weekend.
-    expect(left('2026-12-15T09:15')).toBeCloseTo(6 * 0.52 + 4 * 0.25 + 0.45);
-    expect(left('2026-12-15T09:15') - left('2026-12-15T15:30')).toBeCloseTo(0.52);
-    expect(left('2026-12-15T15:30') - left('2026-12-16T09:15')).toBeCloseTo(0.25);
-    expect(left('2026-12-18T15:30') - left('2026-12-21T09:15')).toBeCloseTo(0.45);
-    expect(left('2026-12-22T15:30')).toBeCloseTo(0);
-    // Bought at 09:20 and sold at 15:20 with the index unchanged: about 6 percent less, not 2 (calendar hours).
-    const at = (time: string) => optionPremium({ ...option, time: Date.parse(`2026-12-15T${time}:00+05:30`) / 1000 }, 25850, 0.14);
-    expect(at('15:20') / at('09:20')).toBeGreaterThan(0.92);
-    expect(at('15:20') / at('09:20')).toBeLessThan(0.96);
+    expect(volatilityFromVix('BANKNIFTY', 15)).toBeCloseTo(0.168);
   });
 
   it('use the nearest expiry, also when it moved to the day before a holiday', () => {

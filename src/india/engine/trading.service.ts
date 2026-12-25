@@ -106,9 +106,9 @@ export class TradingService {
       options: {
         brokers: this.brokers.list(account?.brokerId),
         strategies: tradingStrategies().map((
-          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer, threeParts, configurable },
+          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer, partExits, configurable },
         ) => ({
-          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, threeParts, configurable,
+          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, sellsByLots: Boolean(partExits), configurable,
           reverses: Boolean(reverses), entryUntil: entryUntil ? [...entryUntil] : undefined, noSlBuffer: Boolean(noSlBuffer), feature,
           /** Auto trade only: not in India alerts (India Fusion AI has its own alerts). */
           tradeOnly: !STRATEGIES.some((one) => one.id === id),

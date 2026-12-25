@@ -7,7 +7,7 @@ import { STRATEGIES, strategyCode } from '../strategy/strategy.registry';
 import { Bar, Setup, Strategy } from '../strategy/strategy.types';
 import { AlertAccessService } from './alert-access.service';
 import { AlertEngineService, points } from './alert-engine.service';
-import { ALERT_DISCLAIMER } from './alert-messages';
+import { ALERT_DISCLAIMER, alertText } from './alert-messages';
 import { buildReport, reportSvg } from './alert-report';
 import { AlertReportService } from './alert-report.service';
 import { AlertSender } from './alert-sender.service';
@@ -209,7 +209,7 @@ describe('India Index Strategies alerts', () => {
       105: [{ part: 'CONVERSION' }], 104: [{ part: 'CONVERSION' }, { part: 'BASE' }], 99: [{ part: 'CLOUD', all: true }],
     };
     const own: Strategy = {
-      id: 'ALERT_TEST_PARTS', name: 'Parts', side: 'BUY', oneAtATime: true, threeParts: true,
+      id: 'ALERT_TEST_PARTS', name: 'Parts', side: 'BUY', oneAtATime: true,
       evaluate: (bars) => (bars[bars.length - 1].close === 102
         ? { side: 'BUY', entryType: 'MARKET', entry: 102, stopLoss: 95, barTime: bars[bars.length - 1].time } : null),
       partExits: (bars, i) => parts[bars[i].close] ?? [],
@@ -223,7 +223,7 @@ describe('India Index Strategies alerts', () => {
       await engine.tick(ist('10:00:06'));
       expect(sent).toHaveLength(2);
       for (const { text } of sent) {
-        expect(text).toContain('Exit in 3 parts: conversion line → base line → cloud');
+        expect(text).toContain('Exit in 3 parts, each at the next line: conversion / base, all at the cloud');
         expect(text).not.toMatch(/TP1|TP2|NaN|undefined/);
       }
       expect(sent[1].text).toContain('BUY ₹100');
@@ -255,10 +255,27 @@ describe('India Index Strategies alerts', () => {
     }
   });
 
-  it('Ichimoku Cloud: can be added with lots in threes, and its sample messages have no targets', async () => {
+  it('says how much to book by the lots of the setting, and closes at the line that sells the last part', () => {
+    const signal = (lots: number, partMarks: Array<{ part: string; spot: number; premium: number }>) => ({
+      strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', side: 'BUY', spotEntry: 25000, spotStop: 24900, strike: 25000, optionType: 'CE',
+      premiumEntry: 100, premiumStop: 60, lots, partMarks, status: 'OPEN', barTime: 0, target1Done: false,
+    }) as unknown as AlertSignal;
+    const mark = { part: 'CONVERSION', spot: 25050, premium: 130 };
+    const text = (html: string) => html.replace(/<[^>]+>/g, '');
+    expect(text(alertText.parts(signal(2, [mark]), 1))).toMatch(/BOOK 1\/2[^]*1\/2 left/);
+    expect(text(alertText.parts(signal(6, [mark]), 1))).toMatch(/BOOK 1\/3[^]*2\/3 left/);
+    expect(text(alertText.parts(signal(4, [mark]), 1))).toMatch(/BOOK 1\/4[^]*3\/4 left/);
+    expect(text(alertText.entry(signal(1, [])))).toContain('Exit at the conversion line');
+    const closed = { ...signal(2, [mark]), status: 'CLOSED', exitReason: 'CONVERSION', premiumAtExit: 120 } as AlertSignal;
+    expect(text(alertText.exit(closed))).toMatch(/EXIT: CONVERSION LINE[^]*\+25 points/);
+  });
+
+  it('Ichimoku Cloud: can be added with any lots, and its sample messages have no targets', async () => {
     await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: '-100777' });
     const body = { strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, slBufferPoints: 0 };
-    await expect(service.create('u1', { ...body, lots: 2 })).rejects.toThrow(/3, 6, 9/);
+    const small = await service.create('u1', { ...body, timeframe: 5, lots: 1 });
+    await service.update('u1', small.id, { lots: 4 });
+    expect((await settings.findById(small.id))!.lots).toBe(4);
     const { id } = await service.create('u1', body);
     expect((await settings.findById(id))!.lots).toBe(3);
     service.sampleGapMs = 0;

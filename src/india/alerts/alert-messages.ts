@@ -1,6 +1,6 @@
 import { premiumPlan } from './alert-premium';
 import { Underlying } from '../broker/broker.types';
-import { PART_LABEL, PARTS } from '../engine/part-exits';
+import { averageExit, PART_LABEL, partsOf, soldAfterParts } from '../engine/part-exits';
 import { findStrategy, strategyCode } from '../strategy/strategy.registry';
 import { AlertSignal } from './alert.schemas';
 
@@ -31,10 +31,19 @@ const strike = (s: AlertSignal) => s.strike ?? s.setupStrike ?? Math.round(s.spo
 export const tag = (s: AlertSignal) => `#${strategyCode(s.strategyId)}`;
 /** "NIFTY 25650 CE" */
 export const contract = (s: AlertSignal) => `${s.underlying} ${strike(s)} ${optionType(s)}`;
-/** No target: sold in thirds at the strategy's own lines. */
+/** No target: sold by lots at the strategy's own lines. */
 const ownExits = (s: AlertSignal) => s.spotTarget === undefined;
-const OWN_EXITS = '🎯 Exit in 3 parts: <b>conversion line</b> → <b>base line</b> → <b>cloud</b>';
-const targets = (s: AlertSignal, tp1: string, tp2: string) => (ownExits(s) ? [OWN_EXITS] : [`🎯 TP1   <b>${tp1}</b>`, `🎯 TP2   <b>${tp2}</b>`]);
+/** Signals without saved lots are old ones, sold in thirds. */
+export const lotsOf = (s: Pick<AlertSignal, 'lots'>) => s.lots ?? 3;
+const exitPlan = (s: AlertSignal) => (partsOf(lotsOf(s)) === 1 ? '🎯 Exit at the <b>conversion line</b>'
+  : `🎯 Exit in ${partsOf(lotsOf(s))} parts, each at the next line: <b>conversion</b> / <b>base</b>, all at the <b>cloud</b>`);
+/** Lots as a part of the whole position, in the smallest numbers: 2 of 6 is 1/3. */
+function fraction(some: number, all: number): string {
+  let [a, b] = [some, all];
+  while (b) [a, b] = [b, a % b];
+  return `${some / a}/${all / a}`;
+}
+const targets = (s: AlertSignal, tp1: string, tp2: string) => (ownExits(s) ? [exitPlan(s)] : [`🎯 TP1   <b>${tp1}</b>`, `🎯 TP2   <b>${tp2}</b>`]);
 const hasPremiums = (s: AlertSignal) => s.premiumEntry !== undefined && s.premiumStop !== undefined
   && (ownExits(s) || (s.premiumTarget1 !== undefined && s.premiumTarget !== undefined));
 const hasSetupPremiums = (s: AlertSignal) => s.setupPremiumEntry !== undefined && s.setupPremiumStop !== undefined
@@ -103,7 +112,7 @@ export function optionPoints(s: AlertSignal, exit: number): number | undefined {
   const marks = s.partMarks ?? [];
   if (marks.some((mark) => mark.premium === undefined)) return undefined;
   const out = marks.length
-    ? (marks.reduce((sum, mark) => sum + whole(mark.premium!), 0) + whole(exit) * (PARTS - marks.length)) / PARTS
+    ? averageExit(lotsOf(s), marks.map((mark) => whole(mark.premium!)), whole(exit))
     : s.target1Done && s.premiumTarget1 !== undefined ? (whole(s.premiumTarget1) + whole(exit)) / 2 : whole(exit);
   return whole(out - whole(s.premiumEntry));
 }
@@ -133,13 +142,15 @@ export function exitPremium(s: AlertSignal): number | undefined {
 
 /** Short result for a report: TP2, SL, cost, 3:15. */
 export const EXIT_SHORT: Record<string, string> = {
-  TARGET: 'TP2', CLOUD: 'Cloud', STOP_LOSS: 'SL', BREAKEVEN: 'Cost', SQUARE_OFF: '3:15 exit', LATE_SQUARE_OFF: 'Next day',
+  TARGET: 'TP2', CONVERSION: 'Conversion', BASE: 'Base line', CLOUD: 'Cloud', STOP_LOSS: 'SL', BREAKEVEN: 'Cost', SQUARE_OFF: '3:15 exit', LATE_SQUARE_OFF: 'Next day',
 };
 
 /** Title of the exit message, and the planned premium at that exit. */
 function exitTitle(s: AlertSignal): { title: string; planned?: number } {
   switch (s.exitReason) {
     case 'TARGET': return { title: '🏆 TP2 HIT', planned: s.premiumTarget };
+    case 'CONVERSION': return { title: '✂️ EXIT: CONVERSION LINE' };
+    case 'BASE': return { title: '✂️ EXIT: BASE LINE' };
     case 'CLOUD': return { title: '☁️ EXIT: BACK IN THE CLOUD' };
     case 'STOP_LOSS': return { title: '🛑 SL HIT', planned: s.premiumStop };
     case 'BREAKEVEN': return { title: '🛡️ SL HIT AT COST', planned: s.premiumEntry };
@@ -235,21 +246,23 @@ export const alertText = {
       next,
     ]);
   },
-  /** The last `count` parts were just due: one third each. */
+  /** The last `count` parts were just due. */
   parts: (s: AlertSignal, count: number) => {
     const marks = s.partMarks ?? [];
     const now = marks.slice(-count);
+    const sold = soldAfterParts(lotsOf(s), 1, marks.length);
+    const booked = sold - soldAfterParts(lotsOf(s), 1, marks.length - count);
     const { premium, spot } = now[now.length - 1];
     const gain = premium === undefined || s.premiumEntry === undefined ? undefined : whole(premium) - whole(s.premiumEntry);
     return reply([
-      `<b>✂️ BOOK ${count}/${PARTS}</b>  ·  <b>${tag(s)}</b>`,
+      `<b>✂️ BOOK ${fraction(booked, lotsOf(s))}</b>  ·  <b>${tag(s)}</b>`,
       LINE,
       '',
       `${dot(s)} <b>${contract(s)}</b>`,
       gain === undefined ? `<b>${index(s, spot)}</b>` : `${rs(s.premiumEntry!)} → <b>${rs(premium!)}</b>   <b>${signed(gain, 'pts')}</b>`,
       `<i>Closed beyond the ${now.map((mark) => PART_LABEL[mark.part] ?? mark.part).join(' and ')}</i>`,
       '',
-      `➡️ ${PARTS - marks.length}/${PARTS} left  ·  SL <b>${s.premiumStop === undefined ? index(s, s.spotStop) : rs(s.premiumStop)}</b>`,
+      `➡️ ${fraction(lotsOf(s) - sold, lotsOf(s))} left  ·  SL <b>${s.premiumStop === undefined ? index(s, s.spotStop) : rs(s.premiumStop)}</b>`,
     ]);
   },
   exit: (s: AlertSignal) => {

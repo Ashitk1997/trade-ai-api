@@ -89,8 +89,8 @@ function midpoints(bars: PriceBar[], period: number): number[] {
     let high = -Infinity;
     let low = Infinity;
     for (let j = i - period + 1; j <= i; j += 1) {
-      high = Math.max(high, bars[j].high);
-      low = Math.min(low, bars[j].low);
+      if (bars[j].high > high) high = bars[j].high;
+      if (bars[j].low < low) low = bars[j].low;
     }
     return (high + low) / 2;
   });

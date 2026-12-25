@@ -67,9 +67,13 @@ function orderValues(sales: PartSale[]): number[] {
   return [...orders.values()];
 }
 
-/** Thirds sold so far and their average price, for strategies that sell in three parts. */
+/** Parts and lots sold so far and their average price, for strategies with their own exits. */
 const partsView = (trade: Trade) => (trade.partSales?.length
-  ? { partsSold: trade.partSales.length, partsPrice: round2(trade.target1Price ?? 0) } : {});
+  ? {
+    partsSold: trade.partSales.length,
+    lotsSold: Math.round((trade.target1Quantity ?? 0) / (trade.lotSize ?? trade.quantity! / trade.lots)),
+    partsPrice: round2(trade.target1Price ?? 0),
+  } : {});
 
 const net = (pnl: number | undefined, charges: number | undefined) => (
   pnl === undefined || charges === undefined ? undefined : round2(pnl - charges));

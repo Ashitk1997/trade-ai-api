@@ -111,6 +111,7 @@ export class AlertSignal {
   /** Strategies with their own exits: as on a Trade, and the index and option price when each part was announced. */
   @Prop() partsReadTo?: number;
   @Prop({ type: [String], default: undefined }) partsDue?: string[];
+  @Prop({ type: [String], default: undefined }) partsBroken?: string[];
   @Prop() partExit?: string;
   @Prop({ type: [Object], default: undefined }) partMarks?: Array<{ part: string; spot: number; premium?: number }>;
   @Prop() exitAt?: Date;

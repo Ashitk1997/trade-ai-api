@@ -65,7 +65,7 @@ export interface Setup {
 }
 
 export interface PartExit {
-  /** Its name: one third is sold, once. */
+  /** The line the candle closed beyond. What that sells is decided in engine/part-exits.ts. */
   part: string;
   /** Sells whatever is left. */
   all?: boolean;
@@ -85,13 +85,11 @@ export interface Strategy {
   readonly timeframes?: readonly Timeframe[];
   /** Lots must be 2, 4, 6…, because half is sold at the first target. */
   readonly evenLots?: boolean;
-  /** Lots must be a multiple of 3, because it sells in three equal parts. */
-  readonly threeParts?: boolean;
   /** Days of candles it needs before the traded day, when more than LOOKBACK_DAYS. */
   readonly lookbackDays?: number;
   /**
-   * Its own exits instead of a target: which of the three parts are sold when candle `i` closes. The stop and 15:15
-   * still end the trade.
+   * Its own exits instead of a target: the lines that candle `i` closed beyond. Each sells a part of the lots
+   * (engine/part-exits.ts); the stop and 15:15 still end the trade.
    */
   readonly partExits?: (candles: Bar[], i: number, side: Side) => PartExit[];
   /** Takes the StrategyOptions (consolidation filter, strict lagging line, side, trades per day). Needs oneAtATime. */

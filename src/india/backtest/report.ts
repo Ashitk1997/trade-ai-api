@@ -13,8 +13,8 @@ export interface BacktestTrade {
   spotTarget1?: number;
   /** Missing for a strategy with its own exits. */
   spotTarget?: number;
-  /** Such a strategy's exits in order: one third each. */
-  parts?: Array<{ at: number; spot: number; reason: string; price?: number }>;
+  /** Such a strategy's exits in order. Backtests before 25 Dec 2026 have no lots: one third each. */
+  parts?: Array<{ at: number; spot: number; reason: string; lots?: number; price?: number }>;
   spotAtEntry: number;
   /** High and low of the trading day before. For information only. */
   previousHigh?: number;

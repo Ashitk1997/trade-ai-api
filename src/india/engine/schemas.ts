@@ -71,8 +71,8 @@ export type TradeMode = 'PAPER' | 'LIVE';
 export type TradeStatus = 'WAITING' | 'OPEN' | 'CLOSED' | 'CANCELLED';
 export type ExitReason =
   | 'TARGET' | 'STOP_LOSS' | 'BREAKEVEN' | 'TRAILING_STOP' | 'SQUARE_OFF' | 'MANUAL' | 'LATE_SQUARE_OFF' | 'EXPIRED_NO_PRICE'
-  /** A strategy with its own exits closed the rest. */
-  | 'CLOUD'
+  /** A strategy with its own exits closed the rest: the line that did it. */
+  | 'CONVERSION' | 'BASE' | 'CLOUD'
   | 'INVALIDATED' | 'MISSED' | 'SESSION_END' | 'STOPPED' | 'PLAN_ENDED' | 'REVERSED'
   // Live only
   | 'DAILY_LOSS_LIMIT' | 'BROKER_STOP' | 'ORDER_REJECTED' | 'NOT_FILLED' | 'LIVE_BLOCKED' | 'NO_POSITION';
@@ -161,12 +161,13 @@ export class Trade {
   @Prop() target1Quantity?: number;
   @Prop() target1Price?: number;
   /**
-   * Strategies with their own exits (part-exits.ts): start of the last candle read, the parts it says to sell (one third
-   * each), the reason to sell the rest, and the sales made. Their total and average are also in target1Quantity and
+   * Strategies with their own exits (part-exits.ts): start of the last candle read, the parts it says to sell, the
+   * lines that candle was beyond, the reason to sell the rest, and the sales made. Their total and average are also in target1Quantity and
    * target1Price, so profit and charges are counted as with TP1; target1Done stays false (the stop does not move).
    */
   @Prop() partsReadTo?: number;
   @Prop({ type: [String], default: undefined }) partsDue?: string[];
+  @Prop({ type: [String], default: undefined }) partsBroken?: string[];
   @Prop() partExit?: string;
   @Prop({ type: [Object], default: undefined }) partSales?: PartSale[];
   @Prop() spotAtExit?: number;
@@ -192,7 +193,7 @@ export class Trade {
   @Prop() lotSize?: number;
   @Prop() exitQuantity?: number;
   /**
-   * The exit being made: T1 sells half, PART sells thirds (both until `exitQuantity` is sold in all), anything else
+   * The exit being made: T1 sells half, PART the parts that are due (both until `exitQuantity` is sold in all), anything else
    * sells all.
    */
   @Prop() pendingExit?: string;

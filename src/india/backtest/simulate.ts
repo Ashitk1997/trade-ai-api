@@ -1,6 +1,7 @@
 import {
   chasing, currentStop, decideExit, decideWaiting, entryChaseLevel, entryReached, firstTargetReached, nextTrailStop,
 } from '../engine/rules';
+import { lotsOfPart, partsOf, readCandle } from '../engine/part-exits';
 import { isEntryAllowed, istClock, SESSION_OPEN } from '../market/session';
 import { Bar, Setup, Strategy, StrategyParams } from '../strategy/strategy.types';
 
@@ -14,8 +15,8 @@ export interface FollowedTrade {
   entry: Fill;
   /** Half was sold here, when the setup has a first target and it was reached. */
   partial?: Fill;
-  /** Sold in thirds, in order (strategies with their own exits); the last one is also `exit`. */
-  parts?: Array<{ fill: Fill; reason: string }>;
+  /** The sales in order and their lots (strategies with their own exits); the last one is also `exit`. */
+  parts?: Array<{ fill: Fill; reason: string; lots: number }>;
   exit: Fill;
   reason: string;
 }
@@ -46,11 +47,12 @@ export function groupMinutes(minutes: Bar[], timeframe: number): Bar[] {
 
 /**
  * Setups of one day and what became of them. The strategy sees what the live engine shows it: the closed
- * candles of the last `lookbackDays` days. `minutes` are the day's one-minute candles.
+ * candles of the last `lookbackDays` days. `minutes` are the day's one-minute candles. `lots` decide only the exits of
+ * strategies that sell by lots.
  */
 export function runDay(
   strategy: Strategy, params: StrategyParams, candles: Bar[], minutes: Bar[], timeframe: number, day: string, lookbackDays: number,
-  trail: Trail = {},
+  trail: Trail = {}, lots = 1,
 ): Array<{ setup: Setup; result: Followed }> {
   const size = timeframe * 60;
   const out: Array<{ setup: Setup; result: Followed }> = [];
@@ -68,7 +70,7 @@ export function runDay(
     const setup = strategy.evaluate(candles.slice(start, i + 1), params, freeFrom);
     if (!setup) continue;
     const result = strategy.partExits
-      ? followParts(strategy.partExits, setup, i, candles, size, minutes) : followSetup(setup, knownAt, minutes, trail);
+      ? followParts(strategy.partExits, setup, i, candles, size, minutes, lots) : followSetup(setup, knownAt, minutes, trail);
     out.push({ setup, result });
     if (!strategy.oneAtATime) continue;
     if (result === 'NO_DATA') break;
@@ -176,15 +178,16 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
  */
 function followParts(
   partExits: NonNullable<Strategy['partExits']>, setup: Setup, from: number, candles: Bar[], size: number, minutes: Bar[],
+  lots: number,
 ): Followed {
   const knownAt = candles[from].time + size;
   const trade = asTrade(setup, istClock(knownAt).day);
   const parts: NonNullable<FollowedTrade['parts']> = [];
-  const sold = new Set<string>();
+  let broken: string[] = [];
   let entry: Fill | null = null;
   let next = from + 1;
   const finish = (fill: Fill, reason: string): FollowedTrade => {
-    while (parts.length < 3) parts.push({ fill, reason });
+    parts.push({ fill, reason, lots: lots - parts.reduce((sum, part) => sum + part.lots, 0) });
     return { entry: entry!, parts, exit: fill, reason };
   };
   for (const bar of minutes) {
@@ -197,14 +200,10 @@ function followParts(
       const reason = decideExit(trade, bar.open, bar.time);
       if (reason) return finish(open, reason);
       for (; next < candles.length && candles[next].time + size <= bar.time; next += 1) {
-        const exits = partExits(candles, next, setup.side);
-        const last = exits.find(({ all }) => all);
-        if (last) return finish(open, last.part);
-        for (const { part } of exits) {
-          if (sold.has(part)) continue;
-          sold.add(part);
-          parts.push({ fill: open, reason: part });
-        }
+        const read = readCandle(partExits(candles, next, setup.side), broken, parts.length, partsOf(lots));
+        if (read.last) return finish(open, read.last);
+        broken = read.broken;
+        for (const part of read.due) parts.push({ fill: open, reason: part, lots: lotsOfPart(lots, parts.length) });
       }
     }
     const worst = setup.side === 'BUY' ? bar.low : bar.high;

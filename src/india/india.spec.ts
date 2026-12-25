@@ -332,10 +332,10 @@ describe('India paper trading', () => {
     const body = { strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, lots: 3, slBufferPoints: 0 };
     afterEach(() => jest.restoreAllMocks());
 
-    it('is offered with its settings, takes lots in threes and can go live within the lot limit', async () => {
+    it('is offered with its settings, takes any lots and can go live within the lot limit', async () => {
       const { options } = (await call('GET', '/india/overview')).body;
-      expect(options.strategies.find((s: { id: string }) => s.id === 'ICHIMOKU_CLOUD')).toMatchObject({ threeParts: true, configurable: true, tradeOnly: false });
-      expect((await call('POST', '/india/deployments', { ...body, lots: 2 })).body.message).toMatch(/3, 6, 9/);
+      expect(options.strategies.find((s: { id: string }) => s.id === 'ICHIMOKU_CLOUD')).toMatchObject({ sellsByLots: true, configurable: true, tradeOnly: false });
+      expect((await call('POST', '/india/deployments', { ...body, timeframe: 5, lots: 1 })).status).toBe(201);
       const created = await call('POST', '/india/deployments', body);
       expect(created.status).toBe(201);
       const path = `/india/deployments/${created.body._id}`;
@@ -388,6 +388,31 @@ describe('India paper trading', () => {
       await deployments.updateOne({}, { $set: { maxTradesPerDay: 2, lastBarTime: ist('10:00:00') } });
       await run(ist('10:30:06'));
       expect(seen).toHaveBeenCalledTimes(1);
+    });
+
+    it('paper: any lots are sold in whole lots, and the positions say how many', async () => {
+      const strategy = findStrategy('ICHIMOKU_CLOUD')!;
+      jest.spyOn(strategy as Required<typeof strategy>, 'partExits').mockImplementation(() => [{ part: 'CONVERSION' }]);
+      dhan.candles = [...dhan.candles.filter((row) => row[0] < ist('10:30:00')), [ist('10:30:00'), 25025, 25030, 25020, 25025]];
+      dhan.prices.IDX_I[13] = 25025;
+      const option = { optionSegment: 'NSE_FNO', optionId: '102', optionSymbol: 'X', optionType: 'CE', strike: 25050, expiry: '2026-12-22' };
+      dhan.prices.NSE_FNO[102] = 130;
+      const hold = async (lots: number) => {
+        await trades.deleteMany({});
+        await trades.create({
+          ...option, ownerId: OWNER, deploymentId: 'd', brokerId: 'dhan', strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, side: 'BUY',
+          tradingDay: '2026-12-16', barTime: ist('10:15:00'), status: 'OPEN', entryType: 'MARKET', spotEntry: 25025, spotStop: 24900,
+          lots, quantity: lots * 65, entryPrice: 100, entryAt: new Date(ist('10:30:05') * 1000),
+        });
+      };
+      await hold(5);
+      await run(ist('10:45:05'));
+      await run(ist('10:45:06'));
+      expect(await only()).toMatchObject({ status: 'OPEN', target1Quantity: 65, partSales: [{ part: 'CONVERSION', quantity: 65, price: 130 }] });
+      expect(JSON.stringify((await call('GET', '/india/positions')).body)).toContain('"lotsSold":1');
+      await hold(1);
+      await run(ist('10:45:15'));
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'CONVERSION', pnl: 65 * 30 });
     });
 
     it('buys at once, sells a third at each line and the rest at the cloud', async () => {
@@ -577,16 +602,40 @@ describe('India paper trading', () => {
 
       it('keeps whole lots when only a part of the order was bought', async () => {
         await holdThirds();
-        // Two of three lots: nothing can be sold at the first line, one lot at the second.
+        // Two of three lots: one at the first line, the other at the second.
         await trades.updateOne({}, { $set: { quantity: 130, openQuantity: 130, 'orders.0.filled': 130 } });
         book.positions['102'] = 130;
         parts[ist('10:30:00')] = [{ part: 'CONVERSION' }];
         await step('10:30:00', '10:45:05', 120);
-        expect(sells()).toEqual([]);
-        parts[ist('10:45:00')] = [{ part: 'BASE' }];
-        await step('10:45:00', '11:00:05', 120);
         expect(sells()).toEqual([65]);
-        expect((await only()).partSales).toMatchObject([{ part: 'BASE', quantity: 65 }]);
+        expect((await only()).partSales).toMatchObject([{ part: 'CONVERSION', quantity: 65 }]);
+        parts[ist('10:45:00')] = [{ part: 'CONVERSION' }, { part: 'BASE' }];
+        await step('10:45:00', '11:00:05', 120);
+        expect(sells()).toEqual([65, 65]);
+        expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'BASE', openQuantity: 0 });
+        expect(book.positions['102']).toBe(0);
+      });
+
+      it('one lot leaves at the first line', async () => {
+        await holdThirds(1);
+        parts[ist('10:30:00')] = [{ part: 'CONVERSION' }];
+        await step('10:30:00', '10:45:05', 130);
+        expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'CONVERSION', exitPrice: 130, pnl: 65 * 30, openQuantity: 0 });
+        expect(book.positions['102']).toBe(0);
+      });
+
+      it('sells again at the conversion line only after a candle closed back over it', async () => {
+        await holdThirds(2);
+        parts[ist('10:30:00')] = [{ part: 'CONVERSION' }];
+        parts[ist('10:45:00')] = [{ part: 'CONVERSION' }];
+        parts[ist('11:15:00')] = [{ part: 'CONVERSION' }];
+        await step('10:30:00', '10:45:05', 130);
+        await step('10:45:00', '11:00:05', 125);
+        await step('11:00:00', '11:15:05', 150);
+        expect(sells()).toEqual([65]);
+        await step('11:15:00', '11:30:05', 140);
+        expect(sells()).toEqual([65, 65]);
+        expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'CONVERSION', pnl: 65 * (30 + 40) });
       });
 
       it('sells everything left at the stop, also after a third was sold', async () => {

@@ -3,12 +3,13 @@ import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
 import { UpstoxIndex } from '../backtest/upstox-index';
 import { Underlying, UNDERLYINGS } from '../broker/broker.types';
+import { soldAfterParts } from '../engine/part-exits';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { findStrategy, STRATEGIES, strategyCode } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
 import { AlertAccessService } from './alert-access.service';
 import { istClock } from '../market/session';
-import { alertHigh, alertText, exitPremium, optionPoints, sampleAlerts, sampleFreeAlerts } from './alert-messages';
+import { alertHigh, alertText, exitPremium, lotsOf, optionPoints, sampleAlerts, sampleFreeAlerts } from './alert-messages';
 import { DEFAULT_LOT_SIZE } from './alert-report';
 import { AlertSender } from './alert-sender.service';
 import { AlertChannel, AlertSetting, AlertSignal } from './alert.schemas';
@@ -54,7 +55,7 @@ export class AlertsService {
         strategies: STRATEGIES.map((strategy) => ({
           id: strategy.id, name: strategy.name, code: strategyCode(strategy.id), side: strategy.side, summary: strategy.summary ?? '',
           timeframes: [...(strategy.timeframes ?? TIMEFRAMES)], defaultSlBuffer: strategy.defaultSlBuffer ?? 0,
-          expiryDayOnly: [...(strategy.expiryDayOnly ?? [])], evenLots: Boolean(strategy.evenLots), threeParts: Boolean(strategy.threeParts),
+          expiryDayOnly: [...(strategy.expiryDayOnly ?? [])], evenLots: Boolean(strategy.evenLots), sellsByLots: Boolean(strategy.partExits),
         })),
         underlyings: [...UNDERLYINGS],
       },
@@ -70,7 +71,8 @@ export class AlertsService {
         strategyName: findStrategy(signal.strategyId)?.name ?? signal.strategyId, underlying: signal.underlying,
         timeframe: signal.timeframe, side: signal.side, status: signal.status, tradingDay: signal.tradingDay,
         spotEntry: signal.spotEntry, spotStop: signal.spotStop, spotTarget1: signal.spotTarget1, spotTarget: signal.spotTarget,
-        target1Done: signal.target1Done, partsSold: signal.partMarks?.length, strike: signal.strike, optionType: signal.optionType, expiry: signal.expiry,
+        target1Done: signal.target1Done, partsSold: signal.partMarks?.length, lots: signal.lots,
+        lotsSold: signal.partMarks?.length ? soldAfterParts(lotsOf(signal), 1, signal.partMarks.length) : undefined, strike: signal.strike, optionType: signal.optionType, expiry: signal.expiry,
         spotAtEntry: signal.spotAtEntry, spotAtExit: signal.spotAtExit, exitReason: signal.exitReason, points: signal.points,
         createdAt: (signal as unknown as { createdAt?: Date }).createdAt, entryAt: signal.entryAt, exitAt: signal.exitAt,
       })),
@@ -93,8 +95,7 @@ export class AlertsService {
     if (strategy.timeframes && !strategy.timeframes.some((tf) => tf === body.timeframe)) {
       throw new BadRequestException(`${strategy.name} works on ${strategy.timeframes.join(', ')} minute candles only.`);
     }
-    const lots = body.lots ?? (strategy.threeParts ? 3 : strategy.evenLots ? 2 : 1);
-    if (strategy.threeParts && lots % 3 !== 0) throw new BadRequestException(`${strategy.name} sells in three parts, so use 3, 6, 9… lots.`);
+    const lots = body.lots ?? (strategy.partExits ? 3 : strategy.evenLots ? 2 : 1);
     if (strategy.evenLots && lots % 2 !== 0) throw new BadRequestException(`${strategy.name} sells half at TP1, so use 2, 4, 6… lots.`);
     try {
       const row = await this.settings.create({
@@ -123,9 +124,6 @@ export class AlertsService {
     if (body.lots !== undefined) {
       if (findStrategy(row.strategyId)?.evenLots && body.lots % 2 !== 0) {
         throw new BadRequestException('This strategy sells half at TP1, so use 2, 4, 6… lots.');
-      }
-      if (findStrategy(row.strategyId)?.threeParts && body.lots % 3 !== 0) {
-        throw new BadRequestException('This strategy sells in three parts, so use 3, 6, 9… lots.');
       }
       set.lots = body.lots;
     }

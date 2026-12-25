@@ -260,7 +260,7 @@ export class LiveOrdersService {
       }
     }
     const held = heldByOrders(trade);
-    // Thirds never sell everything, so then the broker stop sold the rest.
+    // Parts never sell everything, so then the broker stop sold the rest.
     if (held <= 0) return this.close(trade, reason === 'T1' ? 'TARGET' : reason === 'PART' ? 'BROKER_STOP' : reason as ExitReason, undefined, ctx);
     const role: LiveOrderRole = reason === 'T1' || reason === 'PART' ? 'T1' : 'EXIT';
     const remaining = role === 'T1' ? Math.min(held, trade.exitQuantity! - filledQty(ofRole(trade, 'T1'))) : held;
@@ -302,7 +302,7 @@ export class LiveOrdersService {
     }).exec();
   }
 
-  /** One or more thirds sold: the stop stays where it is, and a new broker stop is placed for the rest. */
+  /** One or more parts sold: the stop stays where it is, and a new broker stop is placed for the rest. */
   private async finishPart(trade: TradeDocument, ctx: LiveContext) {
     const sold = ofRole(trade, 'T1');
     const quantity = filledQty(sold);

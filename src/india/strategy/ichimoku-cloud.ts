@@ -19,9 +19,8 @@ export function ichimokuCloud(params: IchimokuParams = {}): Strategy {
   return {
     id: 'ICHIMOKU_CLOUD',
     name: 'Ichimoku Cloud',
-    summary: 'Enters when a candle closes beyond the cloud with all lines aligned and the Chikou line free of candles and cloud; no trade in consolidation. SL beyond the cloud. One third is sold at the conversion line, one third at the base line, the rest at the cloud or 3:15.',
+    summary: 'Enters when a candle closes beyond the cloud with all lines aligned and the Chikou line free of candles and cloud; no trade in consolidation. SL beyond the cloud. Exits go by lots: 1 lot leaves at the conversion line, 2 lots one by one, 3 or more in thirds, each part when a candle closes beyond the next line (conversion or base; a line can sell again after the price came back over it). A close back in the cloud or 3:15 sells everything left.',
     side: 'BOTH',
-    threeParts: true,
     configurable: true,
     oneAtATime: true,
     defaultSlBuffer: 0,

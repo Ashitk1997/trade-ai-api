@@ -47,9 +47,6 @@ export function settingsProblem(
   if (strategy?.evenLots && lots % 2 !== 0) {
     return `${strategy.name} sells half at the first target, so use 2, 4, 6… lots.`;
   }
-  if (strategy?.threeParts && lots % 3 !== 0) {
-    return `${strategy.name} sells in three parts, so use 3, 6, 9… lots.`;
-  }
   if (strategy?.partExits && trail.trailDistanceR !== undefined) {
     return `${strategy.name} has its own exits: turn the trailing stop off.`;
   }

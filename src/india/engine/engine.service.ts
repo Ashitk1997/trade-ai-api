@@ -14,7 +14,7 @@ import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, optionsOf, StrategyContext, Timeframe } from '../strategy/strategy.types';
 import { tokenExpiry } from './accounts.service';
 import { heldByOrders, LiveContext, LiveOrdersService } from './live-orders.service';
-import { PARTS, readPartExits } from './part-exits';
+import { lotsOfPart, readPartExits } from './part-exits';
 import { decideExit, decideWaiting, firstTargetReached, nextTrailStop } from './rules';
 import { BrokerAccount, BrokerAccountDocument, Deployment, DeploymentDocument, Trade, TradeDocument } from './schemas';
 
@@ -316,11 +316,12 @@ export class EngineService {
     }).exec();
   }
 
-  /** Sells one third for every part that is due and not sold yet. */
+  /** Sells every part that is due and not sold yet. */
   private async sellParts(trade: TradeDocument, price: number, at: Date): Promise<void> {
     const before = trade.partSales ?? [];
-    const quantity = trade.quantity! / PARTS;
-    const partSales = [...before, ...trade.partsDue!.slice(before.length).map((part) => ({ part, at, quantity, price }))];
+    const lotSize = trade.quantity! / trade.lots;
+    const partSales = [...before, ...trade.partsDue!.slice(before.length).map((part, i) => (
+      { part, at, quantity: lotsOfPart(trade.lots, before.length + i) * lotSize, price }))];
     const sold = partSales.reduce((sum, sale) => sum + sale.quantity, 0);
     const value = partSales.reduce((sum, sale) => sum + sale.quantity * sale.price, 0);
     await this.trades.updateOne(

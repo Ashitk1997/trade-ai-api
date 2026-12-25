@@ -1,5 +1,5 @@
 import { followSetup, groupMinutes, runDay } from '../backtest/simulate';
-import { readPartExits } from '../engine/part-exits';
+import { averageExit, readPartExits } from '../engine/part-exits';
 import { decideExit, decideWaiting } from '../engine/rules';
 import { istClock, lastClosedBarStart } from '../market/session';
 import { ICHIMOKU_CLOUD, ichimokuCloud } from './ichimoku-cloud';
@@ -31,7 +31,7 @@ function walk(days: number, seed: number): Bar[] {
 
 /** Buys at 100 with the stop at 90 when the 10:00 candle closes; sells by the closes of the later candles. */
 const STUB: Strategy = {
-  id: 'STUB', name: 'Stub', side: 'BUY', oneAtATime: true, threeParts: true,
+  id: 'STUB', name: 'Stub', side: 'BUY', oneAtATime: true,
   evaluate: (bars): Setup | null => (bars[bars.length - 1].time === at('10:00')
     ? { side: 'BUY', entryType: 'MARKET', entry: 100, stopLoss: 90, barTime: at('10:00') } : null),
   partExits: (bars, i) => [
@@ -40,7 +40,7 @@ const STUB: Strategy = {
   ],
 };
 /** A flat minute at every price; candles are 5 minutes long. */
-function stubDay(prices: Record<string, number>) {
+function stubDay(prices: Record<string, number>, lots = 3) {
   const minutes: Bar[] = [];
   let price = 100;
   for (let time = at('10:00'); time <= at('15:20'); time += 60) {
@@ -48,7 +48,7 @@ function stubDay(prices: Record<string, number>) {
     price = prices[clock] ?? price;
     minutes.push({ time, open: price, high: price, low: price, close: price });
   }
-  return runDay(STUB, { slBufferPoints: 0 }, groupMinutes(minutes, 5), minutes, 5, '2026-06-10', 10)[0].result;
+  return runDay(STUB, { slBufferPoints: 0 }, groupMinutes(minutes, 5), minutes, 5, '2026-06-10', 10, {}, lots)[0].result;
 }
 
 describe('India Ichimoku Cloud', () => {
@@ -64,25 +64,86 @@ describe('India Ichimoku Cloud', () => {
     });
   });
 
+  /** What was sold, where the index was, and how many lots. */
+  const sales = (prices: Record<string, number>, lots: number) => (
+    (stubDay(prices, lots) as { parts: Array<{ reason: string; lots: number; fill: { spot: number } }> })
+      .parts.map((part) => `${part.reason} ${part.lots} @${part.fill.spot}`));
+
+  it('one lot leaves at the conversion line', () => {
+    expect(sales({ '10:07': 110, '10:17': 106, '10:32': 102 }, 1)).toEqual(['CONVERSION 1 @106']);
+    expect(stubDay({ '10:07': 110, '10:17': 106 }, 1)).toMatchObject({ reason: 'CONVERSION' });
+  });
+
+  it('two lots leave one by one: the second at the base line when the price goes on falling', () => {
+    expect(sales({ '10:07': 110, '10:17': 106, '10:32': 102, '10:47': 95 }, 2)).toEqual(['CONVERSION 1 @106', 'BASE 1 @102']);
+  });
+
+  it('after the price came back over a line, the next part leaves at whichever line breaks first', () => {
+    // 106 stays below the conversion line: nothing more. Back at 112, then 107: the conversion line again.
+    const again = { '10:07': 110, '10:17': 106, '10:32': 112, '10:47': 107, '11:02': 102 };
+    expect(sales(again, 2)).toEqual(['CONVERSION 1 @106', 'CONVERSION 1 @107']);
+    expect(sales(again, 3)).toEqual(['CONVERSION 1 @106', 'CONVERSION 1 @107', 'BASE 1 @102']);
+  });
+
+  it('takes any number of lots, always whole ones', () => {
+    const fall = { '10:07': 110, '10:17': 106, '10:32': 102, '10:47': 95 };
+    expect(sales(fall, 4)).toEqual(['CONVERSION 1 @106', 'BASE 1 @102', 'CLOUD 2 @95']);
+    expect(sales(fall, 5)).toEqual(['CONVERSION 1 @106', 'BASE 2 @102', 'CLOUD 2 @95']);
+    expect(sales(fall, 6)).toEqual(['CONVERSION 2 @106', 'BASE 2 @102', 'CLOUD 2 @95']);
+    // One candle through both lines.
+    expect(sales({ '10:07': 110, '10:17': 102 }, 2)).toEqual(['BASE 2 @102']);
+    expect(sales({ '10:07': 110, '10:17': 102 }, 3).slice(0, 2)).toEqual(['CONVERSION 1 @102', 'BASE 1 @102']);
+    expect(averageExit(5, [106, 102], 95)).toBeCloseTo((106 + 2 * 102 + 2 * 95) / 5, 6);
+  });
+
+  it('goes on with a trade that was open before the lines were saved', () => {
+    const bars: Bar[] = [106, 102].map((close, i) => ({ time: at('10:05') + i * 300, open: close, high: close, low: close, close }));
+    const trade = { side: 'BUY' as const, barTime: at('10:00'), lots: 3, partsDue: ['CONVERSION'], partsReadTo: at('10:05') };
+    expect(readPartExits(STUB, trade, bars, at('10:10'))).toEqual({ partsReadTo: at('10:10'), partsDue: ['CONVERSION', 'BASE'], partsBroken: ['CONVERSION', 'BASE'] });
+  });
+
   it('sells everything left at the stop and at 3:15', () => {
     expect(stubDay({ '10:07': 110, '10:17': 106, '10:23': 85 })).toMatchObject({
-      reason: 'STOP_LOSS', parts: [{ reason: 'CONVERSION' }, { reason: 'STOP_LOSS' }, { reason: 'STOP_LOSS' }],
+      reason: 'STOP_LOSS', parts: [{ reason: 'CONVERSION', lots: 1 }, { reason: 'STOP_LOSS', lots: 2 }],
     });
     const held = stubDay({ '10:04': 110 });
     expect(held).toMatchObject({ reason: 'SQUARE_OFF', exit: { bar: { time: at('15:15') } } });
-    expect((held as { parts: unknown[] }).parts).toHaveLength(3);
+    expect((held as { parts: unknown[] }).parts).toMatchObject([{ reason: 'SQUARE_OFF', lots: 3 }]);
   });
 
-  it('live reading of the candles gives the same trades as the backtest', () => {
-    const minutes = walk(90, 7);
+  /** The same strategy, but every candle is calculated once: setups and lines do not depend on the lots. */
+  function remembered(timeframe: number): Strategy {
     const strategy = ichimokuCloud();
+    const setups = new Map<string, Setup | null>();
+    const exits = new Map<string, ReturnType<NonNullable<Strategy['partExits']>>>();
+    const once = <T>(known: Map<string, T>, key: string, read: () => T): T => {
+      if (!known.has(key)) known.set(key, read());
+      return known.get(key)!;
+    };
+    return {
+      ...strategy,
+      evaluate: (bars, params, from) => once(setups, `${timeframe}:${bars[bars.length - 1].time}`, () => strategy.evaluate(bars, params, from)),
+      partExits: (bars, i, side) => once(exits, `${timeframe}:${bars[i].time}:${side}`, () => strategy.partExits!(bars, i, side)),
+    };
+  }
+
+  it('live reading of the candles gives the same trades as the backtest, with 1, 2, 3 and 5 lots', () => {
+    const minutes = walk(90, 7);
+    const byDay = new Map<string, Bar[]>();
+    for (const bar of minutes) {
+      const { day } = istClock(bar.time);
+      byDay.set(day, [...byDay.get(day) ?? [], bar]);
+    }
     let compared = 0;
     for (const timeframe of [5, 15]) {
+      // One each, so that neither side sees what the other calculated.
+      const strategy = remembered(timeframe);
+      const backtested = remembered(timeframe);
       const candles = groupMinutes(minutes, timeframe);
-      const days = [...new Set(minutes.map((bar) => istClock(bar.time).day))].slice(-24);
-      for (const day of days) {
-        const today = minutes.filter((bar) => istClock(bar.time).day === day);
-        const tested = runDay(strategy, { slBufferPoints: 0 }, candles, today, timeframe, day, 45).map(({ setup, result }) => (
+      const days = [...byDay.keys()].slice(-24);
+      for (const lots of [1, 2, 3, 5]) for (const day of days) {
+        const today = byDay.get(day)!;
+        const tested = runDay(backtested, { slBufferPoints: 0 }, candles, today, timeframe, day, 45, {}, lots).map(({ setup, result }) => (
           result && result !== 'NO_DATA'
             ? { bar: setup.barTime, in: result.entry.bar.time, reason: result.reason, out: result.exit.bar.time, parts: result.parts!.map((p) => [p.reason, p.fill.bar.time]) }
             : { bar: setup.barTime }));
@@ -91,22 +152,32 @@ describe('India Ichimoku Cloud', () => {
         const live: unknown[] = [];
         let open: Live | null = null;
         let seen = 0;
+        let closed: Bar[] = [];
+        let closedAt: number | null | undefined;
         for (const { time: now, open: spot } of today) {
-          const closed = candles.filter((bar) => bar.time + timeframe * 60 <= now && bar.time > now - 45 * 86_400);
           const due = lastClosedBarStart(now, timeframe);
+          // The same closed candles until the next one ends: read once, or every minute would calculate all lines again.
+          if (due !== closedAt) {
+            // 20 days are more than the 250 candles that a setup reads.
+            closed = candles.filter((bar) => bar.time + timeframe * 60 <= now && bar.time > now - 20 * 86_400);
+            closedAt = due;
+          }
           const trade = open && {
             side: open.setup.side, entryType: 'MARKET' as const, spotEntry: open.setup.entry, spotStop: open.setup.stopLoss, target1Done: false,
-            tradingDay: day, exitRequested: false, barTime: open.setup.barTime, ...open.state,
+            tradingDay: day, exitRequested: false, barTime: open.setup.barTime, lots, ...open.state,
           };
           if (open && trade && open.in === undefined) {
             if (decideWaiting(trade, spot, now) === 'ENTER') open.in = now;
             else { live.push({ bar: open.setup.barTime }); open = null; }
           } else if (open && trade) {
-            Object.assign(open.state, readPartExits(strategy, trade, closed, due!)!);
+            // Like EngineService.readParts: only when a new candle closed.
+            if (due! > ((open.state.partsReadTo as number | undefined) ?? open.setup.barTime)) {
+              Object.assign(open.state, readPartExits(strategy, trade, closed, due!)!);
+            }
             const reason = decideExit({ ...trade, ...open.state }, spot, now);
-            const wanted = (open.state.partsDue as string[]).slice(open.parts.length);
+            const wanted = ((open.state.partsDue as string[] | undefined) ?? []).slice(open.parts.length);
             if (reason) {
-              while (open.parts.length < 3) open.parts.push([reason, now]);
+              open.parts.push([reason, now]);
               live.push({ bar: open.setup.barTime, in: open.in, reason, out: now, parts: open.parts });
               open = null;
             } else for (const part of wanted) open.parts.push([part, now]);
@@ -127,16 +198,15 @@ describe('India Ichimoku Cloud', () => {
         compared += tested.length;
       }
     }
-    expect(compared).toBeGreaterThan(5);
+    expect(compared).toBeGreaterThan(20);
   });
 
-  it('can be chosen everywhere, needs lots in threes, and has no trailing stop', () => {
+  it('can be chosen everywhere, takes any number of lots, and has no trailing stop', () => {
     expect(STRATEGIES).toContain(ICHIMOKU_CLOUD);
     expect(ICHIMOKU_CLOUD.configurable).toBe(true);
     expect(settingsProblem('ICHIMOKU_CLOUD', 15, 3, { tradeSide: 'BUY', maxTradesPerDay: 2 })).toBeNull();
     expect(settingsProblem('HAMMER', 15, 3, { tradeSide: 'BUY' })).toMatch(/has no filter/);
-    expect(settingsProblem('ICHIMOKU_CLOUD', 15, 3)).toBeNull();
-    expect(settingsProblem('ICHIMOKU_CLOUD', 15, 4)).toMatch(/3, 6, 9/);
+    for (const lots of [1, 2, 3, 4, 5]) expect(settingsProblem('ICHIMOKU_CLOUD', 15, lots)).toBeNull();
     expect(settingsProblem('ICHIMOKU_CLOUD', 15, 3, { trailDistanceR: 1 })).toMatch(/trailing stop off/);
   });
 
