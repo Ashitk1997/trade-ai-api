@@ -362,11 +362,16 @@ export async function filePng(model: BacktestFileModel): Promise<Buffer> {
 }
 
 export async function filePdf(model: BacktestFileModel): Promise<Buffer> {
-  const pages = await Promise.all(pageSvgs(model).map((svg) => sharp(Buffer.from(svg))
-    .flatten({ background: '#060b15' })
-    .jpeg({ quality: 84, chromaSubsampling: '4:4:4' })
-    .toBuffer({ resolveWithObject: true })));
-  return imagesPdf(pages.map((page) => ({ jpeg: page.data, width: page.info.width, height: page.info.height })), `${model.title} ${model.period}`);
+  // One page after the other: all at once a long backtest needs too much memory and every core of a small server.
+  const pages: Array<{ jpeg: Buffer; width: number; height: number }> = [];
+  for (const svg of pageSvgs(model)) {
+    const page = await sharp(Buffer.from(svg))
+      .flatten({ background: '#060b15' })
+      .jpeg({ quality: 84, chromaSubsampling: '4:4:4' })
+      .toBuffer({ resolveWithObject: true });
+    pages.push({ jpeg: page.data, width: page.info.width, height: page.info.height });
+  }
+  return imagesPdf(pages, `${model.title} ${model.period}`);
 }
 
 /** The file as base64 in JSON, so the web and the app download it the same way they call the API. */
