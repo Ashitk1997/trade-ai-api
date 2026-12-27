@@ -18,17 +18,31 @@ export type EntryType = (typeof ENTRY_TYPES)[number];
 export interface StrategyParams {
   /** Index points added beyond the pattern high/low for the stop loss. */
   slBufferPoints: number;
+  /** Candle length in minutes, set by the backtest, which runs every strategy on any timeframe; missing = the strategy's own. */
+  timeframe?: number;
   /** Strategies with `entryUntil`: no new setup at or after this IST time ("HH:MM"). */
   entryUntil?: string;
   /** Only for strategies that are `configurable`; missing = the strategy's own rule. */
   tradeSide?: Side | 'BOTH';
+  /** No trade when the SL is further from the entry than this percent of the index; 0 = no limit. */
+  maxStopPercent?: number;
   /** Most trades entered in one day; 0 or missing = no limit. Kept by the engine and the backtest, not the strategy. */
   maxTradesPerDay?: number;
+  /** Only for strategies with `fvgEntries`: false = that entry is not taken; missing = taken. */
+  enablePullback?: boolean;
+  enableBreakaway?: boolean;
+  enableIfvg?: boolean;
+  /** The user's target in R (strategy/target.ts); 0 or missing = the strategy's own. Kept by the engine and the backtest, not the strategy. */
+  targetR?: number;
+  /** The user's SL in index points from the entry; 0 or missing = the strategy's own. Kept by the engine and the backtest too. */
+  stopPoints?: number;
 }
 
-/** The settings of a `configurable` strategy, as they are saved on it. */
-export type StrategyOptions = Pick<StrategyParams, 'tradeSide' | 'maxTradesPerDay'>;
-export const OPTION_KEYS = ['tradeSide', 'maxTradesPerDay'] as const;
+/** The settings of a `configurable` strategy, or of one with `fvgEntries`, and the SL and target, as they are saved on it. */
+export type StrategyOptions = Pick<StrategyParams, 'tradeSide' | 'maxStopPercent' | 'maxTradesPerDay' | 'targetR' | 'stopPoints' | FvgEntryOption>;
+export const FVG_ENTRY_OPTIONS = ['enablePullback', 'enableBreakaway', 'enableIfvg'] as const;
+export type FvgEntryOption = (typeof FVG_ENTRY_OPTIONS)[number];
+export const OPTION_KEYS = ['tradeSide', 'maxStopPercent', 'maxTradesPerDay', 'targetR', 'stopPoints', ...FVG_ENTRY_OPTIONS] as const;
 /** Only the options that are set. */
 export const optionsOf = (from: StrategyOptions): StrategyOptions =>
   Object.fromEntries(OPTION_KEYS.filter((key) => from[key] !== undefined && from[key] !== null).map((key) => [key, from[key]]));
@@ -54,9 +68,11 @@ export interface Setup {
   entryType?: EntryType;
   entry: number;
   stopLoss: number;
+  /** Only with an SL chosen by the user: the strategy's own SL, at which a setup that still waits is cancelled. */
+  cancelAt?: number;
   /** Optional: half is sold here, then the stop moves to the entry. Needs `evenLots`. */
   target1?: number;
-  /** Missing only when the strategy has its own exits (`partExits`). */
+  /** Missing only when the strategy has its own exits (`partExits`) and the user chose no target. */
   target?: number;
   /** Start of the candle that completed the setup. */
   barTime: number;
@@ -79,7 +95,7 @@ export interface Strategy {
   /** One or two sentences for customers: what it looks for and how it exits. */
   readonly summary?: string;
   readonly side: Side | 'BOTH';
-  /** Only these timeframes; all when missing. */
+  /** Live only these timeframes; all when missing. A backtest may use any. */
   readonly timeframes?: readonly Timeframe[];
   /** Lots must be 2, 4, 6…, because half is sold at the first target. */
   readonly evenLots?: boolean;
@@ -90,8 +106,12 @@ export interface Strategy {
    * (engine/part-exits.ts); the stop and 15:15 still end the trade.
    */
   readonly partExits?: (candles: Bar[], i: number, side: Side) => PartExit[];
-  /** Takes the StrategyOptions (side, trades per day). Needs oneAtATime. */
+  /** Takes the StrategyOptions (side, widest SL, trades per day). Needs oneAtATime. */
   readonly configurable?: boolean;
+  /** Each of the three FVG entries can be switched on or off (FVG_ENTRY_OPTIONS). */
+  readonly fvgEntries?: boolean;
+  /** The user cannot choose another SL or target (StrategyParams.stopPoints, targetR). */
+  readonly fixedTarget?: boolean;
   /** Suggested SL buffer in index points. */
   readonly defaultSlBuffer?: number;
   /** No new setup while the last one is waiting or open. */
@@ -112,6 +132,8 @@ export interface Strategy {
   readonly entryUntil?: readonly string[];
   /** Paid plan feature needed besides India auto trade. */
   readonly feature?: string;
+  /** Not approved for real orders: it cannot be switched to live. */
+  readonly paperOnly?: boolean;
   /** Has no SL buffer setting (its stop does not come from a pattern). */
   readonly noSlBuffer?: boolean;
   /**

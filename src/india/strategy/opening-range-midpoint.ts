@@ -29,8 +29,8 @@ function rangeRetest(options: {
     defaultSlBuffer: 0,
     oneAtATime: true,
     expiryDayOnly: options.expiryDayOnly,
-    evaluate(bars, { slBufferPoints }, freeFrom = 0) {
-      const range = openingRange(bars);
+    evaluate(bars, { slBufferPoints, timeframe }, freeFrom = 0) {
+      const range = openingRange(bars, timeframe);
       const newest = bars.length - 1;
       // A candle that began before the last trade ended is part of that trade's move, not a new breakout.
       if (!range || newest < range.next || bars[newest].time <= freeFrom) return null;

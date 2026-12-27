@@ -1,3 +1,4 @@
+import { dateFormat } from './date-format.util';
 import { capStopLossPointsDistance } from './stop-loss-cap.util';
 import { priceDigits } from './chart-trade-levels.util';
 import { BacktestTrade, PriceBar, StrategyParams, TradeSignal } from './strategy.types';
@@ -113,7 +114,7 @@ function breakoutFailed(bar: PriceBar, pending: PendingBreakout): boolean {
 }
 
 function istDateKey(unixSec: number): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
+  return dateFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
 }
 
 function clusterLevels(symbol: string, levels: number[], tolerance: number): number[] {

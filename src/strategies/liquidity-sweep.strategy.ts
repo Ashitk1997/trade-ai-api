@@ -215,14 +215,26 @@ function scanSingleTimeframe(
   return setups;
 }
 
+/**
+ * Timeframes only a backtest offers. The strategy has no targets of its own for them, so they take those of the
+ * nearest mode.
+ */
+export function sweepBacktestMode(timeframe: number): LiquiditySweepMode {
+  if (timeframe === 1) return 'M5';
+  if (timeframe === MT5_TF.H4) return 'H1';
+  return resolveLiquiditySweepMode(timeframe);
+}
+
+/** `chart`: candles of a timeframe that is not in `set` (backtest). */
 export function scanLiquiditySweepSetups(
   set: SweepBarSet,
   params: StrategyParams,
   symbol = 'XAUUSD',
   mode: LiquiditySweepMode = 'M15',
+  chart?: { bars: PriceBar[]; periodSec: number },
 ): LiquiditySweepSetup[] {
-  const bars = sweepBarsForMode(set, mode);
-  return scanSingleTimeframe(bars, SWEEP_PERIOD_SEC[mode], mode, params, symbol);
+  const bars = chart?.bars ?? sweepBarsForMode(set, mode);
+  return scanSingleTimeframe(bars, chart?.periodSec ?? SWEEP_PERIOD_SEC[mode], mode, params, symbol);
 }
 
 export function freshLiquiditySweepSetup(

@@ -1,15 +1,16 @@
+import { dateFormat } from './date-format.util';
 const IST_WEEKEND = new Set(['Sat', 'Sun']);
 const MON_TUE_WED = new Set(['Mon', 'Tue', 'Wed']);
 
 /** Short weekday in IST: Mon, Tue, Wed, Thu, Fri, Sat, Sun. */
 export function istWeekdayShort(unixSec: number): string {
-  return new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' }).format(
+  return dateFormat('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' }).format(
     new Date(unixSec * 1000),
   );
 }
 
 export function istCalendarDate(unixSec: number): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
+  return dateFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
 }
 
 /** Today's IST calendar day (YYYY-MM-DD). */
@@ -49,7 +50,7 @@ export interface IstClockParts {
 
 /** Calendar day (YYYY-MM-DD) and clock in Asia/Kolkata for a unix second bar open. */
 export function istClockParts(unixSec: number): IstClockParts {
-  const parts = new Intl.DateTimeFormat('en-GB', {
+  const parts = dateFormat('en-GB', {
     timeZone: 'Asia/Kolkata',
     year: 'numeric',
     month: '2-digit',

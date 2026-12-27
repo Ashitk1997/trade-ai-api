@@ -1,3 +1,4 @@
+import { dateFormat } from './date-format.util';
 import { buildTradeLevels, priceDigits } from './chart-trade-levels.util';
 import { isIstMarketWeekend } from './strategy-ist-calendar.util';
 import { BacktestTrade, PriceBar, StrategyParams, TradeSignal } from './strategy.types';
@@ -62,11 +63,11 @@ export function resolveSrrParams(params: StrategyParams | Record<string, number>
 }
 
 function istDateKey(unixSec: number): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
+  return dateFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
 }
 
 function istMinutes(unixSec: number): number {
-  const parts = new Intl.DateTimeFormat('en-GB', {
+  const parts = dateFormat('en-GB', {
     timeZone: 'Asia/Kolkata',
     hour: 'numeric',
     minute: 'numeric',

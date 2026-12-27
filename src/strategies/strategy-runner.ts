@@ -10,6 +10,7 @@ import { evaluateBreakoutRetestFibLive } from './breakout-retest-fib.strategy';
 import { evaluatePdFvgFibVpLive } from './pd-fvg-fib-vp.strategy';
 import { evaluatePdMidSweepLive, PD_MID_SWEEP_ID } from './pd-mid-sweep.strategy';
 import { evaluateIchimokuLive } from './ichimoku-cloud.live';
+import { evaluateFvgLive, FVG_IFVG_ID } from './fvg/fvg-ifvg.strategy';
 import { evaluateRangeTradingLive } from './range-trading.strategy';
 import { evaluateGoldScalpSweepLive } from './gold-scalp-sweep.strategy';
 import { evaluateGoldScalpingH1Live } from './gold-scalping-h1.strategy';
@@ -86,6 +87,7 @@ function barSignal(strategyId: StrategyId, bars: PriceBar[], index: number, para
     case 'PDH_PDL_BREAKOUT_FVG':
     case 'PDH_PDL_MID_SWEEP':
     case 'ICHIMOKU_CLOUD':
+    case 'FVG_IFVG':
     case 'MTF_TREND_FOLLOWING':
     case 'SMART_SR_BREAKOUT':
     case 'XAUUSD_MRPC_SCALP':
@@ -187,6 +189,10 @@ export function evaluateLiveSignal(context: LiveStrategyContext): LiveSignalEval
 
   if (strategyId === 'ICHIMOKU_CLOUD') {
     return evaluateIchimokuLive({ symbol: context.symbol, params, bars: bars ?? [] });
+  }
+
+  if (strategyId === FVG_IFVG_ID) {
+    return evaluateFvgLive({ symbol: context.symbol, params, bars: bars ?? [], bid: context.bid });
   }
 
   if (strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3') {

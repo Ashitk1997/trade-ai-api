@@ -1,7 +1,9 @@
 import { optionCharges } from '../backtest/charges';
-import { Underlying } from '../broker/broker.types';
+import { impliedVolatility, optionPremium } from '../backtest/premium';
+import { OptionType, Underlying } from '../broker/broker.types';
 import { findStrategy } from '../strategy/strategy.registry';
 import { heldByOrders } from './live-orders.service';
+import { currentStop } from './rules';
 import { PartSale, Trade } from './schemas';
 
 type TradeRow = Trade & { _id: unknown; updatedAt?: Date; createdAt?: Date };
@@ -92,6 +94,39 @@ const contract = (trade: Trade) => (trade.strike !== undefined && trade.optionTy
   ? `${trade.underlying} ${trade.strike} ${trade.optionType}`
   : trade.optionSymbol ?? trade.underlying);
 
+export interface PremiumLevels {
+  premiumStop?: number;
+  premiumTarget1?: number;
+  premiumTarget?: number;
+}
+
+/**
+ * About what the bought option costs when the index is at the SL and the targets: its price now (else at the entry)
+ * gives the volatility, as in the alerts. An estimate, for display only; the index levels decide the exits.
+ */
+export function premiumLevels(trade: Trade, now = Date.now() / 1000): PremiumLevels {
+  if (trade.status !== 'OPEN' || !trade.strike || !trade.optionType || !trade.expiry) return {};
+  const spot = trade.lastSpot ?? trade.spotAtEntry;
+  const price = trade.lastPrice ?? trade.entryPrice;
+  if (!spot || !price) return {};
+  const option = { type: trade.optionType as OptionType, strike: trade.strike, expiry: trade.expiry, time: now };
+  const volatility = impliedVolatility(option, spot, price);
+  const at = (level: number) => optionPremium(option, level, volatility);
+  return {
+    premiumStop: at(currentStop(trade)),
+    ...(trade.spotTarget1 === undefined ? {} : { premiumTarget1: at(trade.spotTarget1) }),
+    ...(trade.spotTarget === undefined ? {} : { premiumTarget: at(trade.spotTarget) }),
+  };
+}
+
+/** Before it is bought: an at-the-money option moves about half as much as the index. */
+const ATM_SHARE = 0.5;
+function waitingPremiums(trade: Trade, premium?: number): PremiumLevels {
+  if (premium === undefined) return {};
+  const at = (level: number) => round2(Math.max(0.05, premium + (level - trade.spotEntry) * (trade.side === 'BUY' ? 1 : -1) * ATM_SHARE));
+  return { premiumStop: at(trade.spotStop), ...(trade.spotTarget === undefined ? {} : { premiumTarget: at(trade.spotTarget) }) };
+}
+
 /** One open trade for the Positions page. */
 export function positionView(trade: TradeRow) {
   const now = openTradePnl(trade);
@@ -121,6 +156,7 @@ export function positionView(trade: TradeRow) {
     spotTarget1: trade.spotTarget1,
     spotTarget: trade.spotTarget,
     lastSpot: trade.lastSpot,
+    ...premiumLevels(trade),
     target1Done: trade.target1Done,
     ...partsView(trade),
     entryAt: trade.entryAt,
@@ -182,6 +218,7 @@ export function waitingView(trade: TradeRow, premium?: number, lotSize?: number)
     spotTarget: trade.spotTarget,
     lots: trade.lots,
     premium,
+    ...waitingPremiums(trade, premium),
     capital: premium !== undefined && lotSize ? round2(premium * lotSize * trade.lots) : undefined,
     createdAt: trade.createdAt,
   };

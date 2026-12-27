@@ -16,12 +16,15 @@ import {
   applyBacktestRunOptions,
   BACKTEST_PRESETS,
   backtestPriceHistoryQuery,
+  barPeriodSeconds,
   EMA_200_BACKTEST_HISTORY_BARS,
   buildBacktestReport,
   getBacktestPreset,
   resolveBacktestRunPreset,
+  scalpStopTimeframe,
 } from './backtest-report';
 import { ICHIMOKU_LIVE_BARS } from './ichimoku-cloud.live';
+import { FVG_IFVG_ID, FVG_LIVE_BARS } from './fvg/fvg-ifvg.strategy';
 import { mergedStrategyCatalog, mergeStrategyParams, STRATEGY_CATALOG, visibleStrategyCatalog, VISIBLE_STRATEGY_IDS } from './strategy-catalog';
 import { StrategyProfile, StrategyProfileDocument } from './strategy-profile.schema';
 import { evaluateLiveSignal, runBacktest, toForwardTestResult } from './strategy-runner';
@@ -32,6 +35,7 @@ import { loadMtfTrendBarSet, MTF_BACKTEST_MAX_M5_BARS } from './mtf-trend-follow
 import { chartBarsForSmartSr, loadSmartSrBarSet } from './smart-sr-breakout.strategy';
 import { loadSweepBarSet, resolveLiquiditySweepMode, sweepBarsForMode } from './liquidity-sweep.strategy';
 import { MT5_TF } from './mt5-timeframes';
+import { completedBars } from './smc/smc-detect';
 import { loadSmcBarSet, resolveSmcBacktestBars } from './smc/smc-gold.strategy';
 import { barsForPdFvgScan, loadPdFvgFibVpBarSet, PD_FVG_D1_TF, PD_FVG_SIGNAL_TF_SEC } from './pd-fvg-fib-vp.strategy';
 import { loadXauusdMrpcScalpBarSet } from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.strategy';
@@ -40,6 +44,7 @@ import {
   isXauusdMrpcSwingStrategyId,
   mrpcSwingChartTimeframe,
   mrpcSwingDisplayBars,
+  mrpcSwingEntryTf,
 } from './xauusd-mrpc-family.util';
 import { isSmcGoldStrategy } from './smc/smc-strategy.util';
 import {
@@ -231,13 +236,16 @@ export class StrategiesService {
       const query = backtestPriceHistoryQuery(fromSec, toSec, timeframe, undefined, requestedMax ?? emaDepth);
       return this.loadBacktestBars(account, input.symbol, timeframe, query, historyTelemetry);
     };
+    /** A strategy that reads several timeframes gets the chosen one in place of its own entry frame. */
+    const frame = runPreset.timeframe;
+    const stopFrame = scalpStopTimeframe(frame);
     let bars: PriceBar[] = [];
     let barsM15: PriceBar[] | undefined;
     let smcBars;
     let sweepBars;
     let goldScalpBars;
     let goldScalpH1Bars;
-      let goldScalpM5Bars;
+    let goldScalpM5Bars;
     let mtfTrendBars;
     let xauusdMrpcScalpBars;
     let d1Bars: PriceBar[] | undefined;
@@ -246,16 +254,24 @@ export class StrategiesService {
       || runPreset.strategyId === 'GOLD_SCALP_2H4'
       || runPreset.strategyId === 'GOLD_SCALP_SWEEP'
     ) {
-      goldScalpBars = await loadGoldScalpBarSet((tf) => load(tf));
+      const [h4, h1] = await Promise.all([load(frame), load(stopFrame)]);
+      goldScalpBars = { h4, h1 };
       bars = goldScalpBars.h4;
     } else if (runPreset.strategyId === 'GOLD_SCALP_H1') {
-      goldScalpH1Bars = await loadGoldScalpH1BarSet((tf) => load(tf));
+      const [h1, m15] = await Promise.all([load(frame), load(stopFrame)]);
+      goldScalpH1Bars = { h1, m15 };
       bars = goldScalpH1Bars.h1;
     } else if (runPreset.strategyId === 'GOLD_SCALP_M5') {
-      goldScalpM5Bars = await loadGoldScalpM5BarSet((tf) => load(tf));
+      const [m5, m1] = await Promise.all([load(frame), load(stopFrame)]);
+      goldScalpM5Bars = { m5, m1 };
       bars = goldScalpM5Bars.m5;
     } else if (isXauusdMrpcStrategyId(runPreset.strategyId)) {
       xauusdMrpcScalpBars = await loadXauusdMrpcScalpBarSet((tf, max) => load(tf, max), toSec);
+      const swing = isXauusdMrpcSwingStrategyId(runPreset.strategyId);
+      if (frame !== (swing ? mrpcSwingChartTimeframe(runPreset.strategyId) : 5)) {
+        const slot = !swing ? 'm5' : mrpcSwingEntryTf(runPreset.strategyId) === 'H4' ? 'h4' : 'h1';
+        xauusdMrpcScalpBars[slot] = completedBars(await load(frame), barPeriodSeconds(frame), toSec);
+      }
       bars = isXauusdMrpcSwingStrategyId(runPreset.strategyId)
         ? mrpcSwingDisplayBars(xauusdMrpcScalpBars, runPreset.strategyId)
         : xauusdMrpcScalpBars.m5;
@@ -274,9 +290,12 @@ export class StrategiesService {
         (tf, max) => loadTf(tf, tf === 5 ? m5Max : max),
         m5Max,
       );
-      bars = runPreset.strategyId === 'SMART_SR_BREAKOUT'
-        ? (runPreset.timeframe === 5 ? mtfTrendBars.m5 : mtfTrendBars.m15)
-        : mtfTrendBars.m5;
+      if (runPreset.strategyId === 'SMART_SR_BREAKOUT') {
+        bars = frame === 1 || frame === MT5_TF.D1 ? await load(frame) : chartBarsForSmartSr(mtfTrendBars, frame);
+      } else {
+        if (frame !== 5) mtfTrendBars.m5 = await load(frame);
+        bars = mtfTrendBars.m5;
+      }
     } else if (isSmcGoldStrategy(runPreset.strategyId)) {
       const [m5, m15, h1, h4] = await Promise.all([load(5), load(15), load(16385), load(16388)]);
       smcBars = { m5, m15, h1, h4 };
@@ -287,12 +306,14 @@ export class StrategiesService {
         toSec,
         backtestPriceHistoryQuery(fromSec, toSec, 5).maxBars,
       );
-      bars = sweepBarsForMode(sweepBars, resolveLiquiditySweepMode(runPreset.timeframe));
+      bars = frame === 1 || frame === MT5_TF.H4
+        ? completedBars(await load(frame), barPeriodSeconds(frame), toSec)
+        : sweepBarsForMode(sweepBars, resolveLiquiditySweepMode(frame));
     } else if (usesPdDayBars(runPreset.strategyId)) {
       /** Warmup only (no 2000-bar floor) — fewer MetaRPC pages for short IST ranges. */
       const PDH_M15_WARMUP = 800;
       const PDH_D1_WARMUP = 90;
-      const m15Query = backtestPriceHistoryQuery(fromSec, toSec, 15, PDH_M15_WARMUP);
+      const m15Query = backtestPriceHistoryQuery(fromSec, toSec, frame, PDH_M15_WARMUP);
       const d1Query = backtestPriceHistoryQuery(fromSec, toSec, PD_FVG_D1_TF, PDH_D1_WARMUP);
       const d1Load = { ...d1Query, maxBars: Math.min(250, Math.max(d1Query.maxBars, 100)) };
       // Broker D1 boundaries and broker prices only: never fall back to the public (futures) feed.
@@ -309,9 +330,9 @@ export class StrategiesService {
             }
             throw error;
           });
-      const [m15, d1] = await Promise.all([loadBroker(15, m15Query), loadBroker(PD_FVG_D1_TF, d1Load)]);
+      const [m15, d1] = await Promise.all([loadBroker(frame, m15Query), loadBroker(PD_FVG_D1_TF, d1Load)]);
       const scanNow = Math.min(toSec, Math.floor(Date.now() / 1000));
-      bars = barsForPdFvgScan(m15, PD_FVG_SIGNAL_TF_SEC, scanNow);
+      bars = barsForPdFvgScan(m15, barPeriodSeconds(frame), scanNow);
       d1Bars = d1;
     } else if (runPreset.bothTimeframes) {
       const [m5, m15] = await Promise.all([load(5), load(15)]);
@@ -330,6 +351,7 @@ export class StrategiesService {
       sweepBars,
       goldScalpBars,
       goldScalpH1Bars,
+      goldScalpM5Bars,
       mtfTrendBars,
       xauusdMrpcScalpBars,
       d1Bars,
@@ -650,7 +672,7 @@ export class StrategiesService {
       });
       return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
     } else if (input.strategyId !== 'AI_MOMENTUM') {
-      const history = input.strategyId === 'ICHIMOKU_CLOUD' ? ICHIMOKU_LIVE_BARS : input.maxBars ?? (input.strategyId === 'SILVER_BULLET' && (input.timeframe ?? 5) <= 1
+      const history = input.strategyId === 'ICHIMOKU_CLOUD' ? ICHIMOKU_LIVE_BARS : input.strategyId === FVG_IFVG_ID ? FVG_LIVE_BARS : input.maxBars ?? (input.strategyId === 'SILVER_BULLET' && (input.timeframe ?? 5) <= 1
         ? 960
         : input.strategyId === 'SIDEWAYS_BREAKOUT' || input.strategyId === 'SIDEWAYS_BREAKOUT_V2' || input.strategyId === 'SIDEWAYS_BREAKOUT_V3' || input.strategyId === 'VOLATILITY_BREAKOUT' || input.strategyId === 'BREAKOUT_RETEST_FIB' || input.strategyId === 'SILVER_BULLET' || input.strategyId === 'XAUUSD_SESSION_BREAKOUT' || input.strategyId === 'RANGE_TRADING'
           ? 300

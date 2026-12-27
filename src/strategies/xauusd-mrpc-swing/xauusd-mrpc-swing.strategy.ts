@@ -19,6 +19,7 @@ import {
 } from '../xauusd-mrpc-family.util';
 import { adxSeries, atrSeries, emaSeries, rsiSeries } from '../xauusd-mrpc-scalp/xauusd-mrpc-scalp.indicators';
 import {
+  OTHER_FRAME_BARS,
   simulateXauusdMrpcScalpLadder,
 } from '../xauusd-mrpc-scalp/xauusd-mrpc-scalp.strategy';
 import {
@@ -301,9 +302,13 @@ export function analyzeXauusdMrpcSwing(input: {
   /** Backtest/chart scan — slightly looser gates so historical runs show setups. */
   historicalScan?: boolean;
   entryTf?: MrpcSwingEntryTf;
+  /** Length of the candles in the entry frame (`bars.h1` or `bars.h4`), when a backtest puts another timeframe there. */
+  entrySec?: number;
 }): XauusdMrpcScalpStructuredSignal {
   const entryTf = input.entryTf ?? 'H1';
   const cfg = readXauusdMrpcSwingConfig();
+  const h4Sec = (entryTf === 'H4' && input.entrySec) || XAUUSD_MRPC_PERIOD_SEC.H4;
+  const h1Sec = (entryTf === 'H1' && input.entrySec) || XAUUSD_MRPC_PERIOD_SEC.H1;
   const smc = resolveSmcParams(input.params);
   const spread = Math.max(0, input.ask - input.bid);
   const warnings: string[] = [];
@@ -358,20 +363,20 @@ export function analyzeXauusdMrpcSwing(input: {
 
   const swingL = Math.max(1, Math.floor(smc.swingLeft));
   const swingR = Math.max(1, Math.floor(smc.swingRight));
-  const h4Swings = detectSwings(input.bars.h4, XAUUSD_MRPC_PERIOD_SEC.H4, swingL, swingR);
-  const h1Swings = detectSwings(input.bars.h1, XAUUSD_MRPC_PERIOD_SEC.H1, swingL, swingR);
+  const h4Swings = detectSwings(input.bars.h4, h4Sec, swingL, swingR);
+  const h1Swings = detectSwings(input.bars.h1, h1Sec, swingL, swingR);
   const m15Swings = detectSwings(input.bars.m15, XAUUSD_MRPC_PERIOD_SEC.M15, swingL, swingR);
-  const h4Events = detectStructure(input.bars.h4, h4Swings, XAUUSD_MRPC_PERIOD_SEC.H4);
-  const h1Events = detectStructure(input.bars.h1, h1Swings, XAUUSD_MRPC_PERIOD_SEC.H1);
+  const h4Events = detectStructure(input.bars.h4, h4Swings, h4Sec);
+  const h1Events = detectStructure(input.bars.h1, h1Swings, h1Sec);
   const m15Events = detectStructure(input.bars.m15, m15Swings, XAUUSD_MRPC_PERIOD_SEC.M15);
   const entrySweepBars = entryTf === 'H4' ? input.bars.h4 : input.bars.h1;
   const entrySwingsRef = entryTf === 'H4' ? h4Swings : h1Swings;
   const entryEvents = entryTf === 'H4' ? h4Events : h1Events;
-  const sweeps = detectSweeps(entrySweepBars, entrySwingsRef, entryTf === 'H4' ? XAUUSD_MRPC_PERIOD_SEC.H4 : XAUUSD_MRPC_PERIOD_SEC.H1);
+  const sweeps = detectSweeps(entrySweepBars, entrySwingsRef, entryTf === 'H4' ? h4Sec : h1Sec);
   const fvgs = detectFairValueGaps(input.bars.m15, XAUUSD_MRPC_PERIOD_SEC.M15, smc);
 
-  const h4Close = input.bars.h4.at(-1)!.time + XAUUSD_MRPC_PERIOD_SEC.H4;
-  const h1Close = input.bars.h1.at(-1)!.time + XAUUSD_MRPC_PERIOD_SEC.H1;
+  const h4Close = input.bars.h4.at(-1)!.time + h4Sec;
+  const h1Close = input.bars.h1.at(-1)!.time + h1Sec;
   const h4Bias = confirmedBias(h4Events, h4Close);
   const h1Bias = confirmedBias(h1Events, h1Close);
 
@@ -585,8 +590,16 @@ export function evaluateMrpcSwingTelegramWatch(input: {
   return { ...live, barScanTime: input.lastTelegramBarScanTime };
 }
 
-function sliceBarsUpTo(bars: PriceBar[], time: number): PriceBar[] {
-  return bars.filter((b) => b.time <= time);
+/** Bars up to `time`, at most the last `limit`. */
+function sliceBarsUpTo(bars: PriceBar[], time: number, limit = Infinity): PriceBar[] {
+  let low = 0;
+  let high = bars.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (bars[middle].time <= time) low = middle + 1;
+    else high = middle;
+  }
+  return bars.slice(Math.max(0, low - limit), low);
 }
 
 export function scanXauusdMrpcSwingSetups(
@@ -596,11 +609,14 @@ export function scanXauusdMrpcSwingSetups(
   spread = 0.35,
   range?: { fromSec?: number; toSec?: number },
   entryTf: MrpcSwingEntryTf = 'H1',
+  entrySec?: number,
 ): XauusdMrpcScalpSetup[] {
   const setups: XauusdMrpcScalpSetup[] = [];
   const cfg = readXauusdMrpcSwingConfig();
   const entryBars = entryTf === 'H4' ? full.h4 : full.h1;
-  const periodSec = entryTf === 'H4' ? XAUUSD_MRPC_PERIOD_SEC.H4 : XAUUSD_MRPC_PERIOD_SEC.H1;
+  const ownSec = entryTf === 'H4' ? XAUUSD_MRPC_PERIOD_SEC.H4 : XAUUSD_MRPC_PERIOD_SEC.H1;
+  const periodSec = entrySec ?? ownSec;
+  const limit = periodSec === ownSec ? undefined : OTHER_FRAME_BARS;
   const minStart = entryTf === 'H4' ? 15 : 25;
   if (entryBars.length <= minStart) return [];
   const startIdx = Math.max(minStart, Math.min(entryTf === 'H4' ? 30 : 50, entryBars.length - 2));
@@ -612,19 +628,16 @@ export function scanXauusdMrpcSwingSetups(
     const entryTime = nextBar?.time ?? sliceClose;
     if (range?.fromSec && entryTime < range.fromSec) continue;
     if (range?.toSec && t > range.toSec) continue;
+    // As live: only candles that are closed when the signal candle closes.
+    const closed = (bars: PriceBar[], sec: number) => sliceBarsUpTo(bars, sliceClose - sec, limit);
     const subset: XauusdMrpcScalpBarSet = {
-      d1: sliceBarsUpTo(full.d1, sliceClose),
-      h4: sliceBarsUpTo(full.h4, sliceClose),
-      h1: sliceBarsUpTo(full.h1, sliceClose),
-      m15: sliceBarsUpTo(full.m15, sliceClose),
-      m5: sliceBarsUpTo(full.m5, sliceClose),
-      m1: sliceBarsUpTo(full.m1, sliceClose),
+      d1: closed(full.d1, XAUUSD_MRPC_PERIOD_SEC.D1),
+      h4: closed(full.h4, entryTf === 'H4' ? periodSec : XAUUSD_MRPC_PERIOD_SEC.H4),
+      h1: closed(full.h1, entryTf === 'H1' ? periodSec : XAUUSD_MRPC_PERIOD_SEC.H1),
+      m15: closed(full.m15, XAUUSD_MRPC_PERIOD_SEC.M15),
+      m5: closed(full.m5, XAUUSD_MRPC_PERIOD_SEC.M5),
+      m1: closed(full.m1, XAUUSD_MRPC_PERIOD_SEC.M1),
     };
-    if (entryTf === 'H1') {
-      subset.h1 = sliceBarsUpTo(full.h1, t);
-    } else {
-      subset.h4 = sliceBarsUpTo(full.h4, t);
-    }
     const bid = entryBars[i].close - spread / 2;
     const ask = entryBars[i].close + spread / 2;
     const structured = analyzeXauusdMrpcSwing({
@@ -637,6 +650,7 @@ export function scanXauusdMrpcSwingSetups(
       nowSec: sliceClose,
       historicalScan: true,
       entryTf,
+      entrySec: periodSec,
     });
     if (structured.signal === 'NO_TRADE' || structured.entry === null || structured.stopLoss === null) continue;
     const dup = setups.some((s) => s.setupKey === structured.setupKey);

@@ -73,7 +73,7 @@ describe('India Ichimoku Cloud', () => {
     let turned = 0;
     let trades = 0;
     for (const day of [...new Set(minutes.map((bar) => istClock(bar.time).day))].slice(-40)) {
-      const rows = runDay(ICHIMOKU_CLOUD, { slBufferPoints: 2 }, candles, minutes.filter((bar) => istClock(bar.time).day === day), 5, day, 45);
+      const rows = runDay(ICHIMOKU_CLOUD, { slBufferPoints: 2, maxStopPercent: 0 }, candles, minutes.filter((bar) => istClock(bar.time).day === day), 5, day, 45);
       for (const [n, { setup, result }] of rows.entries()) {
         const i = candles.findIndex((bar) => bar.time === setup.barTime);
         expect(crossed(setup.barTime)).toBe(true);
@@ -93,6 +93,24 @@ describe('India Ichimoku Cloud', () => {
     }
     expect(trades).toBeGreaterThan(15);
     expect(turned).toBeGreaterThan(0);
+  });
+
+  it('takes no trade whose SL, with the buffer, is wider than the chosen percent of the index: 0.2 unless changed, 0 = any', () => {
+    const candles = groupMinutes(walk(60, 7), 15);
+    const setups = (params: { slBufferPoints: number; maxStopPercent?: number }) => candles.flatMap((_, i) => {
+      const setup = i < 60 ? null : ICHIMOKU_CLOUD.evaluate(candles.slice(i - 59, i + 1), params);
+      return setup ? [{ at: setup.barTime, wide: (100 * Math.abs(setup.entry - setup.stopLoss)) / setup.entry }] : [];
+    });
+    const all = setups({ slBufferPoints: 0, maxStopPercent: 0 });
+    const within = (limit: number) => all.filter((row) => row.wide <= limit);
+    expect(within(0.2).length).toBeGreaterThan(3);
+    expect(within(0.2).length).toBeLessThan(all.length);
+    expect(setups({ slBufferPoints: 0 })).toEqual(within(0.2));
+    expect(setups({ slBufferPoints: 0, maxStopPercent: 0.1 })).toEqual(within(0.1));
+    // 25 points of buffer are 0.1% of the index: the limit counts the SL that is really used.
+    const buffered = setups({ slBufferPoints: 25 });
+    expect(buffered.length).toBeLessThan(within(0.2).length);
+    expect(buffered.every((row) => row.wide <= 0.2)).toBe(true);
   });
 
   it('sells a third at each line, once, at the minute after the candle, and the rest at the cloud', () => {
@@ -254,7 +272,7 @@ describe('India Ichimoku Cloud', () => {
     expect(STRATEGIES).toContain(ICHIMOKU_CLOUD);
     expect(ICHIMOKU_CLOUD.configurable).toBe(true);
     expect(settingsProblem('ICHIMOKU_CLOUD', 15, 3, { tradeSide: 'BUY', maxTradesPerDay: 2 })).toBeNull();
-    expect(settingsProblem('HAMMER', 15, 3, { tradeSide: 'BUY' })).toMatch(/has no side/);
+    expect(settingsProblem('HAMMER', 15, 3, { tradeSide: 'BUY' })).toMatch(/has no side, max SL/);
     for (const lots of [1, 2, 3, 4, 5]) expect(settingsProblem('ICHIMOKU_CLOUD', 15, lots)).toBeNull();
     expect(settingsProblem('ICHIMOKU_CLOUD', 15, 3, { trailDistanceR: 1 })).toMatch(/trailing stop off/);
   });

@@ -24,6 +24,7 @@ export const VISIBLE_STRATEGY_IDS = [
   'PDH_PDL_BREAKOUT_FVG',
   'PDH_PDL_MID_SWEEP',
   'ICHIMOKU_CLOUD',
+  'FVG_IFVG',
 ] as const satisfies readonly StrategyId[];
 
 const visibleSet = new Set<string>(VISIBLE_STRATEGY_IDS);
@@ -739,6 +740,24 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
       takeProfit3Points: 60,
       trailBufferPoints: 3,
       trailSlAfterTarget: 2,
+    },
+  },
+  {
+    id: 'FVG_IFVG',
+    name: 'FVG + IFVG',
+    description:
+      'XAUUSD · M15. Three entries from a fair value gap (FVG), on closed candles, each can be switched on or off (Breakaway is off by default). Pullback: price comes back into the FVG and a candle closes beyond its 50% in the FVG direction. Breakaway: the FVG broke the last swing and 3 candles stay out of it; entry when those 3 candles break. IFVG: a candle closes through the FVG, then the retest from the other side is taken. SL is beyond the zone (breakaway: beyond the 3 candles), at most 10 pts. TP1 / TP2 / TP3 = 1:1 / 1:2 / 1:3; the whole trade closes at TP2. One trade at a time.',
+    defaults: {
+      enablePullback: 1,
+      enableBreakaway: 0,
+      enableIfvg: 1,
+      minFvgPoints: 1,
+      slBufferPoints: 0.5,
+      pendingExpiryCandles: 30,
+      stopLossPoints: 10,
+      takeProfitPoints: 0,
+      takeProfit2Points: 0,
+      takeProfit3Points: 0,
     },
   },
   {

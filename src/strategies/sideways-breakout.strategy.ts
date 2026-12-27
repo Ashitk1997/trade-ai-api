@@ -1,3 +1,4 @@
+import { dateFormat } from './date-format.util';
 import { buildTradeLevels, priceDigits } from './chart-trade-levels.util';
 import { BacktestTrade, PriceBar, StrategyParams, TradeSignal } from './strategy.types';
 
@@ -243,7 +244,7 @@ function clampedRiskLevels(
 }
 
 function istDateKey(unixSec: number): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
+  return dateFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(unixSec * 1000));
 }
 
 function buildIndicators(bars: PriceBar[], params: SidewaysParams): IndicatorPack {

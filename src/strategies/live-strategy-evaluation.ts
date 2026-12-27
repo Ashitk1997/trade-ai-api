@@ -6,6 +6,7 @@ import { loadSweepBarSet } from './liquidity-sweep.strategy';
 import { loadMtfTrendBarSet, MTF_LIVE_MAX_M5_BARS } from './mtf-trend-following.strategy';
 import { loadPdFvgFibVpBarSet } from './pd-fvg-fib-vp.strategy';
 import { ICHIMOKU_LIVE_BARS } from './ichimoku-cloud.live';
+import { FVG_IFVG_ID, FVG_LIVE_BARS } from './fvg/fvg-ifvg.strategy';
 import { loadSmcBarSet } from './smc/smc-gold.strategy';
 import { isSmcGoldStrategy } from './smc/smc-strategy.util';
 import { evaluateLiveSignal } from './strategy-runner';
@@ -106,6 +107,8 @@ export async function evaluateStrategyLive(input: LiveStrategyEvaluationInput): 
     bars = m5;
   } else if (strategyId === 'ICHIMOKU_CLOUD') {
     bars = await load(timeframe, ICHIMOKU_LIVE_BARS);
+  } else if (strategyId === FVG_IFVG_ID) {
+    bars = await load(timeframe, FVG_LIVE_BARS);
   } else if (strategyId === 'AI_MOMENTUM') {
     bars = await load(timeframe > 0 ? timeframe : 5, 200);
   } else {

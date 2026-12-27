@@ -74,7 +74,7 @@ export function barsForPdFvgScan(raw: PriceBar[], periodSec: number, realNowSec:
   return closed;
 }
 
-/** Runs the shared engine on closed M15 candles only. */
+/** Runs the shared engine on closed candles only: M15, or `options.periodSec` in a backtest. */
 export function runPdSweepFvgEngine(
   bars: PriceBar[],
   paramsInput: StrategyParams | Record<string, number>,
@@ -84,13 +84,14 @@ export function runPdSweepFvgEngine(
 ): LsfEngineResult {
   // options.nowSec is real time; bars are broker server time.
   const nowSec = (options.nowSec ?? Math.floor(Date.now() / 1000)) + brokerServerOffsetSec(bars);
-  const closed = completedBars(bars, PD_FVG_SIGNAL_TF_SEC, nowSec);
+  const periodSec = options.periodSec ?? PD_FVG_SIGNAL_TF_SEC;
+  const closed = completedBars(bars, periodSec, nowSec);
   return runLsfEngine({
     symbol,
     bars: closed,
     d1: d1Bars,
     settings: resolveLsfSettings(paramsInput as Partial<Record<string, number>>),
-    options: { ...options, nowSec, periodSec: PD_FVG_SIGNAL_TF_SEC },
+    options: { ...options, nowSec, periodSec },
   });
 }
 

@@ -1,23 +1,27 @@
 import { istClock, SESSION_OPEN } from '../market/session';
 import { Bar, Setup, Side, Strategy } from './strategy.types';
 
-const CANDLE = 300;
-const RANGE_CANDLES = 3; // 09:15 to 09:30
+const MINUTES = 5;
+const RANGE_MINUTES = 15; // 09:15 to 09:30
 const round = (value: number) => Math.round(value * 100) / 100;
 
-/** High and low of 09:15 to 09:30 on the newest candle's day, and the index of the first candle after it. */
-export function openingRange(bars: Bar[]): { high: number; low: number; next: number } | null {
+/**
+ * High and low of 09:15 to 09:30 on the newest candle's day, and the index of the first candle after it.
+ * Candles longer than that (a 60-minute backtest) use their first candle as the range.
+ */
+export function openingRange(bars: Bar[], minutes = MINUTES): { high: number; low: number; next: number } | null {
   const newest = bars[bars.length - 1];
   if (!newest) return null;
   const open = istClock(newest.time).midnight + SESSION_OPEN;
   const start = bars.findIndex((bar) => bar.time >= open);
-  const range = bars.slice(start, start + RANGE_CANDLES);
+  const count = Math.max(1, Math.round(RANGE_MINUTES / minutes));
+  const range = bars.slice(start, start + count);
   // With a candle missing the range would be wrong, and so would every trade of the day.
-  if (range.length < RANGE_CANDLES || range.some((bar, i) => bar.time !== open + i * CANDLE)) return null;
+  if (range.length < count || range.some((bar, i) => bar.time !== open + i * minutes * 60)) return null;
   return {
     high: Math.max(...range.map((bar) => bar.high)),
     low: Math.min(...range.map((bar) => bar.low)),
-    next: start + RANGE_CANDLES,
+    next: start + count,
   };
 }
 
@@ -65,8 +69,8 @@ export const OPENING_RANGE_RETEST: Strategy = {
   evenLots: true,
   defaultSlBuffer: 0.1, // 2 ticks
   oneAtATime: true,
-  evaluate(bars, { slBufferPoints }, freeFrom = 0) {
-    const range = openingRange(bars);
+  evaluate(bars, { slBufferPoints, timeframe = MINUTES }, freeFrom = 0) {
+    const range = openingRange(bars, timeframe);
     if (!range) return null;
     const { high, low } = range;
     const buy = new Retest('BUY', high);
@@ -77,7 +81,7 @@ export const OPENING_RANGE_RETEST: Strategy = {
       setup = null;
       const bar = bars[i];
       // Nothing is followed while an earlier trade is waiting or open.
-      if (bar.time + CANDLE <= freeFrom) continue;
+      if (bar.time + timeframe * 60 <= freeFrom) continue;
       const swingLow = buy.next(bar, bars[i - 1]);
       if (swingLow !== null) setup = build('BUY', high, swingLow - slBufferPoints, bar.time);
       if (!setup) {

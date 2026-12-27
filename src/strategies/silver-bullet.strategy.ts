@@ -1,3 +1,4 @@
+import { dateFormat } from './date-format.util';
 import { priceDigits } from './chart-trade-levels.util';
 import { BacktestTrade, PriceBar, StrategyParams, TradeSignal } from './strategy.types';
 
@@ -50,7 +51,7 @@ export function resolveSilverBulletParams(params: StrategyParams | Record<string
 }
 
 function istParts(unixSec: number): { day: string; minutes: number } {
-  const parts = new Intl.DateTimeFormat('en-GB', {
+  const parts = dateFormat('en-GB', {
     timeZone: 'Asia/Kolkata',
     year: 'numeric',
     month: '2-digit',

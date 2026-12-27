@@ -25,6 +25,7 @@ const withDisclaimer = (lines: string[]) => [...lines, LINE, ALERT_DISCLAIMER].j
 const levels = (s: ForexAlertSignal) => [
   `🎯 TP1   <b>${price(s, s.target1)}</b>`,
   `🎯 TP2   <b>${price(s, s.target)}</b>`,
+  ...(s.target3 === undefined ? [] : [`🎯 TP3   <b>${price(s, s.target3)}</b>`]),
   '',
   `🛑 SL     <b>${price(s, s.stop)}</b>`,
 ];

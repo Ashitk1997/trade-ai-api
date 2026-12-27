@@ -58,7 +58,15 @@ export class Deployment {
   @Prop() entryUntil?: string;
   /** Settings of a configurable strategy (StrategyOptions); missing = the strategy's own rule. */
   @Prop({ type: String, enum: ['BUY', 'SELL', 'BOTH'] }) tradeSide?: 'BUY' | 'SELL' | 'BOTH';
+  @Prop() maxStopPercent?: number;
   @Prop() maxTradesPerDay?: number;
+  @Prop() enablePullback?: boolean;
+  @Prop() enableBreakaway?: boolean;
+  @Prop() enableIfvg?: boolean;
+  /** Target in R; 0 or missing = the strategy's own. */
+  @Prop() targetR?: number;
+  /** SL in index points from the entry; 0 or missing = the strategy's own. */
+  @Prop() stopPoints?: number;
   /** Set by the API from the user's role: platform staff may use paid strategies without the plan feature. */
   @Prop({ default: false }) staff!: boolean;
 }
@@ -131,6 +139,8 @@ export class Trade {
   /** Index levels. */
   @Prop({ required: true }) spotEntry!: number;
   @Prop({ required: true }) spotStop!: number;
+  /** Only with an SL chosen by the user: the strategy's own SL, which cancels the setup while it waits. */
+  @Prop() spotCancel?: number;
   /** Only for strategies that sell half first; the stop is then moved to the entry. */
   @Prop() spotTarget1?: number;
   /** Missing when the strategy has its own exits. */

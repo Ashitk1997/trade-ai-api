@@ -1,12 +1,13 @@
+import { dateFormat } from './date-format.util';
 import { buildTradeLevels, priceDigits } from './chart-trade-levels.util';
 import { emaCrossBarSignal } from './ema-cross.strategy';
 import { emaLadderReportGrossPoints, scanEma200Crosses, simulateEma200Ladder } from './ema-200-cross.strategy';
 import { resolveTrailPeakLockPct, simulateHalfProfitTrail } from './half-profit-trail.util';
 import { evaluateMomentumSignal } from './momentum.strategy';
 import { rsiBarSignal } from './rsi-reversion.strategy';
-import { resolveLiquiditySweepMode, scanLiquiditySweepSetups, sweepBarsForMode } from './liquidity-sweep.strategy';
+import { sweepBacktestMode, scanLiquiditySweepSetups, sweepBarsForMode } from './liquidity-sweep.strategy';
 import { barTimeToUtc, type BarTimeToUtc } from './bar-time.util';
-import { MT5_TF_SECONDS, mt5TimeframeLabel } from './mt5-timeframes';
+import { MT5_TF, MT5_TF_SECONDS, mt5TimeframeLabel } from './mt5-timeframes';
 import { scanSmcGold } from './smc/smc-gold.strategy';
 import { isSmcGoldStrategy } from './smc/smc-strategy.util';
 import { scanMsmSetups } from './msm-scalp.strategy';
@@ -18,7 +19,7 @@ import { scanRangeTradingSetups } from './range-trading.strategy';
 import { scanGoldScalpSweepSetups } from './gold-scalp-sweep.strategy';
 import { scanGoldScalpingH1Setups, type GoldScalpH1BarSet } from './gold-scalping-h1.strategy';
 import { scanGoldScalpingM5Setups, type GoldScalpM5BarSet } from './gold-scalping-m5.strategy';
-import { scanGoldScalpingSetups, type GoldScalpBarSet } from './gold-scalping.strategy';
+import { scanGoldScalpingSetups, type GoldScalpBarSet, type ScalpFrames } from './gold-scalping.strategy';
 import {
   scanMtfTrendFollowingSetups,
   simulateMtfTrendLadder,
@@ -80,6 +81,7 @@ import {
 } from '../auto-trade/gold-1000-challenge.util';
 import { isPdFvgStrategyId, PriceBar, StrategyId, StrategyParams, usesPdDayBars } from './strategy.types';
 import { PD_MID_SWEEP_ID, scanPdMidSweep } from './pd-mid-sweep.strategy';
+import { closedFvgBars, FVG_IFVG_ID, scanFvg } from './fvg/fvg-ifvg.strategy';
 import { closedIchimokuBars, roundIchimokuPrice } from './ichimoku-cloud.live';
 import { ICHIMOKU_ID, scanIchimoku } from './ichimoku-cloud.strategy';
 import { pointsToUsd } from './points-to-usd.util';
@@ -236,7 +238,7 @@ export function resolveBacktestRunPreset(strategyId: StrategyId): BacktestPreset
       : entry.description,
     timeframe: isSmcGoldStrategy(strategyId)
       ? 15
-      : strategyId === 'BREAKOUT_RETEST_FIB' || usesPdDayBars(strategyId) || strategyId === 'SMART_SR_BREAKOUT' || strategyId === ICHIMOKU_ID
+      : strategyId === 'BREAKOUT_RETEST_FIB' || usesPdDayBars(strategyId) || strategyId === 'SMART_SR_BREAKOUT' || strategyId === ICHIMOKU_ID || strategyId === FVG_IFVG_ID
         ? 15
         : strategyId === 'MSM_SCALP'
           ? 1
@@ -256,6 +258,7 @@ export function resolveBacktestRunPreset(strategyId: StrategyId): BacktestPreset
   };
 }
 
+/** The backtest runs any strategy on the chosen timeframe; without one, on the strategy's own. */
 export function applyBacktestRunOptions(
   preset: BacktestPreset,
   options: { timeframe?: number; bothTimeframes?: boolean },
@@ -263,19 +266,19 @@ export function applyBacktestRunOptions(
   if (options.bothTimeframes && preset.strategyId === 'EMA_200_CROSS') {
     return { ...preset, bothTimeframes: true, timeframe: 5 };
   }
-  if (isXauusdMrpcSwingStrategyId(preset.strategyId)) {
-    return { ...preset, timeframe: mrpcSwingChartTimeframe(preset.strategyId), bothTimeframes: false };
-  }
-  if (preset.strategyId === 'XAUUSD_MRPC_SCALP') {
-    return { ...preset, timeframe: 5, bothTimeframes: false };
-  }
-  if (usesPdDayBars(preset.strategyId)) {
-    return { ...preset, timeframe: 15, bothTimeframes: false };
-  }
   if (options.timeframe != null) {
     return { ...preset, timeframe: options.timeframe, bothTimeframes: false };
   }
   return preset;
+}
+
+/** Gold Scalp reads its SL from the frame below the signal candle: H4 → H1, H1 → M15 and M5 → M1, as it does live. */
+export function scalpStopTimeframe(timeframe: number): number {
+  const period = barPeriodSeconds(timeframe);
+  if (period > 14_400) return MT5_TF.H4;
+  if (period > 3_600) return MT5_TF.H1;
+  if (period > 900) return 15;
+  return period > 300 ? 5 : 1;
 }
 
 export function backtestTimeframeLabel(timeframe: number): string {
@@ -651,7 +654,7 @@ function round2(value: number): number {
 }
 
 function clockParts(unixSec: number, timeZone: string) {
-  const parts = new Intl.DateTimeFormat('en-GB', {
+  const parts = dateFormat('en-GB', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
@@ -875,11 +878,12 @@ function sweepSetups(
   params: StrategyParams,
   symbol: string,
   chartTimeframe: number,
+  chartBars: PriceBar[],
 ): RawSetup[] {
-  const mode = resolveLiquiditySweepMode(chartTimeframe);
-  const bars = sweepBarsForMode(sweepBars, mode);
-  const label = mode;
-  return scanLiquiditySweepSetups(sweepBars, params, symbol, mode).map((signal) => {
+  const mode = sweepBacktestMode(chartTimeframe);
+  const label = backtestTimeframeLabel(chartTimeframe);
+  const bars = label === mode ? sweepBarsForMode(sweepBars, mode) : chartBars;
+  return scanLiquiditySweepSetups(sweepBars, params, symbol, mode, { bars, periodSec: barPeriodSeconds(chartTimeframe) }).map((signal) => {
     const targets = stretchTargets(symbol, signal.side, signal.entryPrice, signal.stopLoss, signal.takeProfit1, signal.takeProfit2);
     return {
       time: signal.time,
@@ -1010,9 +1014,10 @@ function pdFvgFibVpSetups(
   timeframe: string,
   d1Bars?: PriceBar[],
   maxStopLossPoints?: number,
+  periodSec?: number,
 ): RawSetup[] {
   const last = bars.at(-1);
-  return scanPdFvgFibVpSetups(bars, params, symbol, d1Bars, { maxStopLossPoints }).map((setup) => ({
+  return scanPdFvgFibVpSetups(bars, params, symbol, d1Bars, { maxStopLossPoints, periodSec }).map((setup) => ({
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1040,8 +1045,8 @@ function pdFvgFibVpSetups(
 }
 
 /** PDH/PDL 50% Sweep: the strategy's own exits (half at TP1, the rest at TP2 or the entry). */
-function pdMidSweepSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string, d1Bars?: PriceBar[]): RawSetup[] {
-  return scanPdMidSweep(bars, params, symbol, d1Bars ?? []).trades.map((trade) => ({
+function pdMidSweepSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string, d1Bars?: PriceBar[], periodSec?: number): RawSetup[] {
+  return scanPdMidSweep(bars, params, symbol, d1Bars ?? [], { periodSec }).trades.map((trade) => ({
     time: trade.time,
     side: trade.side,
     entry: trade.entry,
@@ -1057,6 +1062,31 @@ function pdMidSweepSetups(bars: PriceBar[], params: StrategyParams, symbol: stri
       exitPrice: trade.exitPrice,
       exitTime: trade.exitTime,
       targetsHit: [trade.tp1Hit, trade.exit === 'TARGET_2', false],
+      maxFavorablePrice: trade.maxFavorablePrice,
+      maxFavorablePoints: trade.maxFavorablePoints,
+      grossPoints: trade.points,
+    },
+  }));
+}
+
+/** FVG + IFVG: the whole trade closes at `exitTarget` (TP2 unless another TP is chosen) or at the SL. */
+function fvgSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
+  return scanFvg(closedFvgBars(bars), params, symbol).trades.map((trade) => ({
+    time: trade.time,
+    side: trade.side,
+    entry: trade.entry,
+    stopLoss: trade.stopLoss,
+    tp1: trade.tp1,
+    tp2: trade.tp2,
+    tp3: trade.tp3,
+    timeframe,
+    bars,
+    entryAtBarOpen: false,
+    engineExit: {
+      exit: trade.exit === 'TARGET' ? (`TARGET_${trade.targetsHit.filter(Boolean).length}` as BacktestExit) : trade.exit,
+      exitPrice: trade.exitPrice,
+      exitTime: trade.exitTime,
+      targetsHit: trade.targetsHit,
       maxFavorablePrice: trade.maxFavorablePrice,
       maxFavorablePoints: trade.maxFavorablePoints,
       grossPoints: trade.points,
@@ -1124,8 +1154,9 @@ function mtfTrendSetups(
   symbol: string,
   timeframe: string,
   rangeFromSec?: number,
+  signalSec?: number,
 ): RawSetup[] {
-  return scanMtfTrendFollowingSetups(bars, params, symbol, rangeFromSec).map((setup) => ({
+  return scanMtfTrendFollowingSetups(bars, params, symbol, rangeFromSec, signalSec).map((setup) => ({
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1145,10 +1176,10 @@ function smartSrSetups(
   symbol: string,
   timeframe: string,
   chartTf: number,
+  chartBars: PriceBar[],
   rangeFromSec?: number,
 ): RawSetup[] {
-  const chartBars = chartBarsForSmartSr(bars, chartTf);
-  return scanSmartSrBreakoutSetups(bars, params, symbol, chartTf, rangeFromSec).map((setup) => ({
+  return scanSmartSrBreakoutSetups(bars, params, symbol, chartTf, rangeFromSec, { bars: chartBars, periodSec: barPeriodSeconds(chartTf) }).map((setup) => ({
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1167,12 +1198,13 @@ function goldScalpSetups(
   symbol: string,
   timeframe: string,
   strategyId: StrategyId = 'GOLD_SCALP',
+  frames?: ScalpFrames,
 ): RawSetup[] {
   const scan =
     strategyId === 'GOLD_SCALP_SWEEP'
       ? scanGoldScalpSweepSetups
       : scanGoldScalpingSetups;
-  return scan(bars.h4, bars.h1, params, symbol).map((setup) => ({
+  return scan(bars.h4, bars.h1, params, symbol, frames).map((setup) => ({
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1191,8 +1223,9 @@ function goldScalpH1Setups(
   params: StrategyParams,
   symbol: string,
   timeframe: string,
+  frames?: ScalpFrames,
 ): RawSetup[] {
-  return scanGoldScalpingH1Setups(bars.h1, bars.m15, params, symbol).map((setup) => ({
+  return scanGoldScalpingH1Setups(bars.h1, bars.m15, params, symbol, frames).map((setup) => ({
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1211,8 +1244,9 @@ function goldScalpM5Setups(
   params: StrategyParams,
   symbol: string,
   timeframe: string,
+  frames?: ScalpFrames,
 ): RawSetup[] {
-  return scanGoldScalpingM5Setups(bars.m5, bars.m1, params, symbol).map((setup) => ({
+  return scanGoldScalpingM5Setups(bars.m5, bars.m1, params, symbol, frames).map((setup) => ({
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1338,8 +1372,11 @@ export function collectSetups(input: {
     xauusdMrpcScalpBars,
     d1Bars,
   } = input;
+  // The candles of the chosen timeframe are in the strategy's own entry frame (strategies.service.ts, backtestReport).
+  const periodSec = barPeriodSeconds(preset.timeframe);
+  const scalpFrames: ScalpFrames = { signalSec: periodSec, stopSec: barPeriodSeconds(scalpStopTimeframe(preset.timeframe)) };
   if (preset.strategyId === 'LIQUIDITY_SWEEP' && sweepBars) {
-    return finalizeSetups(symbol, sweepSetups(sweepBars, params, symbol, preset.timeframe), params);
+    return finalizeSetups(symbol, sweepSetups(sweepBars, params, symbol, preset.timeframe, bars), params);
   }
   if (isSmcGoldStrategy(preset.strategyId) && smcBars) {
     return finalizeSetups(symbol, smcSetups(smcBars, params, symbol, preset.timeframe, bars), params);
@@ -1353,21 +1390,21 @@ export function collectSetups(input: {
     && goldScalpBars
   ) {
     const label = backtestTimeframeLabel(preset.timeframe);
-    return finalizeSetups(symbol, goldScalpSetups(goldScalpBars, params, symbol, label, preset.strategyId), params);
+    return finalizeSetups(symbol, goldScalpSetups(goldScalpBars, params, symbol, label, preset.strategyId, scalpFrames), params);
   }
   if (preset.strategyId === 'GOLD_SCALP_H1' && goldScalpH1Bars) {
     const label = backtestTimeframeLabel(preset.timeframe);
-    return finalizeSetups(symbol, goldScalpH1Setups(goldScalpH1Bars, params, symbol, label), params);
+    return finalizeSetups(symbol, goldScalpH1Setups(goldScalpH1Bars, params, symbol, label, scalpFrames), params);
   }
   if (preset.strategyId === 'GOLD_SCALP_M5' && goldScalpM5Bars) {
     const label = backtestTimeframeLabel(preset.timeframe);
-    return finalizeSetups(symbol, goldScalpM5Setups(goldScalpM5Bars, params, symbol, label), params);
+    return finalizeSetups(symbol, goldScalpM5Setups(goldScalpM5Bars, params, symbol, label, scalpFrames), params);
   }
   if (preset.strategyId === 'MTF_TREND_FOLLOWING' && mtfTrendBars) {
     const label = backtestTimeframeLabel(preset.timeframe);
     return finalizeSetups(
       symbol,
-      mtfTrendSetups(mtfTrendBars, params, symbol, label, input.fromSec),
+      mtfTrendSetups(mtfTrendBars, params, symbol, label, input.fromSec, periodSec),
       params,
     );
   }
@@ -1375,14 +1412,15 @@ export function collectSetups(input: {
     const label = backtestTimeframeLabel(preset.timeframe);
     return finalizeSetups(
       symbol,
-      smartSrSetups(mtfTrendBars, params, symbol, label, preset.timeframe, input.fromSec),
+      smartSrSetups(mtfTrendBars, params, symbol, label, preset.timeframe, bars, input.fromSec),
       params,
     );
   }
   if (preset.strategyId === 'XAUUSD_MRPC_SCALP' && xauusdMrpcScalpBars) {
     const spread = params.maxSpreadPoints ?? 0.35;
-    const setups = scanXauusdMrpcScalpSetups(xauusdMrpcScalpBars, params, symbol, spread);
-    return finalizeSetups(symbol, xauusdMrpcScalpSetupsToRaw(symbol, setups, xauusdMrpcScalpBars.m5), params);
+    const setups = scanXauusdMrpcScalpSetups(xauusdMrpcScalpBars, params, symbol, spread, periodSec);
+    const timeframe = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, xauusdMrpcScalpSetupsToRaw(symbol, setups, xauusdMrpcScalpBars.m5).map((setup) => ({ ...setup, timeframe })), params);
   }
   if (isXauusdMrpcSwingStrategyId(preset.strategyId) && xauusdMrpcScalpBars) {
     const spread = params.maxSpreadPoints ?? 0.35;
@@ -1391,8 +1429,9 @@ export function collectSetups(input: {
     const setups = scanXauusdMrpcSwingSetups(xauusdMrpcScalpBars, params, symbol, spread, {
       fromSec: input.fromSec,
       toSec: input.toSec,
-    }, entryTf);
-    return finalizeSetups(symbol, xauusdMrpcSwingSetupsToRaw(symbol, setups, displayBars), params);
+    }, entryTf, periodSec);
+    const timeframe = backtestTimeframeLabel(preset.timeframe);
+    return finalizeSetups(symbol, xauusdMrpcSwingSetupsToRaw(symbol, setups, displayBars).map((setup) => ({ ...setup, timeframe })), params);
   }
   if (preset.strategyId === 'SRR_SCALP') {
     const label = backtestTimeframeLabel(preset.timeframe);
@@ -1423,13 +1462,18 @@ export function collectSetups(input: {
     return ichimokuSetups(bars, params, symbol, backtestTimeframeLabel(preset.timeframe), input.maxStopLossPoints);
   }
   if (preset.strategyId === PD_MID_SWEEP_ID) {
-    return pdMidSweepSetups(bars, params, symbol, backtestTimeframeLabel(preset.timeframe), d1Bars);
+    return pdMidSweepSetups(bars, params, symbol, backtestTimeframeLabel(preset.timeframe), d1Bars, periodSec);
+  }
+  if (preset.strategyId === FVG_IFVG_ID) {
+    const exitTarget = input.exitMode === 'TP1' ? 1 : input.exitMode === 'TP3' ? 3 : 2;
+    // The typed maximum SL is already in params.stopLossPoints; the targets follow from the SL.
+    return fvgSetups(bars, { ...params, exitTarget }, symbol, backtestTimeframeLabel(preset.timeframe));
   }
   if (isPdFvgStrategyId(preset.strategyId)) {
     const label = backtestTimeframeLabel(preset.timeframe);
     // SL is already capped (≤ 10 pts) by the strategy engine and its exit is final.
     const exitTarget = input.exitMode === 'TP1' ? 1 : input.exitMode === 'TP2' ? 2 : input.exitMode === 'TP3' ? 3 : input.exitMode === 'TP4' ? 4 : undefined;
-    return pdFvgFibVpSetups(bars, exitTarget ? { ...params, exitTarget } : params, symbol, label, d1Bars, input.maxStopLossPoints);
+    return pdFvgFibVpSetups(bars, exitTarget ? { ...params, exitTarget } : params, symbol, label, d1Bars, input.maxStopLossPoints, periodSec);
   }
   if (preset.strategyId === 'SIDEWAYS_BREAKOUT' || preset.strategyId === 'SIDEWAYS_BREAKOUT_V2' || preset.strategyId === 'SIDEWAYS_BREAKOUT_V3') {
     const label = backtestTimeframeLabel(preset.timeframe);
@@ -1796,7 +1840,7 @@ function buildChallengeDailyBreakdown(
     const startMs = new Date(`${challengeStartDateIst}T00:00:00+05:30`).getTime();
     const dateIst =
       bucket?.dateIst
-      ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+      ?? dateFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
         new Date(startMs + (dayIndex - 1) * 86_400_000),
       );
     out.push({
@@ -1916,7 +1960,7 @@ export function buildBacktestReport(reportInput: {
       ? { ...input, profitProtection: undefined }
       : input;
     // PDH/PDL sweep: each TP sheet is its own run that closes the trade at that Fib target.
-    const setupsFor = (mode: BacktestExitMode | 'TP4') => isPdFvgStrategyId(input.preset.strategyId)
+    const setupsFor = (mode: BacktestExitMode | 'TP4') => isPdFvgStrategyId(input.preset.strategyId) || input.preset.strategyId === FVG_IFVG_ID
       ? setupsInRange(mode)
       : all;
     exitResults = [
@@ -1956,12 +2000,13 @@ export function buildBacktestReport(reportInput: {
   const mrpcSwingBarLen = mrpcSwingBars
     ? (mrpcSwingTf === 'H4' ? mrpcSwingBars.h4.length : mrpcSwingBars.h1.length)
     : 0;
+  const mrpcSwingFrame = backtestTimeframeLabel(input.preset.timeframe);
   const mrpcSwingMinBars = mrpcSwingTf === 'H4' ? 40 : 80;
   const swingNote =
     mrpcSwing && all.length === 0
       ? !mrpcSwingBars || mrpcSwingBarLen < mrpcSwingMinBars
-        ? ` MRPC Swing (${mrpcSwingTf}) needs ~${mrpcSwingMinBars}+ ${mrpcSwingTf} candles (loaded ${mrpcSwingBarLen}); connect MT5 and widen the date range.`
-        : ` MRPC Swing (${mrpcSwingTf}): history loaded but no trend setups matched — try a longer range or check symbol XAUUSD.`
+        ? ` MRPC Swing (${mrpcSwingFrame}) needs ~${mrpcSwingMinBars}+ ${mrpcSwingFrame} candles (loaded ${mrpcSwingBarLen}); connect MT5 and widen the date range.`
+        : ` MRPC Swing (${mrpcSwingFrame}): history loaded but no trend setups matched — try a longer range or check symbol XAUUSD.`
       : '';
   const historyNote = !first
     ? `No candles were returned for this symbol.${providerNote}${dayNote}${challengeNote}${swingNote}`

@@ -156,6 +156,26 @@ describe('Forex Strategies alerts', () => {
     expect(orders).toHaveLength(0);
   });
 
+  it('FVG + IFVG: a breakaway waits for its break, with TP3 on the card, and ends at TP2', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    await addSetting({ strategyId: 'FVG_IFVG', timeframe: 15 });
+    market.evaluation = {
+      signal: 'HOLD', messageTarget3: 2670,
+      pending: { side: 'BUY', key: 'fvg:1', entry: 2655, stopLoss: 2650, takeProfit1: 2660, takeProfit2: 2665, expiresAt: 200 + 900 * 31 },
+    };
+    market.tick = { bid: 2653, ask: 2653.2 };
+    await engine.tick(utc('10:00:00'));
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'WAITING', entryType: 'STOP', entry: 2655, expiresAt: utc('10:00:00') + 900 * 30 });
+    expect(sent[0].text).toContain('#FVG  XAUUSD  BUY\nabove 2655.00');
+    expect(sent[0].text).toContain('🎯 TP2   2665.00\n🎯 TP3   2670.00');
+    market.tick = { bid: 2655, ask: 2655.2 };
+    await engine.tick(utc('10:01:00'));
+    expect(first(1)).toBe('✅ ACTIVE  ·  #FVG');
+    market.tick = { bid: 2665, ask: 2665.2 };
+    await engine.tick(utc('10:02:00'));
+    expect(await signals.findOne().lean()).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET' });
+  });
+
   it('a new row starts with the next candle; HOLD sends nothing', async () => {
     const row = await addSetting({ lastBarTime: 0 });
     market.evaluation = { signal: 'BUY', stopLoss: 2645 };
@@ -292,7 +312,7 @@ describe('Forex Strategies alerts', () => {
     await service.create('u1', { strategyId: 'HAMMER', symbol: 'EURUSD', timeframe: 15 });
     const overview = await service.overview('u1');
     expect(overview.settings.map((row) => row.strategyId)).toEqual(['GOLD_SCALP', 'HAMMER']);
-    expect(overview.options.strategies.length).toBe(25);
+    expect(overview.options.strategies.length).toBe(26);
   });
 
   it('daily report: pips of closed trades, open ones counted apart', () => {

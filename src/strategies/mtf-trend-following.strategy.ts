@@ -214,11 +214,13 @@ function setupReason(side: 'BUY' | 'SELL'): string {
   return `MTF Trend Following: H4+H1 EMA 9/15 ${dir}, HH+HL structure, M15 EMA pullback, M5 ${dir} close confirmation`;
 }
 
+/** `signalSec`: length of the candles in `bars.m5`, when a backtest puts another timeframe there. */
 export function scanMtfTrendFollowingSetups(
   bars: MtfTrendBarSet,
   params: StrategyParams | Record<string, number>,
   symbol: string,
   rangeFromSec?: number,
+  signalSec: number = SMC_PERIOD_SEC.M5,
 ): MtfTrendSetup[] {
   const cfg = resolveMtfTrendFollowingParams(params);
   const { m5, m15, h1, h4 } = bars;
@@ -233,7 +235,7 @@ export function scanMtfTrendFollowingSetups(
   for (let i = minWarmup; i < m5.length - 1; i += 1) {
     const signal = m5[i];
     const entryBar = m5[i + 1];
-    const signalClose = signal.time + SMC_PERIOD_SEC.M5;
+    const signalClose = signal.time + signalSec;
     if (!rangeEntered && rangeFromSec !== undefined && signalClose >= rangeFromSec) {
       rangeEntered = true;
       busyUntil = -1;

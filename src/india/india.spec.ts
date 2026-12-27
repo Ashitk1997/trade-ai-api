@@ -15,7 +15,7 @@ import { PlatformModule } from '../modules/platform/platform.module';
 import { BacktestDispatcher } from './backtest/backtest-dispatcher.service';
 import { BacktestRunner } from './backtest/backtest-runner.service';
 import { UpstoxIndex } from './backtest/upstox-index';
-import { groupMinutes, runDay } from './backtest/simulate';
+import { groupMinutes, runDay, type Trail } from './backtest/simulate';
 import { Backtest, BacktestTrades } from './backtest/backtest.schema';
 import { BrokerSettingsService } from './broker/broker-settings';
 import { DhanAdapter } from './broker/dhan/dhan.adapter';
@@ -328,6 +328,77 @@ describe('India paper trading', () => {
     expect(await running()).toBe(false);
   });
 
+  it('keeps a paper-only strategy off live trading, also where live is open', async () => {
+    const created = await call('POST', '/india/deployments', { strategyId: 'EMA_PULLBACK', underlying: 'NIFTY', timeframe: 5, lots: 1, slBufferPoints: 0 });
+    expect(created.status).toBe(201);
+    app.get(ConfigService).set('INDIA_LIVE', 'owner');
+    try {
+      const path = `/india/deployments/${created.body._id}`;
+      const refused = await call('PATCH', path, { mode: 'LIVE', confirmLive: true });
+      expect(refused.status).toBe(400);
+      expect(refused.body.message).toMatch(/paper trading only/);
+      expect((await call('PATCH', path, { lots: 2 })).body).toMatchObject({ mode: 'PAPER', lots: 2 });
+    } finally {
+      app.get(ConfigService).set('INDIA_LIVE', 'off');
+    }
+  });
+
+  it('FVG + IFVG: each entry can be switched off and is handed to the strategy; the last one stays on', async () => {
+    const seen = jest.spyOn(findStrategy('FVG_IFVG')!, 'evaluate').mockReturnValue(null);
+    try {
+      const { options } = (await call('GET', '/india/overview')).body;
+      expect(options.strategies.find((s: { id: string }) => s.id === 'FVG_IFVG')).toMatchObject({ fvgEntries: true });
+      const created = await call('POST', '/india/deployments', { strategyId: 'FVG_IFVG', underlying: 'NIFTY', timeframe: 15, lots: 1, slBufferPoints: 2 });
+      expect(created.status).toBe(201);
+      const path = `/india/deployments/${created.body._id}`;
+      expect((await call('PATCH', path, { enableBreakaway: false, enableIfvg: false })).body).toMatchObject({ enableBreakaway: false, enableIfvg: false });
+      expect((await call('PATCH', path, { enablePullback: false })).body.message).toMatch(/at least one/);
+      await deployments.updateOne({ _id: created.body._id }, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+      await run(ist('10:30:05'));
+      expect(seen.mock.calls[0][1]).toMatchObject({ slBufferPoints: 2, enableBreakaway: false, enableIfvg: false });
+    } finally {
+      seen.mockRestore();
+    }
+  });
+
+  it('a target is saved, changed and put back to the strategy default; India Fusion AI has none', async () => {
+    const strategy = findStrategy('FVG_IFVG')!;
+    const time = ist('10:15:00');
+    const seen = jest.spyOn(strategy, 'evaluate').mockImplementation(() => (
+      { side: 'BUY', entryType: 'LIMIT', entry: 25000, stopLoss: 24980, target: 25040, barTime: time }));
+    try {
+      const { options } = (await call('GET', '/india/overview')).body;
+      expect(options.strategies.filter((s: { fixedTarget?: boolean }) => s.fixedTarget).map((s: { id: string }) => s.id)).toEqual(['FUSION_AI']);
+      const body = { strategyId: 'FVG_IFVG', underlying: 'NIFTY', timeframe: 15, lots: 1, slBufferPoints: 2 };
+      expect((await call('POST', '/india/deployments', { ...body, targetR: 6 })).status).toBe(400);
+      await deployments.deleteMany({});
+      const created = await call('POST', '/india/deployments', { ...body, targetR: 3 });
+      expect(created.body).toMatchObject({ targetR: 3 });
+      const path = `/india/deployments/${created.body._id}`;
+      const next = async () => {
+        await trades.deleteMany({});
+        await deployments.updateOne({ _id: created.body._id }, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+        await run(ist('10:30:05'));
+        return (await trades.findOne().lean())?.spotTarget;
+      };
+      expect(await next()).toBe(25060);
+      // The setup that is waiting keeps its target.
+      expect((await call('PATCH', path, { targetR: 5 })).body).toMatchObject({ targetR: 5 });
+      expect(await trades.findOne().lean()).toMatchObject({ spotTarget: 25060 });
+      expect(await next()).toBe(25100);
+      expect((await call('PATCH', path, { targetR: 0 })).status).toBe(200);
+      expect(await next()).toBe(25040);
+      expect((await call('PATCH', path, { stopPoints: 0.5 })).status).toBe(400);
+      expect((await call('PATCH', path, { stopPoints: 50 })).body).toMatchObject({ stopPoints: 50 });
+      expect(await next()).toBe(25100);
+      expect(await trades.findOne().lean()).toMatchObject({ spotStop: 24950, spotCancel: 24980 });
+      expect((await call('PATCH', path, { stopPoints: 0 })).status).toBe(200);
+      expect(await next()).toBe(25040);
+    } finally {
+      seen.mockRestore();
+    }
+  });
+
   describe('Ichimoku Cloud', () => {
     const body = { strategyId: 'ICHIMOKU_CLOUD', underlying: 'NIFTY', timeframe: 15, lots: 3, slBufferPoints: 0 };
     afterEach(() => jest.restoreAllMocks());
@@ -359,7 +430,7 @@ describe('India paper trading', () => {
     it('saves its settings, hands them to the strategy from the next candle, and refuses them elsewhere', async () => {
       const seen = jest.spyOn(findStrategy('ICHIMOKU_CLOUD')!, 'evaluate').mockReturnValue(null);
       const plain = (await deployments.findOne().lean())!;
-      expect((await call('PATCH', `/india/deployments/${String(plain._id)}`, { tradeSide: 'BUY' })).body.message).toMatch(/has no side/);
+      expect((await call('PATCH', `/india/deployments/${String(plain._id)}`, { tradeSide: 'BUY' })).body.message).toMatch(/has no side, max SL/);
       await deployments.deleteMany({});
       const created = await call('POST', '/india/deployments', { ...body, strictLagging: false });
       // Older apps still send the two rules that are gone: taken without an error, not saved.
@@ -368,11 +439,15 @@ describe('India paper trading', () => {
       const path = `/india/deployments/${created.body._id}`;
       expect((await call('PATCH', path, { maxTradesPerDay: -1 })).status).toBe(400);
       expect((await call('PATCH', path, { tradeSide: 'UP' })).status).toBe(400);
-      const saved = { tradeSide: 'SELL', maxTradesPerDay: 2, lots: 6, slBufferPoints: 4 };
+      expect((await call('PATCH', path, { maxStopPercent: -0.1 })).status).toBe(400);
+      expect((await call('PATCH', path, { maxStopPercent: 5.1 })).status).toBe(400);
+      // 0 turns the limit off and is saved like any other value.
+      expect((await call('PATCH', path, { maxStopPercent: 0 })).body).toMatchObject({ maxStopPercent: 0 });
+      const saved = { tradeSide: 'SELL', maxStopPercent: 0.3, maxTradesPerDay: 2, lots: 6, slBufferPoints: 4 };
       expect((await call('PATCH', path, saved)).body).toMatchObject(saved);
       await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
       await run(ist('10:30:05'));
-      expect(seen.mock.calls[0][1]).toMatchObject({ slBufferPoints: 4, tradeSide: 'SELL' });
+      expect(seen.mock.calls[0][1]).toMatchObject({ slBufferPoints: 4, tradeSide: 'SELL', maxStopPercent: 0.3 });
     });
 
     it('takes no more trades than the daily limit', async () => {
@@ -483,6 +558,24 @@ describe('India paper trading', () => {
       await run(ist('10:45:09'));
       const both = await trades.find().sort({ barTime: 1 }).lean();
       expect(both.map((trade) => [trade.side, trade.exitReason ?? trade.status])).toEqual([['BUY', 'CLOUD'], ['SELL', 'OPEN']]);
+    });
+
+    it('with a chosen target it sells there, before the opposite cross', async () => {
+      const strategy = findStrategy('ICHIMOKU_CLOUD')!;
+      jest.spyOn(strategy, 'evaluate').mockReturnValue({ side: 'BUY', entryType: 'MARKET', entry: 25025, stopLoss: 25005, barTime: ist('10:15:00') });
+      await deployments.deleteMany({});
+      expect((await call('POST', '/india/deployments', { ...body, targetR: 2 })).status).toBe(201);
+      await deployments.updateOne({}, { $set: { enabled: true, lastBarTime: ist('10:00:00') } });
+      dhan.prices.IDX_I[13] = 25025;
+      await run(ist('10:30:05'));
+      await run(ist('10:30:06'));
+      expect(await only()).toMatchObject({ status: 'OPEN', spotTarget: 25065 });
+      dhan.prices.IDX_I[13] = 25064;
+      await run(ist('10:33:05'));
+      expect(await only()).toMatchObject({ status: 'OPEN' });
+      dhan.prices.IDX_I[13] = 25066;
+      await run(ist('10:33:08'));
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET' });
     });
 
     it('without candles the stop still ends the trade', async () => {
@@ -1199,7 +1292,7 @@ describe('India paper trading', () => {
       expect((await deployments.findOne().lean())!.lastBarTime).toBe(ist('09:50:00'));
     });
 
-    it('refuses other timeframes and an odd number of lots', async () => {
+    it('refuses other timeframes, except in a backtest, and an odd number of lots', async () => {
       const id = await setUp();
       const create = (change: object) => call('POST', '/india/deployments', {
         strategyId: 'OPENING_RANGE_RETEST', underlying: 'SENSEX', timeframe: 5, lots: 2, slBufferPoints: 0.1, ...change,
@@ -1207,9 +1300,13 @@ describe('India paper trading', () => {
       expect((await create({ timeframe: 15 })).body.message).toMatch(/only on 5 min/);
       expect((await create({ lots: 3 })).body.message).toMatch(/2, 4, 6/);
       expect((await call('PATCH', `/india/deployments/${id}`, { lots: 1 })).status).toBe(400);
-      expect((await call('POST', '/india/backtests', {
+      // A backtest may use any timeframe.
+      const backtest = await call('POST', '/india/backtests', {
         strategies: [{ strategyId: 'OPENING_RANGE_RETEST', timeframe: 15, slBufferPoints: 0.1 }], underlyings: ['NIFTY'], lots: 2, from: '2026-07-01', to: '2026-07-31',
-      })).body.message).toMatch(/only on 5 min/);
+      });
+      expect(backtest.status).toBe(201);
+      expect((await call('GET', `/india/backtests/${backtest.body._id}`)).body.items[0]).toMatchObject({ timeframe: 15 });
+      await call('DELETE', `/india/backtests/${backtest.body._id}`);
     });
 
     it('tells the user about the entry, TP1 and the exit, once each', async () => {
@@ -1295,13 +1392,18 @@ describe('India paper trading', () => {
       ['OPENING_RANGE_RETEST', {}, ['TARGET', 'SQUARE_OFF']],
       ['OPENING_RANGE_MIDPOINT', { ...trail, trailRemoveTarget: true }, ['TRAILING_STOP', 'SQUARE_OFF']],
       ['OPENING_RANGE_RETEST', trail, ['TRAILING_STOP', 'TARGET']],
+      ['OPENING_RANGE_MIDPOINT', { targetR: 3 }, ['TARGET', 'SQUARE_OFF']],
+      ['OPENING_RANGE_RETEST', { targetR: 1 }, ['TARGET', 'STOP_LOSS']],
+      ['OPENING_RANGE_RETEST', { targetR: 4 }, ['TARGET', 'BREAKEVEN']],
+      ['OPENING_RANGE_RETEST', { stopPoints: 20 }, ['TARGET', 'STOP_LOSS']],
+      ['OPENING_RANGE_MIDPOINT', { stopPoints: 40, targetR: 2 }, ['TARGET', 'STOP_LOSS']],
     ] as const)('make the same trades on the same day: %s %o', async (strategyId, settings, wanted) => {
       // The day before is quiet, so that breakouts are beyond it.
       const before = walk('2026-12-15', 7, 25000).map((bar) => ({ ...bar, open: 25000, high: 25005, low: 24995, close: 25000 }));
       const days = Array.from({ length: 300 }, (_, i) => {
         const today = walk('2026-12-16', 1_000_003 * (i + 1), 25000);
         const candles = groupMinutes([...before, ...today], 5);
-        const expected = runDay(findStrategy(strategyId)!, { slBufferPoints: 0.1 }, candles, today, 5, '2026-12-16', 10, settings);
+        const expected = runDay(findStrategy(strategyId)!, { slBufferPoints: 0.1, ...settings }, candles, today, 5, '2026-12-16', 10, settings as Trail);
         const reasons = expected.flatMap(({ result }) => (result && result !== 'NO_DATA' ? [result.reason] : []));
         return { today, candles, expected, reasons };
       }).filter(({ reasons }) => reasons.length >= 2);
@@ -1513,6 +1615,20 @@ describe('India paper trading', () => {
       await die();
       await work();
       expect(await backtests.findById(next).lean()).toMatchObject({ status: 'FAILED', active: false });
+    });
+
+    it('takes an SL in points for each index, and names it with the target', async () => {
+      const body = {
+        strategies: [{ strategyId: 'BULLISH_ENGULFING', timeframe: 15, slBufferPoints: 5, targetR: 2 }],
+        underlyings: ['NIFTY', 'SENSEX'], lots: 2, from: '2026-06-01', to: '2026-06-30',
+      };
+      for (const stopPoints of [{ BANKNIFTY: 20 }, { NIFTY: 0.5 }, { NIFTY: -5 }, { NIFTY: '20' }, { NIFTY: 6000 }]) {
+        expect((await call('POST', '/india/backtests', { ...body, stopPoints })).status).toBe(400);
+      }
+      expect((await call('POST', '/india/backtests', { ...body, stopPoints: { NIFTY: 20 } })).status).toBe(201);
+      const [{ items }] = (await call('GET', '/india/backtests')).body;
+      expect(items[0]).toMatchObject({ underlying: 'NIFTY', stopPoints: 20, targetR: 2 });
+      expect(items[1]).not.toHaveProperty('stopPoints');
     });
 
     it('runs several strategies on several indices at once, with a result for each and for all together', async () => {

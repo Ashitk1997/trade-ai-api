@@ -33,7 +33,7 @@ const SCAN_EVERY_S = 20;
 const WAIT_CANDLES = 10;
 const PLAN_CHECK_MS = 60_000;
 
-type NewSignal = Pick<ForexAlertSignal, 'side' | 'entry' | 'stop' | 'target1' | 'target1Own' | 'target' | 'entryType' | 'key'>
+type NewSignal = Pick<ForexAlertSignal, 'side' | 'entry' | 'stop' | 'target1' | 'target1Own' | 'target' | 'target3' | 'entryType' | 'key'>
   & { expiresAt?: number };
 
 const istDay = (now: number) => new Date(now * 1000 + 5.5 * 3_600_000).toISOString().slice(0, 10);
@@ -302,7 +302,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
     }
     const found = strategy.kind === 'candlestick'
       ? await this.candlestickSignal(row, account, now)
-      : await this.engineSignal(row, account, closed);
+      : await this.engineSignal(row, account, closed, now);
     if (found) {
       const pipSize = pipSizeOf(row.symbol);
       const market = found.entryType === 'MARKET';
@@ -329,9 +329,9 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
     await this.settings.updateOne({ _id: row._id, lastBarTime: { $lt: closed } }, seen).exec();
   }
 
-  /** An engine's live signal on the closed candle: a market entry. */
+  /** An engine's live signal on the closed candle: a market entry, or a setup that waits for its break. */
   private async engineSignal(
-    row: ForexAlertSettingDocument, account: NonNullable<Awaited<ReturnType<ForexMarketService['ownerAccount']>>>, closed: number,
+    row: ForexAlertSettingDocument, account: NonNullable<Awaited<ReturnType<ForexMarketService['ownerAccount']>>>, closed: number, now: number,
   ): Promise<NewSignal | null> {
     const strategyId = row.strategyId as StrategyId;
     const tick = await this.market.tick(account, row.symbol);
@@ -344,8 +344,18 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
       load: (timeframe, maxBars) => this.market.bars(account, row.symbol, timeframe, maxBars),
     });
     const plan = planFromEvaluation(row.symbol, evaluation, tick);
+    const target3 = evaluation.messageTarget3 === undefined ? {} : { target3: evaluation.messageTarget3 };
+    const { pending } = evaluation;
+    if (!plan && pending) {
+      return {
+        side: pending.side, entry: pending.entry, stop: pending.stopLoss, target1: pending.takeProfit1, target1Own: true,
+        target: pending.takeProfit2, ...target3, entryType: 'STOP', key: pending.key,
+        // Counted from the candle that just closed, so broker server time does not matter.
+        expiresAt: Math.floor(now) + Math.max(0, pending.expiresAt - closed - row.timeframe * 60),
+      };
+    }
     if (!plan) return null;
-    return { ...plan, entryType: 'MARKET', key: evaluation.alertKey ?? `${closed}:${plan.side}` };
+    return { ...plan, ...target3, entryType: 'MARKET', key: evaluation.alertKey ?? `${closed}:${plan.side}` };
   }
 
   /** A candlestick pattern on the closed candle: waits for its breakout (or retest). */

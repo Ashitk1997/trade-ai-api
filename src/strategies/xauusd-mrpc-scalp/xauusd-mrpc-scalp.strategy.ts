@@ -30,6 +30,9 @@ function roundPx(symbol: string, value: number): number {
   return Math.round(value * factor) / factor;
 }
 
+/** History each candle is judged on when a backtest runs another timeframe: enough for EMA 200, and not slower with every candle. */
+export const OTHER_FRAME_BARS = 250;
+
 /** The D1 trend needs 210 closed candles (EMA 200); the extra ones let that EMA settle. */
 export const XAUUSD_MRPC_D1_BARS = 400;
 
@@ -242,6 +245,8 @@ export function analyzeXauusdMrpcScalp(input: {
   ask: number;
   newsStatus?: 'CLEAR' | 'BLOCKED' | 'WARNING' | 'UNKNOWN';
   nowSec?: number;
+  /** Past candles: `bars.m5` ends with the closed signal candle, so no forming candle is added. */
+  closedCandles?: boolean;
 }): XauusdMrpcScalpStructuredSignal {
   const cfg = readXauusdMrpcScalpConfig();
   const smc = resolveSmcParams(input.params);
@@ -302,7 +307,9 @@ export function analyzeXauusdMrpcScalp(input: {
   const h4Bias = confirmedBias(h4Events, h4Close);
 
   const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
-  const m5Live = m5WithLiveFormingBar(input.bars.m5, input.bid, input.ask, nowSec);
+  const m5Live = input.closedCandles
+    ? input.bars.m5
+    : m5WithLiveFormingBar(input.bars.m5, input.bid, input.ask, nowSec);
   const momentumSide = m5MomentumSide(m5Live);
   if (!momentumSide) {
     return noTradePayload(input.symbol, 'M5 momentum + candle confirmation missing.', warnings, newsStatus, createdAt);
@@ -572,8 +579,16 @@ export function evaluateXauusdMrpcScalpLive(input: {
   };
 }
 
-function sliceBarsUpTo(bars: PriceBar[], time: number): PriceBar[] {
-  return bars.filter((b) => b.time <= time);
+/** Bars up to `time`, at most the last `limit`. */
+function sliceBarsUpTo(bars: PriceBar[], time: number, limit = Infinity): PriceBar[] {
+  let low = 0;
+  let high = bars.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (bars[middle].time <= time) low = middle + 1;
+    else high = middle;
+  }
+  return bars.slice(Math.max(0, low - limit), low);
 }
 
 export function scanXauusdMrpcScalpSetups(
@@ -581,19 +596,26 @@ export function scanXauusdMrpcScalpSetups(
   params: StrategyParams,
   symbol: string,
   spread = 0.35,
+  entrySec: number = XAUUSD_MRPC_PERIOD_SEC.M5,
 ): XauusdMrpcScalpSetup[] {
   const setups: XauusdMrpcScalpSetup[] = [];
   const cfg = readXauusdMrpcScalpConfig();
-  const step = 3;
-  for (let i = 80; i < full.m5.length; i += step) {
+  // As live: only candles that are closed when the signal candle closes, and about as many as live loads.
+  const closedBars = (bars: PriceBar[], periodSec: number, closedAt: number) =>
+    sliceBarsUpTo(bars, closedAt - periodSec, XAUUSD_MRPC_D1_BARS);
+  for (let i = 80; i < full.m5.length; i += 1) {
     const t = full.m5[i].time;
+    const closedAt = t + entrySec;
+    const m5 = closedBars(full.m5, entrySec, closedAt);
+    // The quick check first: most candles stop here.
+    if (!m5MomentumSide(m5)) continue;
     const subset: XauusdMrpcScalpBarSet = {
-      d1: sliceBarsUpTo(full.d1, t),
-      h4: sliceBarsUpTo(full.h4, t),
-      h1: sliceBarsUpTo(full.h1, t),
-      m15: sliceBarsUpTo(full.m15, t),
-      m5: sliceBarsUpTo(full.m5, t),
-      m1: sliceBarsUpTo(full.m1, t),
+      d1: closedBars(full.d1, XAUUSD_MRPC_PERIOD_SEC.D1, closedAt),
+      h4: closedBars(full.h4, XAUUSD_MRPC_PERIOD_SEC.H4, closedAt),
+      h1: closedBars(full.h1, XAUUSD_MRPC_PERIOD_SEC.H1, closedAt),
+      m15: closedBars(full.m15, XAUUSD_MRPC_PERIOD_SEC.M15, closedAt),
+      m5,
+      m1: closedBars(full.m1, XAUUSD_MRPC_PERIOD_SEC.M1, closedAt),
     };
     const bid = full.m5[i].close - spread / 2;
     const ask = full.m5[i].close + spread / 2;
@@ -604,13 +626,14 @@ export function scanXauusdMrpcScalpSetups(
       bid,
       ask,
       newsStatus: 'CLEAR',
-      nowSec: t + XAUUSD_MRPC_PERIOD_SEC.M5,
+      nowSec: closedAt,
+      closedCandles: true,
     });
     if (structured.signal === 'NO_TRADE' || structured.entry === null || structured.stopLoss === null) continue;
     const dup = setups.some((s) => s.setupKey === structured.setupKey);
     if (dup) continue;
     const nextBar = full.m5[i + 1];
-    const entryTime = nextBar?.time ?? t + XAUUSD_MRPC_PERIOD_SEC.M5;
+    const entryTime = nextBar?.time ?? t + entrySec;
     const entryPrice = nextBar?.open ?? structured.entry;
     setups.push({
       side: structured.signal,

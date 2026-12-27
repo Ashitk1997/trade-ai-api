@@ -4,6 +4,7 @@ import { Model } from 'mongoose';
 import { PushNotificationService } from '../../notifications/push-notification.service';
 import type { NotificationKind } from '../../notifications/notification.types';
 import { INDIA_CONNECTION } from '../india-database.module';
+import { premiumLevels } from './positions';
 import { findStrategy } from '../strategy/strategy.registry';
 import { PART_LABEL } from './part-exits';
 import { Trade } from './schemas';
@@ -52,10 +53,13 @@ export class TradeAlertService implements OnApplicationBootstrap, OnApplicationS
     for (const trade of rows) {
       const id = String(trade._id);
       const label = trade.mode === 'LIVE' ? 'Live trade' : 'Paper trade';
-      const levels = `Index entry ${trade.spotEntry}, SL ${trade.spotStop}, `
-        + (findStrategy(trade.strategyId)?.flips ? 'target: the opposite cross of the cloud'
+      const premiums = premiumLevels(trade, now);
+      const about = (premium?: number) => (premium === undefined ? '' : ` (≈ ₹${premium})`);
+      const levels = `Index entry ${trade.spotEntry}, SL ${trade.spotStop}${about(trade.target1Done || trade.trailStop !== undefined ? undefined : premiums.premiumStop)}, `
+        + (findStrategy(trade.strategyId)?.flips ? `target: ${trade.spotTarget === undefined ? '' : `${trade.spotTarget}${about(premiums.premiumTarget)} or `}the opposite cross of the cloud`
           : trade.spotTarget === undefined ? 'sold by lots at the conversion line and base line, the rest at the cloud'
-          : trade.spotTarget1 === undefined ? `target ${trade.spotTarget}` : `TP1 ${trade.spotTarget1}, TP2 ${trade.spotTarget}`);
+          : trade.spotTarget1 === undefined ? `target ${trade.spotTarget}${about(premiums.premiumTarget)}`
+            : `TP1 ${trade.spotTarget1}${about(premiums.premiumTarget1)}, TP2 ${trade.spotTarget}${about(premiums.premiumTarget)}`);
       if (trade.entryAt && trade.entryAt > since) {
         this.send(trade, `${id}:entry`, trade.entryAt, 'info', `Bought ${trade.optionSymbol}`,
           `${label}: ${trade.quantity} at ₹${trade.entryPrice}. ${levels}.`);

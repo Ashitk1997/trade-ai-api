@@ -68,6 +68,8 @@ export class ForexAlertSignal {
   /** TP1 is the strategy's own level; otherwise 1:1. Either way only a message: the stop never moves. */
   @Prop({ default: false }) target1Own!: boolean;
   @Prop({ required: true }) target!: number;
+  /** TP3 of the card for strategies that name one; the trade still ends at `target`. */
+  @Prop() target3?: number;
   @Prop({ default: false }) target1Done!: boolean;
   @Prop() pipSize?: number;
   /** Waiting setups end after this time (epoch seconds). */

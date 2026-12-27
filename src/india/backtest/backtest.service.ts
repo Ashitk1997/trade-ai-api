@@ -74,8 +74,14 @@ export class BacktestService {
 
   async create(ownerId: string, input: CreateBacktestDto) {
     this.checkDates(input.from, input.to);
+    const stops = input.stopPoints ?? {};
+    for (const [underlying, points] of Object.entries(stops)) {
+      if (!input.underlyings.includes(underlying) || typeof points !== 'number' || !(points === 0 || (points >= 1 && points <= 5000))) {
+        throw new BadRequestException('Enter each SL as 1 to 5000 index points, for a chosen index.');
+      }
+    }
     for (const strategy of input.strategies) {
-      const problem = settingsProblem(strategy.strategyId, strategy.timeframe, input.lots, strategy);
+      const problem = settingsProblem(strategy.strategyId, strategy.timeframe, input.lots, strategy, true);
       if (problem) throw new BadRequestException(problem);
     }
     // Free for every user who may open the India page, also without the plan: it shows what the plan would do.
@@ -87,7 +93,7 @@ export class BacktestService {
     const { strategies, underlyings, lots, from, to } = input;
     const items = strategies.flatMap(({ strategyId, timeframe, slBufferPoints, trailStartR, trailDistanceR, trailRemoveTarget, ...options }) =>
       underlyings.map((underlying) => ({
-        strategyId, underlying, timeframe, slBufferPoints, ...optionsOf(options),
+        strategyId, underlying, timeframe, slBufferPoints, ...optionsOf(options), ...(stops[underlying] ? { stopPoints: stops[underlying] } : {}),
         ...(trailDistanceR === undefined ? {} : { trailStartR, trailDistanceR, trailRemoveTarget: Boolean(trailRemoveTarget) }),
       })));
     try {

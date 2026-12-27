@@ -3,7 +3,7 @@ import { capStopLossPointsDistance, GLOBAL_MAX_STOP_LOSS_POINTS } from './stop-l
 import { completedBars } from './smc/smc-detect';
 import { SMC_PERIOD_SEC } from './smc/smc.types';
 import { isFxSpotSessionOpen, tradeOnSelectedDays } from './strategy-ist-calendar.util';
-import { type GoldScalpSetup, resolveGoldScalpParams } from './gold-scalping.strategy';
+import { type GoldScalpSetup, resolveGoldScalpParams, type ScalpFrames } from './gold-scalping.strategy';
 import { LiveSignalEvaluation, PriceBar, StrategyParams } from './strategy.types';
 
 export const GOLD_SCALP_H1_TF = 16385;
@@ -46,9 +46,11 @@ function candleMid(bar: PriceBar): number {
   return (bar.high + bar.low) / 2;
 }
 
-function m15BarsInsideH1(signal: PriceBar, m15: PriceBar[]): PriceBar[] {
+const H1_FRAMES: ScalpFrames = { signalSec: SMC_PERIOD_SEC.H1, stopSec: SMC_PERIOD_SEC.M15 };
+
+function m15BarsInsideH1(signal: PriceBar, m15: PriceBar[], signalSec: number): PriceBar[] {
   const start = signal.time;
-  const end = start + SMC_PERIOD_SEC.H1;
+  const end = start + signalSec;
   return m15.filter((bar) => bar.time >= start && bar.time < end);
 }
 
@@ -112,12 +114,13 @@ export function assembleGoldScalpH1Setup(
   m15: PriceBar[],
   params: StrategyParams | Record<string, number>,
   reason: string,
+  frames: ScalpFrames = H1_FRAMES,
 ): GoldScalpSetup | null {
   const { slBufferPoints, maxStopLossPoints } = resolveGoldScalpParams(params);
-  const m15Inside = m15BarsInsideH1(signal, m15);
+  const m15Inside = m15BarsInsideH1(signal, m15, frames.signalSec);
   const slBar =
     m15Inside.at(-1)
-    ?? latestM15AtOrBefore(signal.time + SMC_PERIOD_SEC.H1 - SMC_PERIOD_SEC.M15, m15);
+    ?? latestM15AtOrBefore(signal.time + frames.signalSec - frames.stopSec, m15);
   if (!slBar) return null;
 
   const entry = roundPx(symbol, entryBar.open);
@@ -155,6 +158,7 @@ export function scanGoldScalpingH1Setups(
   m15: PriceBar[],
   params: StrategyParams | Record<string, number>,
   symbol: string,
+  frames: ScalpFrames = H1_FRAMES,
 ): GoldScalpSetup[] {
   const setups: GoldScalpSetup[] = [];
   const cfg = resolveGoldScalpParams(params);
@@ -182,6 +186,7 @@ export function scanGoldScalpingH1Setups(
       m15,
       params,
       `${consecutive}${color} close`,
+      frames,
     );
     if (setup) setups.push(setup);
   }

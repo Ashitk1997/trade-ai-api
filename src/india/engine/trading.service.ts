@@ -14,7 +14,7 @@ import { optionsOf, TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
 import { CreateDeploymentDto, PositionHistoryDto, UpdateDeploymentDto } from './dto';
 import { buildPositionReport, historyInsights, type HistoryRow, type PositionReport } from './position-report';
-import { closedView, positionSide, positionView, waitingView } from './positions';
+import { closedView, positionSide, premiumLevels, positionView, waitingView } from './positions';
 import { Deployment, Trade } from './schemas';
 
 /** History goes back a year; a page holds 50 trades. */
@@ -106,9 +106,9 @@ export class TradingService {
       options: {
         brokers: this.brokers.list(account?.brokerId),
         strategies: tradingStrategies().map((
-          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer, partExits, configurable, flips },
+          { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer, partExits, configurable, fvgEntries, flips, fixedTarget },
         ) => ({
-          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, sellsByLots: Boolean(partExits) && !flips, configurable,
+          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, sellsByLots: Boolean(partExits) && !flips, configurable, fvgEntries, fixedTarget,
           reverses: Boolean(reverses), entryUntil: entryUntil ? [...entryUntil] : undefined, noSlBuffer: Boolean(noSlBuffer), feature,
           /** Auto trade only: not in India alerts (India Fusion AI has its own alerts). */
           tradeOnly: !STRATEGIES.some((one) => one.id === id),
@@ -123,7 +123,7 @@ export class TradingService {
         ...row,
         stats: stats.find((s) => s._id === String(row._id)) ?? { trades: 0, wins: 0, pnl: 0 },
       })),
-      active,
+      active: active.map((trade) => ({ ...trade, ...premiumLevels(trade) })),
       history,
       totals: stats.reduce(
         (sum, s) => ({ trades: sum.trades + s.trades, wins: sum.wins + s.wins, pnl: sum.pnl + s.pnl }),
@@ -154,11 +154,15 @@ export class TradingService {
     const row = await this.findDeployment(ownerId, id);
     const options = optionsOf(input);
     const problem = input.lots === undefined && input.entryUntil === undefined && !Object.keys(options).length ? null
-      : settingsProblem(row.strategyId, row.timeframe, input.lots ?? row.lots, { entryUntil: input.entryUntil, ...options });
+      : settingsProblem(row.strategyId, row.timeframe, input.lots ?? row.lots, { entryUntil: input.entryUntil, ...(Object.keys(options).length ? { ...optionsOf(row), ...options } : {}) });
     if (problem) throw new BadRequestException(problem);
     if (input.enabled) await this.assertFeature(ownerId, row.strategyId, staff);
     row.staff = staff;
     const mode = input.mode ?? row.mode ?? 'PAPER';
+    const strategy = findStrategy(row.strategyId);
+    if (input.mode === 'LIVE' && strategy?.paperOnly) {
+      throw new BadRequestException(`${strategy.name} is for paper trading only.`);
+    }
     // Stopping a live strategy, or changing its other settings, needs no live access.
     const risksMore = row.mode !== 'LIVE' || input.enabled === true || input.lots !== undefined;
     if (mode === 'LIVE' && risksMore) await this.assertLive(ownerId, input.lots ?? row.lots, row.mode !== 'LIVE' && !input.confirmLive);

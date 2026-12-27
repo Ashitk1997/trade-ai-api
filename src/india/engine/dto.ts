@@ -2,6 +2,7 @@ import { IsBoolean, IsIn, ValidateIf, IsInt, IsNotEmpty, IsNumber, IsObject, IsO
 import { UNDERLYINGS } from '../broker/broker.types';
 import { tradingStrategies } from '../strategy/strategy.registry';
 import { TIMEFRAMES } from '../strategy/strategy.types';
+import { TARGET_CHOICES } from '../strategy/target';
 
 export class ConnectAccountDto {
   @IsString() @IsNotEmpty() brokerId!: string;
@@ -29,14 +30,24 @@ export class BrokerSettingsDto {
   @IsOptional() @IsObject() keys?: Record<string, string>;
 }
 
-/** Settings of a configurable strategy (Ichimoku Cloud). Checked in settingsProblem. */
+/** Settings of a configurable strategy (Ichimoku Cloud, FVG + IFVG). Checked in settingsProblem. */
 export class StrategyOptionsDto {
   /** Sent by older apps; the strategy no longer has these two rules, so they are not saved. */
   @IsOptional() @IsBoolean() rangeFilter?: boolean;
   @IsOptional() @IsBoolean() strictLagging?: boolean;
   @IsOptional() @IsIn(['BUY', 'SELL', 'BOTH']) tradeSide?: 'BUY' | 'SELL' | 'BOTH';
+  /** Widest SL in percent of the index; 0 = no limit. */
+  @IsOptional() @IsNumber() @Min(0) @Max(5) maxStopPercent?: number;
   /** Trades entered in one day; 0 = no limit. */
   @IsOptional() @IsInt() @Min(0) @Max(50) maxTradesPerDay?: number;
+  /** FVG + IFVG: the entries it takes. */
+  @IsOptional() @IsBoolean() enablePullback?: boolean;
+  @IsOptional() @IsBoolean() enableBreakaway?: boolean;
+  @IsOptional() @IsBoolean() enableIfvg?: boolean;
+  /** Any strategy without `fixedTarget`: the target in R; 0 = the strategy's own. */
+  @IsOptional() @IsIn([...TARGET_CHOICES], { message: 'Choose a target from 1:1 to 1:5, or the strategy default.' }) targetR?: number;
+  /** SL in index points from the entry; 0 = the strategy's own. */
+  @IsOptional() @IsNumber() @Min(0) @Max(5000) stopPoints?: number;
 }
 
 export class CreateDeploymentDto extends StrategyOptionsDto {

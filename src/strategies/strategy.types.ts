@@ -32,6 +32,7 @@ export const STRATEGY_IDS = [
   'PDH_PDL_BREAKOUT_FVG',
   'PDH_PDL_MID_SWEEP',
   'ICHIMOKU_CLOUD',
+  'FVG_IFVG',
 ] as const;
 
 export type StrategyId = (typeof STRATEGY_IDS)[number];
@@ -201,6 +202,10 @@ export interface StrategyParams {
   fibAnchorPd?: number;
   /** PDH/PDL sweep: which target (1–4) closes the trade. */
   exitTarget?: number;
+  /** FVG_IFVG: which entries are taken (1 = on, 0 = off). */
+  enablePullback?: number;
+  enableBreakaway?: number;
+  enableIfvg?: number;
   /** PDH/PDL sweep: move SL to entry after a close N×risk in profit (0 = off). */
   breakEvenAtR?: number;
   /** ICHIMOKU_CLOUD: line periods. */
@@ -288,6 +293,19 @@ export interface LiveSignalEvaluation {
   takeProfit1?: number;
   takeProfit2?: number;
   takeProfit3?: number;
+  /** TP3 for messages only, when the trade itself closes before it. */
+  messageTarget3?: number;
+  /** With HOLD: a setup that waits for the price to break its entry. */
+  pending?: {
+    side: 'BUY' | 'SELL';
+    key: string;
+    entry: number;
+    stopLoss: number;
+    takeProfit1: number;
+    takeProfit2: number;
+    /** Candle time (broker server time for MetaRPC candles). */
+    expiresAt: number;
+  };
 }
 
 export interface ForwardTestResult {

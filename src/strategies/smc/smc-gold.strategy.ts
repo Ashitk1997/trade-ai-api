@@ -128,7 +128,7 @@ export async function resolveSmcBacktestBars(
   if (timeframe === SMC_TF.M15) return smcBars.m15;
   if (timeframe === SMC_TF.H1) return smcBars.h1;
   if (timeframe === SMC_TF.H4) return smcBars.h4;
-  if (timeframe === MT5_TF.D1) return load(MT5_TF.D1);
+  if (timeframe === 1 || timeframe === MT5_TF.D1) return load(timeframe);
   return smcBars.m15;
 }
 

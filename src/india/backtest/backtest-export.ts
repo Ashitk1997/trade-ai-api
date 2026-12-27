@@ -9,12 +9,18 @@ import type { BacktestTrade } from './report';
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
-/** The settings that differ from the strategy's own rules, in words; '' when none does. The first two are of older backtests. */
+/** The settings that differ from the strategy's own rules, in words (the max SL always, when it was saved); '' when there are none. The first two are of older backtests. */
 export const changedOptions = (item: StrategyOptions & { rangeFilter?: boolean; strictLagging?: boolean }) => [
   item.rangeFilter === false ? 'consolidation filter off' : '',
   item.strictLagging === false ? 'strict Chikou off' : '',
   item.tradeSide && item.tradeSide !== 'BOTH' ? `${item.tradeSide} only` : '',
+  item.maxStopPercent === undefined ? '' : item.maxStopPercent ? `max SL ${item.maxStopPercent}% of the index` : 'no max SL',
   item.maxTradesPerDay ? `at most ${item.maxTradesPerDay} trades a day` : '',
+  item.enablePullback === false ? 'Pullback off' : '',
+  item.enableBreakaway === false ? 'Breakaway off' : '',
+  item.enableIfvg === false ? 'IFVG off' : '',
+  item.stopPoints ? `SL ${item.stopPoints} pts` : '',
+  item.targetR ? `target 1:${item.targetR}` : '',
 ].filter(Boolean).join(', ');
 export const itemTitle = (item: BacktestItem) =>
   `${findStrategy(item.strategyId)?.name ?? item.strategyId} · ${item.underlying} ${item.timeframe}m${item.trailDistanceR === undefined ? '' : ' · trail'}`;

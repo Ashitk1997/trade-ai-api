@@ -4,6 +4,7 @@ import {
 import { lotsOfPart, partsOf, readCandle } from '../engine/part-exits';
 import { isEntryAllowed, istClock, SESSION_OPEN } from '../market/session';
 import { Bar, Setup, Strategy, StrategyParams } from '../strategy/strategy.types';
+import { withLevels } from '../strategy/target';
 
 /** Where the index was: at the opening price of a one-minute candle, or at a level inside it. */
 export interface Fill {
@@ -67,8 +68,9 @@ export function runDay(
     if (seconds < SESSION_OPEN || (seconds - SESSION_OPEN) % size !== 0 || !isEntryAllowed(knownAt)) continue;
     if (strategy.flips ? knownAt < freeFrom : knownAt <= freeFrom) continue;
     while (candles[start].time < dayStart - lookbackDays * 86_400) start += 1;
-    const setup = strategy.evaluate(candles.slice(start, i + 1), params, freeFrom);
-    if (!setup) continue;
+    const found = strategy.evaluate(candles.slice(start, i + 1), { ...params, timeframe }, freeFrom);
+    if (!found) continue;
+    const setup = withLevels(found, params);
     const result = strategy.partExits
       ? followParts(strategy.partExits, setup, i, candles, size, minutes, lots) : followSetup(setup, knownAt, minutes, trail);
     out.push({ setup, result });
@@ -98,6 +100,7 @@ const asTrade = (setup: Setup, tradingDay: string, trail: Trail = {}) => ({
   entryType: setup.entryType ?? ('STOP' as const),
   spotEntry: setup.entry,
   spotStop: setup.stopLoss,
+  spotCancel: setup.cancelAt,
   spotTarget1: setup.target1,
   spotTarget: setup.target,
   target1Done: false,
@@ -174,7 +177,8 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
 
 /**
  * Follows a setup whose strategy has its own exits. It is bought at the first minute after the setup candle `from`.
- * A part is sold at the first minute after the candle that says so; the stop and 15:15 sell everything left.
+ * A part is sold at the first minute after the candle that says so; the stop, the user's target and 15:15 sell
+ * everything left. When one minute touches both the stop and the target, the stop counts.
  */
 function followParts(
   partExits: NonNullable<Strategy['partExits']>, setup: Setup, from: number, candles: Bar[], size: number, minutes: Bar[],
@@ -196,6 +200,8 @@ function followParts(
     if (!entry) {
       if (decideWaiting(trade, bar.open, bar.time) !== 'ENTER') return null;
       entry = open;
+      // Bought beyond the target already: sold at once, as the live engine does.
+      if (decideExit(trade, bar.open, bar.time) === 'TARGET') return finish(open, 'TARGET');
     } else {
       const reason = decideExit(trade, bar.open, bar.time);
       if (reason) return finish(open, reason);
@@ -208,6 +214,8 @@ function followParts(
     }
     const worst = setup.side === 'BUY' ? bar.low : bar.high;
     if (decideExit(trade, worst, bar.time) === 'STOP_LOSS') return finish({ bar, spot: currentStop(trade), atOpen: false }, 'STOP_LOSS');
+    const best = setup.side === 'BUY' ? bar.high : bar.low;
+    if (decideExit(trade, best, bar.time) === 'TARGET') return finish({ bar, spot: setup.target!, atOpen: false }, 'TARGET');
   }
   return entry ? 'NO_DATA' : null;
 }

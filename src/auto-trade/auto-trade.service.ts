@@ -38,6 +38,7 @@ import { isFxSpotSessionOpen, istCalendarDate } from '../strategies/strategy-ist
 import { ICHIMOKU_ID } from '../strategies/ichimoku-cloud.strategy';
 import { isPdFvgStrategyId, isStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, utcDayKey } from '../strategies/strategy.types';
 import { PD_MID_SWEEP_ID } from '../strategies/pd-mid-sweep.strategy';
+import { FVG_IFVG_ID } from '../strategies/fvg/fvg-ifvg.strategy';
 import { runIchimokuCycle, type IchimokuState } from './ichimoku-auto-trade';
 import { AutoTradeBrokerSyncService } from './auto-trade-broker-sync.service';
 import { BillingService } from '../billing/billing.service';
@@ -460,8 +461,8 @@ export class AutoTradeService {
     }
 
     const params = mergeStrategyParams(tradeStrategyId, {
-      // Quick start/stop and older apps send no parameters: the user's Ichimoku settings must not go back to the defaults.
-      ...(input.params ?? (tradeStrategyId === ICHIMOKU_ID && previous?.strategyId === ICHIMOKU_ID ? previous.strategyParams : {})),
+      // Quick start/stop and older apps send no parameters: the user's Ichimoku and FVG settings must not go back to the defaults.
+      ...(input.params ?? ((tradeStrategyId === ICHIMOKU_ID || tradeStrategyId === FVG_IFVG_ID) && previous?.strategyId === tradeStrategyId ? previous.strategyParams : {})),
       ...(input.movePercent !== undefined ? { movePercent: input.movePercent } : {}),
       ...(input.stopLossPoints !== undefined ? { stopLossPoints: input.stopLossPoints } : {}),
       ...(input.takeProfitPoints !== undefined ? { takeProfitPoints: input.takeProfitPoints } : {}),
@@ -1794,7 +1795,8 @@ export class AutoTradeService {
           if (session.strategyId === PD_MID_SWEEP_ID) {
             await this.pdMidSweepTarget1(session, account, position, markPrice);
           }
-          if (!capitalGrowthActive(session)) {
+          // FVG + IFVG ends only at its SL or TP2, like its backtest: the SL is never moved.
+          if (!capitalGrowthActive(session) && session.strategyId !== FVG_IFVG_ID) {
             await this.applyTargetTrailing(session, account, position, markPrice, risk);
           }
         }
@@ -2087,6 +2089,12 @@ export class AutoTradeService {
         return;
       }
 
+      // Its signal stays on for the whole next candle: one setup is never entered twice, also after a quick exit.
+      if (session.strategyId === FVG_IFVG_ID && evaluation.alertKey && session.lastSetupKey === evaluation.alertKey) {
+        await this.saveSession(session);
+        return;
+      }
+
       const entryCooldownMs = resolveEntryCooldownMs(session);
       const lastEntryMs = (session.lastEntryAt ?? session.lastTradeAt)?.getTime();
       if (
@@ -2146,6 +2154,7 @@ export class AutoTradeService {
         || session.strategyId === 'BREAKOUT_RETEST_FIB'
         || isPdFvgStrategyId(session.strategyId)
         || session.strategyId === PD_MID_SWEEP_ID
+        || session.strategyId === FVG_IFVG_ID
         || isGoldScalpStrategyId(session.strategyId)
         || isXauusdMrpcStrategyId(session.strategyId)
         || session.strategyId === 'RANGE_TRADING'
@@ -2342,6 +2351,7 @@ export class AutoTradeService {
           signalAlertKey: evaluation.alertKey,
         });
       }
+      if (order.ok && session.strategyId === FVG_IFVG_ID) session.lastSetupKey = evaluation.alertKey;
       if (order.ok && session.strategyId === 'RANGE_TRADING') {
         const liveMode = account.liveTradingEnabled === true && account.tradingMode === 'LIVE';
         const alertKey = evaluation.alertKey;

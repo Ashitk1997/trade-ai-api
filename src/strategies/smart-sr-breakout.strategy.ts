@@ -329,16 +329,18 @@ export function simulateSmartSrLadder(
   };
 }
 
+/** `chart`: candles of a timeframe that is not in `mtf` (backtest). */
 export function scanSmartSrBreakoutSetups(
   mtf: MtfTrendBarSet,
   paramsInput: StrategyParams | Record<string, number>,
   symbol: string,
   chartTimeframe = 15,
   rangeFromSec?: number,
+  chart?: { bars: PriceBar[]; periodSec: number },
 ): SmartSrSetup[] {
   const cfg = resolveSmartSrBreakoutParams(paramsInput);
-  const chartBars = chartBarsForSmartSr(mtf, chartTimeframe);
-  const chartPeriod = chartPeriodSec(chartTimeframe);
+  const chartBars = chart?.bars ?? chartBarsForSmartSr(mtf, chartTimeframe);
+  const chartPeriod = chart?.periodSec ?? chartPeriodSec(chartTimeframe);
   if (chartBars.length < cfg.emaSlowLen + cfg.pivotLen * 2 + 10) return [];
 
   const aligned = buildAlignment(chartBars, mtf, cfg, chartPeriod);

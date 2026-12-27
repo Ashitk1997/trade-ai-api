@@ -12,6 +12,7 @@ import { INDIA_CONNECTION } from '../india-database.module';
 import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../market/session';
 import { findStrategy } from '../strategy/strategy.registry';
 import { Bar, optionsOf, StrategyContext, Timeframe } from '../strategy/strategy.types';
+import { withLevels } from '../strategy/target';
 import { tokenExpiry } from './accounts.service';
 import { heldByOrders, LiveContext, LiveOrdersService } from './live-orders.service';
 import { lotsOfPart, readPartExits } from './part-exits';
@@ -480,6 +481,7 @@ export class EngineService {
         return;
       }
     }
+    if (setup) setup = withLevels(setup, row);
     if (setup && reverse?.active) await this.reverseTrade(reverse.active);
     if (setup) {
       // Upsert on (deployment, candle): a restart in the middle cannot create the setup twice.
@@ -497,6 +499,7 @@ export class EngineService {
           entryType: setup.entryType ?? 'STOP',
           spotEntry: setup.entry,
           spotStop: setup.stopLoss,
+          ...(setup.cancelAt === undefined ? {} : { spotCancel: setup.cancelAt }),
           ...(setup.target1 === undefined ? {} : { spotTarget1: setup.target1 }),
           ...(setup.target === undefined ? {} : { spotTarget: setup.target }),
           ...(row.trailDistanceR === undefined ? {} : {

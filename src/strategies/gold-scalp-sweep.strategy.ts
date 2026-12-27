@@ -6,6 +6,7 @@ import {
   GoldScalpBarSet,
   GoldScalpSetup,
   isGoldScalpEntryH4Active,
+  type ScalpFrames,
 } from './gold-scalping.strategy';
 import { LiveSignalEvaluation, PriceBar, StrategyParams } from './strategy.types';
 
@@ -67,6 +68,7 @@ export function scanGoldScalpSweepSetups(
   h1: PriceBar[],
   params: StrategyParams | Record<string, number>,
   symbol: string,
+  frames?: ScalpFrames,
 ): GoldScalpSetup[] {
   const { sweepLookback, minSweepPoints } = resolveGoldScalpSweepParams(params);
   const setups: GoldScalpSetup[] = [];
@@ -86,7 +88,7 @@ export function scanGoldScalpSweepSetups(
       side === 'BUY'
         ? `H4 swept low ${refLow.toFixed(2)} + reclaim`
         : `H4 swept high ${refHigh.toFixed(2)} + reclaim`;
-    const setup = assembleGoldScalpSetup(symbol, side, signal, entryBar, h1, params, tag);
+    const setup = assembleGoldScalpSetup(symbol, side, signal, entryBar, h1, params, tag, frames);
     if (setup) setups.push(setup);
   }
   return setups;

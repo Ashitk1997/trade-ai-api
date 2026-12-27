@@ -42,6 +42,7 @@ export const FUSION_AI: Strategy = {
   defaultSlBuffer: 0,
   noSlBuffer: true,
   reverses: true,
+  fixedTarget: true,
   entryUntil: FUSION_ENTRY_UNTIL,
   feature: 'india_fusion',
   evaluate(closedBars: Bar[], params: StrategyParams, _freeFrom?: number, context?: StrategyContext): Setup | null {

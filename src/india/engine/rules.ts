@@ -3,7 +3,7 @@ import { ExitReason, Trade } from './schemas';
 
 type Levels = Pick<
   Trade, 'side' | 'entryType' | 'spotEntry' | 'spotStop' | 'spotTarget1' | 'spotTarget' | 'target1Done' | 'tradingDay'
-  | 'trailStartR' | 'trailDistanceR' | 'trailRemoveTarget' | 'trailStop'
+  | 'spotCancel' | 'trailStartR' | 'trailDistanceR' | 'trailRemoveTarget' | 'trailStop'
 >;
 type StopLevels = Pick<Levels, 'side' | 'spotEntry' | 'spotStop' | 'target1Done' | 'trailStop'>;
 
@@ -75,11 +75,15 @@ export function decideWaiting(trade: Levels, spot: number | undefined, now: numb
   const clock = istClock(now);
   if (trade.tradingDay !== clock.day || clock.seconds >= SQUARE_OFF) return 'SESSION_END';
   if (spot === undefined) return 'WAIT';
-  if (stopped(trade, spot)) return 'INVALIDATED';
+  // The strategy's own SL cancels, also when the user chose another SL.
+  const cancelAt = trade.spotCancel ?? currentStop(trade);
+  if (trade.side === 'BUY' ? spot <= cancelAt : spot >= cancelAt) return 'INVALIDATED';
   // A limit order keeps waiting when the index runs away from it; a market order is bought at once.
   if (trade.entryType !== 'LIMIT' && trade.entryType !== 'MARKET' && reached(trade.side, spot, trade.spotTarget)) return 'MISSED';
   if (chasing(trade, spot)) return 'WAIT';
-  return entryReached(trade, spot) ? 'ENTER' : 'WAIT';
+  if (!entryReached(trade, spot)) return 'WAIT';
+  // Jumped over the entry and beyond the chosen SL: buying now would only be sold at once.
+  return stopped(trade, spot) ? 'INVALIDATED' : 'ENTER';
 }
 
 /** Why an open option must be sold now, or null to hold. Stop and target are index levels. */

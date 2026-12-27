@@ -75,9 +75,16 @@ function candleMid(bar: PriceBar): number {
   return (bar.high + bar.low) / 2;
 }
 
-function h1BarsInsideH4(signal: PriceBar, h1: PriceBar[]): PriceBar[] {
+/** Candle lengths of the signal frame and of the smaller frame its SL is read from. */
+export interface ScalpFrames {
+  signalSec: number;
+  stopSec: number;
+}
+const H4_FRAMES: ScalpFrames = { signalSec: SMC_PERIOD_SEC.H4, stopSec: SMC_PERIOD_SEC.H1 };
+
+function h1BarsInsideH4(signal: PriceBar, h1: PriceBar[], signalSec: number): PriceBar[] {
   const start = signal.time;
-  const end = start + SMC_PERIOD_SEC.H4;
+  const end = start + signalSec;
   return h1.filter((bar) => bar.time >= start && bar.time < end);
 }
 
@@ -137,10 +144,11 @@ export function assembleGoldScalpSetup(
   h1: PriceBar[],
   params: StrategyParams | Record<string, number>,
   reason: string,
+  frames: ScalpFrames = H4_FRAMES,
 ): GoldScalpSetup | null {
   const { slBufferPoints, maxStopLossPoints } = resolveGoldScalpParams(params);
-  const h1Inside = h1BarsInsideH4(signal, h1);
-  const slBar = h1Inside.at(-1) ?? latestH1AtOrBefore(signal.time + SMC_PERIOD_SEC.H4 - SMC_PERIOD_SEC.H1, h1);
+  const h1Inside = h1BarsInsideH4(signal, h1, frames.signalSec);
+  const slBar = h1Inside.at(-1) ?? latestH1AtOrBefore(signal.time + frames.signalSec - frames.stopSec, h1);
   if (!slBar) return null;
 
   const entry = roundPx(symbol, entryBar.open);
@@ -172,12 +180,13 @@ export function assembleGoldScalpSetup(
   };
 }
 
-/** Same function backtest report uses (scan on H4+H1, entry = next H4 open). */
+/** Same function backtest report uses (scan on H4+H1, entry = next H4 open). A backtest may put other candles in both, with their `frames`. */
 export function scanGoldScalpingSetups(
   h4: PriceBar[],
   h1: PriceBar[],
   params: StrategyParams | Record<string, number>,
   symbol: string,
+  frames: ScalpFrames = H4_FRAMES,
 ): GoldScalpSetup[] {
   const setups: GoldScalpSetup[] = [];
   const cfg = resolveGoldScalpParams(params);
@@ -205,6 +214,7 @@ export function scanGoldScalpingSetups(
       h1,
       params,
       `${consecutive}${color} close`,
+      frames,
     );
     if (setup) setups.push(setup);
   }

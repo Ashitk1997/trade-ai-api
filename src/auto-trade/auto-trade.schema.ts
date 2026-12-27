@@ -184,6 +184,10 @@ export class AutoTradeSession {
   @Prop({ type: SchemaTypes.Mixed })
   pyramidSetup?: PyramidSetup;
 
+  /** FVG + IFVG: the last setup entered (LiveSignalEvaluation.alertKey). */
+  @Prop()
+  lastSetupKey?: string;
+
   @Prop({ type: SchemaTypes.Mixed, default: [] })
   managedTradePlans!: ManagedTradePlan[];
 
