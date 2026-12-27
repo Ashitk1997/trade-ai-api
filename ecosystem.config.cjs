@@ -21,6 +21,8 @@ module.exports = {
       max_memory_restart: '800M',
       min_uptime: '10s',
       max_restarts: 15,
+      out_file: "/dev/null",
+      error_file: "/home/ubuntu/.pm2/logs/trade-ai-api-error.log",
       ...(envFile ? { env_file: envFile } : {}),
       env: {
         NODE_ENV: 'production',
@@ -38,6 +40,8 @@ module.exports = {
       max_memory_restart: '500M',
       min_uptime: '10s',
       max_restarts: 15,
+      out_file: "/dev/null",
+      error_file: "/home/ubuntu/.pm2/logs/trade-ai-india-worker-error.log",
       ...(envFile ? { env_file: envFile } : {}),
       env: {
         NODE_ENV: 'production',
