@@ -2,9 +2,9 @@ import { optionCharges } from '../backtest/charges';
 import { impliedVolatility, optionPremium } from '../backtest/premium';
 import { OptionType, Underlying } from '../broker/broker.types';
 import { findStrategy } from '../strategy/strategy.registry';
-import { heldByOrders } from './live-orders.service';
+import { ENTRY_TRIES, heldByOrders } from './live-orders.service';
 import { currentStop } from './rules';
-import { PartSale, Trade } from './schemas';
+import { LiveOrder, PartSale, Trade } from './schemas';
 
 type TradeRow = Trade & { _id: unknown; updatedAt?: Date; createdAt?: Date };
 
@@ -127,6 +127,26 @@ function waitingPremiums(trade: Trade, premium?: number): PremiumLevels {
   return { premiumStop: at(trade.spotStop), ...(trade.spotTarget === undefined ? {} : { premiumTarget: at(trade.spotTarget) }) };
 }
 
+const ORDER_ROLE: Record<LiveOrder['role'], string> = { ENTRY: 'Buy', STOP: 'Stop loss', T1: 'Part sale', EXIT: 'Sell' };
+const ORDER_STATUS: Record<LiveOrder['status'], string> = {
+  SENDING: 'sent, no answer yet', OPEN: 'pending', PARTIAL: 'partly filled', FILLED: 'filled', CANCELLED: 'cancelled', REJECTED: 'refused',
+  LOST: 'did not reach the broker',
+};
+
+/** Live trades: where the last order stands, with the broker's order number to find it there. Undefined on paper. */
+export function orderText(trade: Pick<Trade, 'mode' | 'status' | 'liveStep' | 'orders'>, broker: string): string | undefined {
+  if (trade.mode !== 'LIVE') return undefined;
+  const orders = trade.orders ?? [];
+  const order = orders.at(-1);
+  if (trade.status === 'WAITING' && !trade.liveStep) {
+    return order ? `Waiting in the app. ${orders.length} of ${ENTRY_TRIES} orders sent, none open at ${broker}.`
+      : `Waiting in the app, not sent to ${broker} yet. The order goes out when the index reaches the entry.`;
+  }
+  if (!order) return undefined;
+  const tries = order.role === 'ENTRY' && orders.length > 1 ? `, order ${orders.length} of ${ENTRY_TRIES}` : '';
+  return `${ORDER_ROLE[order.role]} at ${broker}${tries}: ${ORDER_STATUS[order.status]}, ₹${order.trigger ?? order.price}${order.orderId ? `, no. ${order.orderId}` : ''}`;
+}
+
 /** One open trade for the Positions page. */
 export function positionView(trade: TradeRow) {
   const now = openTradePnl(trade);
@@ -217,6 +237,7 @@ export function waitingView(trade: TradeRow, premium?: number, lotSize?: number)
     spotStop: trade.spotStop,
     spotTarget: trade.spotTarget,
     lots: trade.lots,
+    liveError: trade.liveError || undefined,
     premium,
     ...waitingPremiums(trade, premium),
     capital: premium !== undefined && lotSize ? round2(premium * lotSize * trade.lots) : undefined,

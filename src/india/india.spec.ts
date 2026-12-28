@@ -808,7 +808,95 @@ describe('India paper trading', () => {
       expect(book.positions['102']).toBe(0);
     });
 
-    it('cancels an entry that is not filled within 15 seconds', async () => {
+    it('sends an unfilled entry again at the new price, three times at most, never two at once', async () => {
+      const active = async () => (await call('GET', '/india/overview')).body.active[0];
+      book.autoFill = false;
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      expect((await active()).orderText).toMatch(/not sent to Dhan yet/);
+      dhan.prices.IDX_I[13] = 25031;
+      await run(ist('10:32:00'));
+      await run(ist('10:32:01'));
+      expect((await active()).orderText).toBe('Buy at Dhan: pending, ₹102, no. 5000');
+      await passes('10:32:16', 2); // cancelled at the broker, back to waiting
+      expect(await only()).toMatchObject({ status: 'WAITING', liveError: expect.stringMatching(/Order 1 of 3 was not filled at ₹102/) });
+      expect((await only()).liveStep).toBeUndefined();
+      expect((await only()).optionId).toBeUndefined();
+      expect(book.orders.map((order) => order.orderStatus)).toEqual(['CANCELLED']);
+
+      dhan.prices.IDX_I[13] = 25020; // back below the entry: nothing is sent
+      await run(ist('10:32:18'));
+      expect(book.orders).toHaveLength(1);
+      dhan.prices.IDX_I[13] = 25031;
+      dhan.prices.NSE_FNO[102] = 110;
+      await run(ist('10:32:19'));
+      expect(book.orders[1]).toMatchObject({ orderStatus: 'PENDING', price: 112.2 });
+      await passes('10:32:35', 3);
+      expect(book.orders.map((order) => order.orderStatus)).toEqual(['CANCELLED', 'CANCELLED', 'PENDING']);
+      book.fill(book.orders[2], 111);
+      await run(ist('10:32:39'));
+      expect(await only()).toMatchObject({ status: 'OPEN', liveStep: 'HOLDING', entryPrice: 111, quantity: 130, liveError: '' });
+      expect(book.orders.filter((order) => order.transactionType === 'BUY')).toHaveLength(3);
+    });
+
+    it('ends the setup when it is no longer valid after an unfilled order, or the order was cancelled in the broker app', async () => {
+      book.autoFill = false;
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await run(ist('10:32:00'));
+      await passes('10:32:16', 2);
+      dhan.prices.IDX_I[13] = 24900; // beyond the SL
+      await run(ist('10:32:19'));
+      expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'NOT_FILLED', liveError: expect.stringMatching(/1 order was sent/) });
+
+      await trades.deleteMany({});
+      await deployments.updateOne({}, { $set: { lastBarTime: ist('10:00:00') } });
+      dhan.prices.IDX_I[13] = 25000;
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await run(ist('10:32:00'));
+      book.orders[1].orderStatus = 'CANCELLED';
+      await passes('10:32:02', 3);
+      expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'NOT_FILLED' });
+      expect(book.orders).toHaveLength(2);
+    });
+
+    it('sends the order again when it never reached the broker', async () => {
+      Object.assign(book, { refuse: 'gateway timeout', refuseCode: '', refuseStatus: 504 });
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await run(ist('10:32:00'));
+      await run(ist('10:32:10'));
+      expect((await only()).liveStep).toBe('ENTERING'); // it may still be on its way
+      book.refuse = '';
+      await passes('10:32:31', 4);
+      expect(await only()).toMatchObject({ status: 'OPEN', entryPrice: 100 });
+      expect(book.of('LIMIT')).toHaveLength(1);
+    });
+
+    it('notifies when a live order was not placed or filled, but not when the user stopped it', async () => {
+      const logs = app.get<Connection>(getConnectionToken()).collection('push_notification_logs');
+      await logs.deleteMany({});
+      book.refuse = 'Insufficient funds';
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await passes('10:32:00', 2);
+      const titles = async () => {
+        await app.get(TradeAlertService).check(Date.now());
+        await app.get(TradeAlertService).check(Date.now());
+        await new Promise((done) => setTimeout(done, 300));
+        return (await logs.find().toArray()).map((row) => row.title as string);
+      };
+      await trades.updateOne({}, { $set: { exitRequested: true } });
+      expect(await titles()).toEqual([]);
+      await trades.updateOne({}, { $set: { exitRequested: false } });
+      expect(await titles()).toEqual(['Order refused: NIFTY CE']);
+    });
+
+    it('gives up after three unfilled orders', async () => {
       book.autoFill = false;
       expect((await goLive()).status).toBe(200);
       await run(ist('10:30:03'));
@@ -817,9 +905,9 @@ describe('India paper trading', () => {
       expect(await only()).toMatchObject({ status: 'WAITING', liveStep: 'ENTERING' });
       await run(ist('10:32:10'));
       expect(book.orders[0].orderStatus).toBe('PENDING');
-      await passes('10:32:16', 2);
-      expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'NOT_FILLED' });
-      expect(book.orders[0].orderStatus).toBe('CANCELLED');
+      for (let i = 0; i < 60; i += 1) await run(ist('10:32:16') + i);
+      expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'NOT_FILLED', liveError: expect.stringMatching(/3 orders were sent and none was filled/) });
+      expect(book.orders.map((order) => order.orderStatus)).toEqual(['CANCELLED', 'CANCELLED', 'CANCELLED']);
     });
 
     it('shows the broker\'s reason when it refuses the order', async () => {

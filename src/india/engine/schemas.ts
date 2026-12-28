@@ -104,6 +104,8 @@ export interface LiveOrder {
   sentAt: Date;
   checkedAt?: Date;
   cancelAsked?: boolean;
+  /** The broker answered with an error that would only come back (login, access, input): it is not sent again. */
+  noRetry?: boolean;
 }
 
 /**

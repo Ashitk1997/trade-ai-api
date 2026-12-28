@@ -17,6 +17,10 @@ const EXIT_TITLE: Record<string, string> = {
   TARGET: 'Target hit', CONVERSION: 'Closed at the conversion line', BASE: 'Closed at the base line', CLOUD: 'Cloud exit', STOP_LOSS: 'Stop loss hit', BREAKEVEN: 'Breakeven hit', TRAILING_STOP: 'Trailing SL hit', SQUARE_OFF: 'Closed at 3:15', MANUAL: 'Closed by you',
   LATE_SQUARE_OFF: 'Closed late', EXPIRED_NO_PRICE: 'Expired without a price',
 };
+/** A live setup that was to be bought and was not. */
+const NOT_BOUGHT: Record<string, string> = {
+  ORDER_REJECTED: 'Order refused', NOT_FILLED: 'Order not filled', LIVE_BLOCKED: 'Order not sent',
+};
 const rupees = (value: number) => `${value < 0 ? '-' : '+'}₹${Math.abs(value).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
 /**
@@ -48,10 +52,17 @@ export class TradeAlertService implements OnApplicationBootstrap, OnApplicationS
     const since = new Date(now - RECENT_MS);
     for (const [key, at] of this.sent) if (at < since.getTime()) this.sent.delete(key);
     const rows = await this.trades
-      .find({ $or: [{ entryAt: { $gt: since } }, { target1At: { $gt: since } }, { 'partSales.at': { $gt: since } }, { exitAt: { $gt: since } }] })
-      .lean().exec();
+      .find({ $or: [{ entryAt: { $gt: since } }, { target1At: { $gt: since } }, { 'partSales.at': { $gt: since } }, { exitAt: { $gt: since } },
+        { mode: 'LIVE', status: 'CANCELLED', exitReason: { $in: Object.keys(NOT_BOUGHT) }, exitRequested: { $ne: true }, updatedAt: { $gt: since } }] })
+      .lean<Array<Trade & { _id: unknown; updatedAt: Date }>>().exec();
     for (const trade of rows) {
       const id = String(trade._id);
+      if (trade.status === 'CANCELLED') {
+        this.send(trade, `${id}:refused`, trade.updatedAt, 'error',
+          `${NOT_BOUGHT[trade.exitReason ?? '']}: ${trade.underlying} ${trade.side === 'BUY' ? 'CE' : 'PE'}`,
+          `${findStrategy(trade.strategyId)?.name ?? trade.strategyId}, live, nothing was bought. ${trade.liveError ?? ''}`.trim());
+        continue;
+      }
       const label = trade.mode === 'LIVE' ? 'Live trade' : 'Paper trade';
       const premiums = premiumLevels(trade, now);
       const about = (premium?: number) => (premium === undefined ? '' : ` (≈ ₹${premium})`);

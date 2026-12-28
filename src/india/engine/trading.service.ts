@@ -14,7 +14,7 @@ import { optionsOf, TIMEFRAMES } from '../strategy/strategy.types';
 import { AccountsService } from './accounts.service';
 import { CreateDeploymentDto, PositionHistoryDto, UpdateDeploymentDto } from './dto';
 import { buildPositionReport, historyInsights, type HistoryRow, type PositionReport } from './position-report';
-import { closedView, positionSide, premiumLevels, positionView, waitingView } from './positions';
+import { closedView, orderText, positionSide, premiumLevels, positionView, waitingView } from './positions';
 import { Deployment, Trade } from './schemas';
 
 /** History goes back a year; a page holds 50 trades. */
@@ -87,7 +87,7 @@ export class TradingService {
         ownerId, mode: 'LIVE', status: 'CANCELLED', exitReason: { $in: REFUSED_REASONS },
         tradingDay: { $gte: shiftDay(istClock(Date.now() / 1000).day, -REFUSED_DAYS) },
       }, {
-        strategyId: 1, underlying: 1, timeframe: 1, side: 1, lots: 1, strike: 1, expiry: 1, exitReason: 1, liveError: 1, updatedAt: 1,
+        strategyId: 1, underlying: 1, timeframe: 1, side: 1, lots: 1, strike: 1, expiry: 1, exitReason: 1, liveError: 1, updatedAt: 1, mode: 1, status: 1, brokerId: 1, orders: 1,
       }).sort({ createdAt: -1 }).limit(10).lean().exec(),
     ]);
     /** Why a strategy that is switched on trades nothing at all, or undefined. */
@@ -141,10 +141,10 @@ export class TradingService {
         lastError: notTrading(row) ?? row.lastError,
         stats: stats.find((s) => s._id === String(row._id)) ?? { trades: 0, wins: 0, pnl: 0 },
       })),
-      active: active.map((trade) => ({ ...trade, ...premiumLevels(trade) })),
+      active: active.map((trade) => ({ ...trade, ...premiumLevels(trade), orderText: this.orderText(trade) })),
       history,
       /** Live setups of the last week that were not bought, with the broker's reason. */
-      refused,
+      refused: refused.map(({ orders, ...trade }) => ({ ...trade, orderText: this.orderText({ ...trade, orders }) })),
       totals: stats.reduce(
         (sum, s) => ({ trades: sum.trades + s.trades, wins: sum.wins + s.wins, pnl: sum.pnl + s.pnl }),
         { trades: 0, wins: 0, pnl: 0 },
@@ -254,15 +254,17 @@ export class TradingService {
         .find({ ownerId, status: 'CLOSED', tradingDay: today, entryPrice: { $gt: 0 }, quantity: { $gt: 0 } })
         .sort({ exitAt: -1 }).lean().exec(),
     ]);
-    const open = rows.filter((trade) => trade.status === 'OPEN').map(positionView);
+    const open = rows.filter((trade) => trade.status === 'OPEN')
+      .map((trade) => ({ ...positionView(trade), orderText: this.orderText(trade) }));
     const closed = closedRows.map(closedView);
     const waitingRows = rows.filter((trade) => trade.status === 'WAITING');
     const premiums = await this.setupPremiums(waitingRows);
-    const waiting = await Promise.all(waitingRows.map(async (trade) => waitingView(
-      trade,
-      premiums.get(setupKey(trade)),
-      await this.lotSize(trade.underlying as Underlying, trade.spotEntry, today),
-    )));
+    const waiting = await Promise.all(waitingRows.map(async (trade) => ({
+      ...waitingView(
+        trade, premiums.get(setupKey(trade)), await this.lotSize(trade.underlying as Underlying, trade.spotEntry, today),
+      ),
+      orderText: this.orderText(trade),
+    })));
 
     const round = (value: number) => Math.round(value * 100) / 100;
     const add = <T,>(list: T[], pick: (row: T) => number | undefined) => round(list.reduce((total, row) => total + (pick(row) ?? 0), 0));
@@ -342,6 +344,10 @@ export class TradingService {
         strategyName: query.strategyId ? findStrategy(query.strategyId)?.name ?? query.strategyId : undefined,
       },
     });
+  }
+
+  private orderText(trade: Pick<Trade, 'mode' | 'status' | 'liveStep' | 'orders' | 'brokerId'>) {
+    return trade.mode === 'LIVE' ? orderText(trade, this.brokers.get(trade.brokerId).name) : undefined;
   }
 
   private strategyOptions(ids: string[]) {

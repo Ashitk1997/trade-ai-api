@@ -14,6 +14,11 @@ import {
 
 /** Seconds an entry order may wait for a fill before it is cancelled. */
 const ENTRY_WAIT_S = 15;
+/**
+ * Buy orders sent for one setup: one that is not filled, or never reached the broker, is followed by another at the
+ * new price while the setup is still valid. Never while an earlier one could still fill.
+ */
+export const ENTRY_TRIES = 3;
 /** Seconds an exit order may wait before it is cancelled and sent again at the new price. */
 const EXIT_WAIT_S = 8;
 /** How often the broker stop is checked while the option is held. */
@@ -32,6 +37,8 @@ export const TICK = 0.05;
 const FINAL: ReadonlySet<LiveOrderStatus> = new Set(['FILLED', 'CANCELLED', 'REJECTED', 'LOST']);
 const SELLS: ReadonlySet<LiveOrderRole> = new Set(['STOP', 'T1', 'EXIT']);
 const round2 = (value: number) => Math.round(value * 100) / 100;
+/** An answer that says no: only a timeout or "too many requests" is worth another try. */
+const saysNo = (message: string) => /HTTP 4(?!08|29)\d\d/.test(message);
 /** One letter per role in the order tag. */
 const TAG_LETTER: Record<LiveOrderRole, string> = { ENTRY: 'B', STOP: 'S', T1: 'H', EXIT: 'X' };
 
@@ -129,8 +136,12 @@ export class LiveOrdersService {
 
   private async waiting(trade: TradeDocument, spot: number | undefined, ctx: LiveContext) {
     const decision = ctx.planAllowed === false ? 'PLAN_ENDED'
-      : ctx.enabled.has(trade.deploymentId) ? decideWaiting(trade, spot, ctx.now) : 'STOPPED';
+      : ctx.enabled.has(trade.deploymentId) ? decideWaiting(this.levels(trade), spot, ctx.now) : 'STOPPED';
     if (decision === 'WAIT' || (decision === 'ENTER' && !ctx.planAllowed)) return;
+    const tries = ofRole(trade, 'ENTRY').length;
+    if (tries && decision !== 'ENTER' && decision !== 'PLAN_ENDED' && decision !== 'STOPPED') {
+      return this.cancelSetup(trade, 'NOT_FILLED', `Not bought: ${tries} ${tries === 1 ? 'order was' : 'orders were'} sent without a fill, then the setup was no longer valid.`);
+    }
     if (decision !== 'ENTER') return this.cancelSetup(trade, decision);
     const problem = this.blocked(trade, ctx);
     if (problem) return this.cancelSetup(trade, 'LIVE_BLOCKED', problem);
@@ -158,11 +169,43 @@ export class LiveOrdersService {
     // Filled, or cancelled after part of it was bought: the part bought is held.
     if (order.filled > 0 && FINAL.has(order.status)) return this.hold(trade, order, ctx);
     if (FINAL.has(order.status)) {
+      if (await this.tryAgain(trade, order)) return;
+      const tries = ofRole(trade, 'ENTRY').length;
+      if (tries >= ENTRY_TRIES && order.status === 'CANCELLED') {
+        return this.cancelSetup(trade, 'NOT_FILLED', `Not bought: ${tries} orders were sent and none was filled, the price moved away.`);
+      }
       const reason = order.status === 'CANCELLED' ? 'NOT_FILLED' : 'ORDER_REJECTED';
       return this.cancelSetup(trade, reason, order.message || (order.status === 'LOST' ? 'The broker did not receive the order.' : undefined));
     }
     const late = this.age(order.sentAt, ctx) > ENTRY_WAIT_S || trade.exitRequested;
     if (late && order.orderId && !order.cancelAsked) await this.askCancel(trade, order, ctx);
+  }
+
+  /** A setup bought at once (MARKET) is, for another try, treated like a breakout: only beyond its entry, never chased. */
+  private levels(trade: TradeDocument): Trade {
+    if (trade.entryType !== 'MARKET' || !ofRole(trade, 'ENTRY').length) return trade;
+    return { ...trade.toObject(), entryType: 'STOP' };
+  }
+
+  /**
+   * After a buy order that ended without a fill: back to waiting, so the same rules as before decide whether it is still
+   * bought. Not when the broker refused it, when it was cancelled in the broker's own app, or when the user stopped it.
+   */
+  private async tryAgain(trade: TradeDocument, order: LiveOrder): Promise<boolean> {
+    const tries = ofRole(trade, 'ENTRY').length;
+    const unfilled = order.status === 'CANCELLED' && order.cancelAsked;
+    const unsent = order.status === 'LOST' && !order.noRetry;
+    if (trade.exitRequested || tries >= ENTRY_TRIES || !(unfilled || unsent)) return false;
+    const why = unfilled ? `was not filled at ₹${order.price}` : `did not reach the broker${order.message ? ` (${order.message})` : ''}`;
+    // exitRequested may have been set since this trade was read: then nothing changes here and the next pass ends it.
+    await this.trades.updateOne({ _id: trade._id, liveStep: 'ENTERING', exitRequested: { $ne: true } }, {
+      $set: { liveError: `Order ${tries} of ${ENTRY_TRIES} ${why}. Another is sent while the setup is valid.`.slice(0, 300) },
+      $unset: {
+        liveStep: 1, optionSegment: 1, optionId: 1, optionSymbol: 1, optionType: 1, strike: 1, expiry: 1, lotSize: 1, quantity: 1,
+        spotAtEntry: 1, riskPoints: 1,
+      },
+    }).exec();
+    return true;
   }
 
   private async hold(trade: TradeDocument, entry: LiveOrder, ctx: LiveContext) {
@@ -378,7 +421,9 @@ export class LiveOrdersService {
     } catch (error) {
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
       // Kept with the order: when the broker turns out not to have it, this is the reason to show.
-      if (!(error instanceof OrderRejectedError)) await this.setOrder(trade, order.tag, { message });
+      if (!(error instanceof OrderRejectedError)) {
+        await this.setOrder(trade, order.tag, { message, ...(error instanceof BrokerAuthError || saysNo(message) ? { noRetry: true } : {}) });
+      }
       if (error instanceof BrokerAuthError) throw error;
       // Refused: certainly not placed. Otherwise unknown: it is looked up by its tag on the next pass.
       if (error instanceof OrderRejectedError) await this.setOrder(trade, order.tag, { status: 'REJECTED', message });
@@ -413,7 +458,8 @@ export class LiveOrdersService {
       await ctx.broker.cancelOrder!(ctx.credentials, order.orderId!);
     } catch (error) {
       if (error instanceof BrokerAuthError) throw error;
-      // Usually filled in the meantime; the next look at the order tells.
+      // Usually filled in the meantime; the next look at the order tells. If not, it is asked again.
+      await this.setOrder(trade, order.tag, { cancelAsked: false });
       this.logger.warn(`Cancel ${order.tag}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
