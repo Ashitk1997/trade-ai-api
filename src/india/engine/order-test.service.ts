@@ -12,11 +12,13 @@ import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { istClock, isSessionOpen } from '../market/session';
 import { TestOrderDto } from './dto';
-import { toTick } from './live-orders.service';
+import { intoRange, priceRange, toTick } from './live-orders.service';
 import { BrokerAccount } from './schemas';
 
 /** The test buy is this far below the last price, so it waits at the exchange and is not filled. */
-const BELOW_PRICE = 0.2;
+const BELOW_PRICE = 0.15;
+/** Never closer to the price than this, or it could be filled. */
+const LEAST_BELOW = 0.05;
 /** Brokers accept an order first and may refuse it a moment later (funds, limits), so it is looked at again. */
 const LOOK_AFTER_MS = 1_000;
 const LOOKS = 3;
@@ -106,24 +108,33 @@ export class OrderTestService {
     }
     pass('Option price', `${option.symbol}: ₹${last}.`);
 
-    const price = toTick(last * (1 - BELOW_PRICE), 'down');
     // Letters and digits, at most 20 characters, as for strategy orders.
-    const tag = `test${randomBytes(7).toString('hex')}`;
-    const sent = `Buy ${option.lotSize} × ${option.symbol} at ₹${price}`;
+    let tag = `test${randomBytes(7).toString('hex')}`;
+    let price = toTick(last * (1 - BELOW_PRICE), 'down');
+    const sent = () => `Buy ${option.lotSize} × ${option.symbol} at ₹${price}`;
+    const place = () => broker.placeOrder!(credentials, {
+      ref: option, side: 'BUY', quantity: option.lotSize, type: 'LIMIT', price, tag,
+    });
     let orderId: string | undefined;
     try {
-      orderId = await broker.placeOrder!(credentials, {
-        ref: option, side: 'BUY', quantity: option.lotSize, type: 'LIMIT', price, tag,
+      orderId = await place().catch((error: unknown) => {
+        // The broker names the prices it takes: once more at the lowest, if that is still well below the market.
+        const range = error instanceof OrderRejectedError ? priceRange(error.message) : undefined;
+        const lowest = intoRange(price, range);
+        if (!range || lowest === price || lowest > last * (1 - LEAST_BELOW)) throw error;
+        price = lowest;
+        tag = `test${randomBytes(7).toString('hex')}`;
+        return place();
       });
     } catch (error) {
-      if (error instanceof OrderRejectedError) return fail('Order sent', `${sent}. Refused: ${textOf(error)}`);
+      if (error instanceof OrderRejectedError) return fail('Order sent', `${sent()}. Refused: ${textOf(error)}`);
       // No clear answer: it may be at the broker all the same.
       await wait(LOOK_AFTER_MS);
       const found = await this.look(broker, credentials, { tag });
       if (found === undefined) {
-        return fail('Order sent', `${sent}. ${textOf(error)} It is not known whether the order was placed: check it in ${broker.name}.`, true);
+        return fail('Order sent', `${sent()}. ${textOf(error)} It is not known whether the order was placed: check it in ${broker.name}.`, true);
       }
-      if (found === null) return fail('Order sent', `${sent}. ${textOf(error)}`);
+      if (found === null) return fail('Order sent', `${sent()}. ${textOf(error)}`);
       orderId = found.orderId;
     }
 
@@ -132,8 +143,8 @@ export class OrderTestService {
       await wait(LOOK_AFTER_MS);
       state = await this.look(broker, credentials, { orderId, tag });
     }
-    if (state?.status === 'REJECTED') return fail('Order sent', `${sent}. Refused: ${state.message || 'the broker gave no reason'}`);
-    pass('Order sent', `${sent}. ${broker.name} accepted it, order ${orderId}.`);
+    if (state?.status === 'REJECTED') return fail('Order sent', `${sent()}. Refused: ${state.message || 'the broker gave no reason'}`);
+    pass('Order sent', `${sent()}. ${broker.name} accepted it, order ${orderId}.`);
 
     let problem = '';
     if (!state || !DONE.has(state.status)) {

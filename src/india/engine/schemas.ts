@@ -106,6 +106,8 @@ export interface LiveOrder {
   sentAt: Date;
   checkedAt?: Date;
   cancelAsked?: boolean;
+  /** The option, to use a price range the broker named only for the same one. */
+  optionId?: string;
   /** The broker answered with an error that would only come back (login, access, input): it is not sent again. */
   noRetry?: boolean;
 }

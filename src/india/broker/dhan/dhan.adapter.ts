@@ -382,7 +382,7 @@ export class DhanAdapter implements BrokerAdapter {
       : `Dhan ${path} failed (HTTP ${response.status}) ${detail}`.trim();
     const code = String(payload?.errorCode ?? '');
     // Before the login check: Dhan's answer to an order from an unknown IP address is no login problem.
-    if (lane === 'order' && response.status !== 404 && ORDER_REFUSED.has(code)) {
+    if (lane === 'order' && response.status !== 404 && (ORDER_REFUSED.has(code) || (response.status === 400 && /price out of range/i.test(detail)))) {
       throw new OrderRejectedError(/invalid ip/i.test(detail) ? `${message}. ${IP_HINT}` : message);
     }
     if (response.status === 401 || response.status === 403 || code === 'DH-901' || code === 'DH-902') {

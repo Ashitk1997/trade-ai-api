@@ -28,6 +28,8 @@ const LOST_AFTER_S = 30;
 /** Wait after a refused sell before trying again, and after a refused stop. */
 const SELL_RETRY_S = 5;
 const STOP_RETRY_S = 60;
+/** The range moves with the price: one named longer ago is not used any more. */
+const RANGE_VALID_S = 60;
 /** Limit prices: a buy up to 2% above the last price, a sell down to 3% below. They fill at once like market orders. */
 const ENTRY_SLIPPAGE = 0.02;
 const EXIT_SLIPPAGE = 0.03;
@@ -47,6 +49,20 @@ export function toTick(price: number, direction: 'up' | 'down'): number {
   const steps = price / TICK;
   const rounded = (direction === 'up' ? Math.ceil(steps - 1e-9) : Math.floor(steps + 1e-9)) * TICK;
   return Math.max(TICK, round2(rounded));
+}
+
+/** The prices the broker takes now, when it refused an order for its price ("Price Should Be In Range 25.12 - 37.68"). */
+export function priceRange(message: string | undefined): { low: number; high: number } | undefined {
+  const found = /out of range/i.test(message ?? '') ? message!.match(/range\s+(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)/i) : null;
+  const [low, high] = [Number(found?.[1]), Number(found?.[2])];
+  return low > 0 && high >= low ? { low, high } : undefined;
+}
+
+/** `price` moved into the range, on the 5-paise grid. */
+export function intoRange(price: number, range: { low: number; high: number } | undefined): number {
+  if (!range) return price;
+  if (price < range.low) return toTick(range.low, 'up');
+  return price > range.high ? toTick(range.high, 'down') : price;
 }
 
 /**
@@ -151,7 +167,10 @@ export class LiveOrdersService {
     const last = (await ctx.broker.prices(ctx.credentials, [option])).get(priceKey(option));
     if (last === undefined) return;
     const quantity = trade.lots * option.lotSize;
-    const order = this.newOrder(trade, ctx, 'ENTRY', 'BUY', quantity, toTick(last * (1 + ENTRY_SLIPPAGE), 'up'));
+    const range = this.rangeOf(lastOf(trade, 'ENTRY'), ctx, option.id);
+    const order = {
+      ...this.newOrder(trade, ctx, 'ENTRY', 'BUY', quantity, intoRange(toTick(last * (1 + ENTRY_SLIPPAGE), 'up'), range)), optionId: option.id,
+    };
     const moved = await this.trades.updateOne({ _id: trade._id, status: 'WAITING', liveStep: { $exists: false } }, {
       $set: {
         liveStep: 'ENTERING',
@@ -189,14 +208,15 @@ export class LiveOrdersService {
 
   /**
    * After a buy order that ended without a fill: back to waiting, so the same rules as before decide whether it is still
-   * bought. Not when the broker refused it, when it was cancelled in the broker's own app, or when the user stopped it.
+   * bought. Not when the broker refused it (other than for its price), when it was cancelled in the broker's own app, or when the user stopped it.
    */
   private async tryAgain(trade: TradeDocument, order: LiveOrder): Promise<boolean> {
     const tries = ofRole(trade, 'ENTRY').length;
     const unfilled = order.status === 'CANCELLED' && order.cancelAsked;
     const unsent = order.status === 'LOST' && !order.noRetry;
-    if (trade.exitRequested || tries >= ENTRY_TRIES || !(unfilled || unsent)) return false;
-    const why = unfilled ? `was not filled at ₹${order.price}` : `did not reach the broker${order.message ? ` (${order.message})` : ''}`;
+    const outOfRange = order.status !== 'CANCELLED' && priceRange(order.message) !== undefined;
+    if (trade.exitRequested || tries >= ENTRY_TRIES || !(unfilled || unsent || outOfRange)) return false;
+    const why = outOfRange ? `was refused for its price of ₹${order.price}` : unfilled ? `was not filled at ₹${order.price}` : `did not reach the broker${order.message ? ` (${order.message})` : ''}`;
     // exitRequested may have been set since this trade was read: then nothing changes here and the next pass ends it.
     await this.trades.updateOne({ _id: trade._id, liveStep: 'ENTERING', exitRequested: { $ne: true } }, {
       $set: { liveError: `Order ${tries} of ${ENTRY_TRIES} ${why}. Another is sent while the setup is valid.`.slice(0, 300) },
@@ -273,10 +293,17 @@ export class LiveOrdersService {
       await this.close(trade, 'BROKER_STOP', undefined, ctx);
       return false;
     }
-    if (last && last.status !== 'CANCELLED' && this.age(last.sentAt, ctx) < STOP_RETRY_S) return true;
     if (held <= 0) return true;
-    const { trigger, price } = brokerStop(trade.entryPrice!, trade.riskPoints ?? 0);
-    const order = this.newOrder(trade, ctx, 'STOP', 'SELL', held, price, trigger);
+    const stopAt = brokerStop(trade.entryPrice!, trade.riskPoints ?? 0);
+    const { trigger } = stopAt;
+    // Refused for its limit price: at once again with the lowest one allowed. The trigger never moves, or the broker would
+    // sell before the strategy's own SL; when even that is too low, the engine sells at the SL and this is tried again later.
+    const range = this.rangeOf(last, ctx);
+    const price = intoRange(stopAt.price, range);
+    const recent = ofRole(trade, 'STOP').filter((one) => this.age(one.sentAt, ctx) < STOP_RETRY_S).length;
+    const fits = range !== undefined && price !== last?.price && price <= trigger && recent < 3;
+    if (last && last.status !== 'CANCELLED' && !fits && this.age(last.sentAt, ctx) < STOP_RETRY_S) return true;
+    const order = this.newOrder(trade, ctx, 'STOP', 'SELL', held, price <= trigger ? price : stopAt.price, trigger);
     const saved = await this.trades.updateOne(
       { _id: trade._id, liveStep: 'HOLDING', 'orders.tag': { $ne: order.tag } }, { $push: { orders: order } },
     ).exec();
@@ -318,14 +345,15 @@ export class LiveOrdersService {
       return;
     }
     const last = lastOf(trade, role);
-    if (last && (last.status === 'REJECTED' || last.status === 'LOST') && this.age(last.sentAt, ctx) < SELL_RETRY_S) return;
+    const range = this.rangeOf(last, ctx);
+    if (last && !range && (last.status === 'REJECTED' || last.status === 'LOST') && this.age(last.sentAt, ctx) < SELL_RETRY_S) return;
     if (price === undefined) return;
     // 3. Never sell more than the broker shows held.
     const atBroker = await this.brokerHolds(trade, ctx);
     if (atBroker <= 0) {
       return this.close(trade, 'NO_POSITION', 'The broker shows no position: it was closed outside this app.', ctx);
     }
-    const order = this.newOrder(trade, ctx, role, 'SELL', Math.min(remaining, atBroker), toTick(price * (1 - EXIT_SLIPPAGE), 'down'));
+    const order = this.newOrder(trade, ctx, role, 'SELL', Math.min(remaining, atBroker), intoRange(toTick(price * (1 - EXIT_SLIPPAGE), 'down'), range));
     const saved = await this.trades.updateOne(
       { _id: trade._id, liveStep: 'EXITING', 'orders.tag': { $ne: order.tag } }, { $push: { orders: order } },
     ).exec();
@@ -418,6 +446,8 @@ export class LiveOrdersService {
         type: order.trigger === undefined ? 'LIMIT' : 'STOP_LIMIT', ...(order.trigger === undefined ? {} : { trigger: order.trigger }),
       });
       await this.setOrder(trade, order.tag, { orderId, status: 'OPEN' });
+      // The broker takes orders again: an older problem is over.
+      await this.trades.updateOne({ _id: trade._id }, { $set: { liveError: '' } }).exec();
     } catch (error) {
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
       // Kept with the order: when the broker turns out not to have it, this is the reason to show.
@@ -427,7 +457,9 @@ export class LiveOrdersService {
       if (error instanceof BrokerAuthError) throw error;
       // Refused: certainly not placed. Otherwise unknown: it is looked up by its tag on the next pass.
       if (error instanceof OrderRejectedError) await this.setOrder(trade, order.tag, { status: 'REJECTED', message });
-      await this.trades.updateOne({ _id: trade._id }, { $set: { liveError: message } }).exec();
+      const shown = order.role === 'STOP' && priceRange(message)
+        ? `${message} The app itself still sells at the SL; the stop order at the broker is tried again.` : message;
+      await this.trades.updateOne({ _id: trade._id }, { $set: { liveError: shown } }).exec();
     }
   }
 
@@ -471,6 +503,12 @@ export class LiveOrdersService {
   private setOrder(trade: TradeDocument, tag: string, fields: Partial<LiveOrder>) {
     const $set = Object.fromEntries(Object.entries(fields).map(([key, value]) => [`orders.$[o].${key}`, value]));
     return this.trades.updateOne({ _id: trade._id }, { $set }, { arrayFilters: [{ 'o.tag': tag }] }).exec();
+  }
+
+  /** The price range the broker named when it refused this order a moment ago. */
+  private rangeOf(order: LiveOrder | undefined, ctx: LiveContext, optionId?: string) {
+    if (!order || this.age(order.sentAt, ctx) > RANGE_VALID_S || (optionId && order.optionId !== optionId)) return undefined;
+    return order.status === 'REJECTED' || order.status === 'LOST' ? priceRange(order.message) : undefined;
   }
 
   private optionRef(trade: Trade): InstrumentRef {

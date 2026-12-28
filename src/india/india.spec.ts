@@ -23,6 +23,7 @@ import { IndiaAccessService } from './common/india-access.service';
 import { EngineService } from './engine/engine.service';
 import { BrokerAccount, Deployment, Trade } from './engine/schemas';
 import { TokenReminderService } from './engine/token-reminder.service';
+import { brokerStop, intoRange, priceRange, toTick } from './engine/live-orders.service';
 import { OrderTestResult, OrderTestService } from './engine/order-test.service';
 import { TradeAlertService } from './engine/trade-alert.service';
 import { INDIA_CONNECTION } from './india-database.module';
@@ -84,8 +85,8 @@ const realFetch = global.fetch;
 /** Dhan's order book for live trading. LIMIT orders fill at once at the last price unless `autoFill` is off. */
 type BookOrder = Record<string, unknown> & { orderId: string; correlationId: string; orderStatus: string; quantity: number; securityId: string; exchangeSegment: string; transactionType: string; orderType: string };
 const book = {
-  orders: [] as BookOrder[], autoFill: true, refuse: '', refuseCode: 'DH-906', refuseStatus: 400, dropReply: false, positions: {} as Record<string, number>,
-  reset() { this.orders = []; this.autoFill = true; this.refuse = ''; this.refuseCode = 'DH-906'; this.refuseStatus = 400; this.dropReply = false; this.positions = {}; },
+  orders: [] as BookOrder[], autoFill: true, refuse: '', refuseCode: 'DH-906', refuseStatus: 400, range: null as [number, number] | null, outOfRange: [] as number[], dropReply: false, positions: {} as Record<string, number>,
+  reset() { this.orders = []; this.autoFill = true; this.refuse = ''; this.refuseCode = 'DH-906'; this.refuseStatus = 400; this.range = null; this.outOfRange = []; this.dropReply = false; this.positions = {}; },
   fill(order: BookOrder, price: number) {
     Object.assign(order, { orderStatus: 'TRADED', filledQty: order.quantity, averageTradedPrice: price });
     this.positions[order.securityId] = (this.positions[order.securityId] ?? 0) + (order.transactionType === 'BUY' ? 1 : -1) * order.quantity;
@@ -101,6 +102,11 @@ function fakeOrders(url: string, init?: RequestInit): Response | null {
   }
   if (path === '/orders' && method === 'POST') {
     if (book.refuse) return Response.json({ errorType: 'Order_Error', errorCode: book.refuseCode, errorMessage: book.refuse }, { status: book.refuseStatus });
+    const { price: limit } = JSON.parse(String(init!.body)) as { price: number };
+    if (book.range && (limit < book.range[0] || limit > book.range[1])) {
+      book.outOfRange.push(limit);
+      return Response.json({ errorCode: 'DH-906', errorMessage: `Limit Price Out Of Range, Price Should Be In Range ${book.range[0].toFixed(2)} - ${book.range[1].toFixed(2)}.` }, { status: 400 });
+    }
     const order = { ...JSON.parse(String(init!.body)), orderId: String(5000 + book.orders.length), orderStatus: 'PENDING', filledQty: 0, averageTradedPrice: 0 } as BookOrder;
     book.orders.push(order);
     if (book.autoFill && order.orderType === 'LIMIT') book.fill(order, dhan.prices[order.exchangeSegment][order.securityId]);
@@ -934,7 +940,64 @@ describe('India paper trading', () => {
       expect(refused[0].orders).toBeUndefined();
     });
 
+    describe('when the broker takes only prices in a range', () => {
+      const start = async () => {
+        expect((await goLive()).status).toBe(200);
+        await run(ist('10:30:03'));
+        dhan.prices.IDX_I[13] = 25031;
+      };
+
+      it('sends the entry again at the highest price allowed', async () => {
+        await start();
+        book.range = [80.02, 101.03];
+        await passes('10:32:00', 4);
+        expect(book.outOfRange[0]).toBe(102);
+        expect(book.of('LIMIT').map((order: BookOrder) => order.price)).toEqual([101]);
+        expect(await only()).toMatchObject({ status: 'OPEN', quantity: 130 });
+      });
+
+      it('places the stop at the lowest price allowed, without moving its trigger, and sells in the range', async () => {
+        await start();
+        await passes('10:32:00', 2);
+        const { trigger, price } = brokerStop(100, (await only()).riskPoints!);
+        book.range = [price + 0.02, 120];
+        await passes('10:32:02', 4);
+        expect(book.of('STOP_LOSS')).toHaveLength(1);
+        expect(book.of('STOP_LOSS')[0]).toMatchObject({ triggerPrice: trigger, price: toTick(price + 0.02, 'up'), orderStatus: 'PENDING' });
+        expect((await only()).liveError).toBe(''); // the refusal is over
+        book.range = [99.01, 120];
+        dhan.prices.IDX_I[13] = 24900; // the strategy's SL
+        await passes('10:33:00', 6);
+        expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'STOP_LOSS' });
+        expect(book.of('LIMIT').at(-1)).toMatchObject({ transactionType: 'SELL', price: 99.05 });
+      });
+
+      it('does not raise the trigger when even that is too low: the engine sells, the stop is tried once a minute', async () => {
+        await start();
+        await passes('10:32:00', 2);
+        const { trigger } = brokerStop(100, (await only()).riskPoints!);
+        book.range = [trigger + 1, 120];
+        await passes('10:32:02', 30);
+        expect(book.of('STOP_LOSS')).toHaveLength(0);
+        expect(book.outOfRange).toHaveLength(1);
+        expect(await only()).toMatchObject({ status: 'OPEN', liveStep: 'HOLDING', liveError: expect.stringMatching(/still sells at the SL/) });
+      });
+
+      it('reads the range from the broker\'s words', () => {
+        expect(priceRange('Limit Price Out Of Range, Price Should Be In Range 25.12 - 37.68.')).toEqual({ low: 25.12, high: 37.68 });
+        expect(priceRange('Invalid IP')).toBeUndefined();
+        expect(intoRange(25.1, { low: 25.12, high: 37.68 })).toBe(25.15);
+        expect(intoRange(40, { low: 25.12, high: 37.68 })).toBe(37.65);
+      });
+    });
+
     describe('test order', () => {
+      it('goes again at the lowest price the broker takes', async () => {
+        Object.assign(book, { autoFill: false, range: [105.02, 130] });
+        expect(await test()).toMatchObject({ ok: true });
+        expect(book.orders.map((order) => order.price)).toEqual([105.05]);
+      });
+
       const body = { underlying: 'NIFTY', optionType: 'CE' as const, confirm: true };
       const test = (now = ist('10:32:00'), input = body) => app.get(OrderTestService).run(OWNER, input, now);
       const names = (result: OrderTestResult) => result.steps.map((step) => `${step.ok ? '+' : '-'}${step.name}`);
@@ -947,7 +1010,7 @@ describe('India paper trading', () => {
         expect(names(result)).toEqual([...upToPrice, '+Order sent', '+Order cancelled']);
         expect(book.orders).toHaveLength(1);
         expect(book.orders[0]).toMatchObject({ transactionType: 'BUY', orderType: 'LIMIT', quantity: 65, orderStatus: 'CANCELLED', productType: 'INTRADAY' });
-        expect(Number(book.orders[0].price)).toBeCloseTo(0.8 * dhan.prices.NSE_FNO[book.orders[0].securityId as unknown as number], 2);
+        expect(Number(book.orders[0].price)).toBeCloseTo(0.85 * dhan.prices.NSE_FNO[book.orders[0].securityId as unknown as number], 2);
         expect(await trades.countDocuments()).toBe(0);
       });
 
