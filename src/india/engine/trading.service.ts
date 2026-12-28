@@ -20,6 +20,9 @@ import { Deployment, Trade } from './schemas';
 /** History goes back a year; a page holds 50 trades. */
 const HISTORY_DAYS = 365;
 const HISTORY_PAGE = 50;
+/** Live setups that were never bought are shown for a week, so the reason can be read. */
+const REFUSED_DAYS = 7;
+const REFUSED_REASONS = ['ORDER_REJECTED', 'LIVE_BLOCKED', 'NOT_FILLED'];
 /** YYYY-MM-DD moved by `days` calendar days. */
 const shiftDay = (day: string, days: number) => new Date(Date.parse(`${day}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 
@@ -56,7 +59,7 @@ export class TradingService {
   }
 
   async overview(ownerId: string, staff = false) {
-    const [account, planAllowed, liveAllowed, liveToday, engineLeases, deployments, active, history, stats, fusionAllowed] = await Promise.all([
+    const [account, planAllowed, liveAllowed, liveToday, engineLeases, deployments, active, history, stats, fusionAllowed, refused] = await Promise.all([
       this.accounts.view(ownerId),
       this.access.check(ownerId, 15_000),
       this.access.liveAllowed(ownerId, 15_000),
@@ -80,7 +83,21 @@ export class TradingService {
         },
       ]).exec(),
       this.access.fusionAllowed(ownerId, staff, 15_000),
+      this.trades.find({
+        ownerId, mode: 'LIVE', status: 'CANCELLED', exitReason: { $in: REFUSED_REASONS },
+        tradingDay: { $gte: shiftDay(istClock(Date.now() / 1000).day, -REFUSED_DAYS) },
+      }, {
+        strategyId: 1, underlying: 1, timeframe: 1, side: 1, lots: 1, strike: 1, expiry: 1, exitReason: 1, liveError: 1, updatedAt: 1,
+      }).sort({ createdAt: -1 }).limit(10).lean().exec(),
     ]);
+    /** Why a strategy that is switched on trades nothing at all, or undefined. */
+    const notTrading = (row: { enabled: boolean; mode?: string }) => {
+      if (!row.enabled) return undefined;
+      if (planAllowed === false) return 'Not trading: your plan does not include India auto trade. Paper trading needs it too, and a free trial does not count.';
+      if (!account) return 'Not trading: no broker account is connected.';
+      if (row.mode === 'LIVE' && account.tokenExpiresAt.getTime() <= Date.now()) return 'Not trading live: the broker login has ended. Log in again.';
+      return undefined;
+    };
     const today = istClock(Date.now() / 1000).day;
     return {
       mode: 'PAPER',
@@ -121,10 +138,13 @@ export class TradingService {
       account,
       deployments: deployments.map((row) => ({
         ...row,
+        lastError: notTrading(row) ?? row.lastError,
         stats: stats.find((s) => s._id === String(row._id)) ?? { trades: 0, wins: 0, pnl: 0 },
       })),
       active: active.map((trade) => ({ ...trade, ...premiumLevels(trade) })),
       history,
+      /** Live setups of the last week that were not bought, with the broker's reason. */
+      refused,
       totals: stats.reduce(
         (sum, s) => ({ trades: sum.trades + s.trades, wins: sum.wins + s.wins, pnl: sum.pnl + s.pnl }),
         { trades: 0, wins: 0, pnl: 0 },

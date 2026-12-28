@@ -15,6 +15,7 @@ import { BacktestService } from './backtest/backtest.service';
 import { BrokerAdminController } from './broker/broker-admin.controller';
 import { IndiaAccessService } from './common/india-access.service';
 import { AccountsService } from './engine/accounts.service';
+import { OrderTestService } from './engine/order-test.service';
 import { PositionReportService } from './engine/position-report.service';
 import { TokenReminderService } from './engine/token-reminder.service';
 import { TradeAlertService } from './engine/trade-alert.service';
@@ -37,7 +38,7 @@ import { StocksService } from './stocks/stocks.service';
   providers: [
     AccountsService, TradingService, IndiaAccessService, TokenReminderService, TradeAlertService, BacktestService,
     AlertAccessService, AlertSender, AlertsService, AlertReportService, PositionReportService, FusionService, FusionBacktestService,
-    StocksService,
+    StocksService, OrderTestService,
   ],
 })
 export class IndiaModule {}

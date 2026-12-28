@@ -35,6 +35,8 @@ const ORDER_STATUS: Record<string, OrderStatus> = {
 /** Dhan's answers to a bad order (input or order error): the order was not placed. */
 const ORDER_REFUSED = new Set(['DH-905', 'DH-906']);
 
+const IP_HINT = 'Add the static IP address of this server in Dhan Web (Profile, Trading & Data APIs), then create a new access token.';
+
 type Lane = keyof typeof GAP_MS;
 
 class NoDataError extends Error {}
@@ -379,11 +381,14 @@ export class DhanAdapter implements BrokerAdapter {
       ? `${HINTS[dataCode]} (Dhan error ${dataCode})`
       : `Dhan ${path} failed (HTTP ${response.status}) ${detail}`.trim();
     const code = String(payload?.errorCode ?? '');
+    // Before the login check: Dhan's answer to an order from an unknown IP address is no login problem.
+    if (lane === 'order' && response.status !== 404 && ORDER_REFUSED.has(code)) {
+      throw new OrderRejectedError(/invalid ip/i.test(detail) ? `${message}. ${IP_HINT}` : message);
+    }
     if (response.status === 401 || response.status === 403 || code === 'DH-901' || code === 'DH-902') {
       throw new BrokerAuthError(message);
     }
     if (lane === 'order' && response.status === 404) throw new NotFoundError(message);
-    if (lane === 'order' && ORDER_REFUSED.has(code)) throw new OrderRejectedError(message);
     throw code === 'DH-907' ? new NoDataError(message) : new Error(message);
   }
 

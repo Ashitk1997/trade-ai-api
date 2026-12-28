@@ -23,6 +23,7 @@ import { IndiaAccessService } from './common/india-access.service';
 import { EngineService } from './engine/engine.service';
 import { BrokerAccount, Deployment, Trade } from './engine/schemas';
 import { TokenReminderService } from './engine/token-reminder.service';
+import { OrderTestResult, OrderTestService } from './engine/order-test.service';
 import { TradeAlertService } from './engine/trade-alert.service';
 import { INDIA_CONNECTION } from './india-database.module';
 import { IndiaWorkerService } from './india-worker.service';
@@ -83,8 +84,8 @@ const realFetch = global.fetch;
 /** Dhan's order book for live trading. LIMIT orders fill at once at the last price unless `autoFill` is off. */
 type BookOrder = Record<string, unknown> & { orderId: string; correlationId: string; orderStatus: string; quantity: number; securityId: string; exchangeSegment: string; transactionType: string; orderType: string };
 const book = {
-  orders: [] as BookOrder[], autoFill: true, refuse: '', dropReply: false, positions: {} as Record<string, number>,
-  reset() { this.orders = []; this.autoFill = true; this.refuse = ''; this.dropReply = false; this.positions = {}; },
+  orders: [] as BookOrder[], autoFill: true, refuse: '', refuseCode: 'DH-906', refuseStatus: 400, dropReply: false, positions: {} as Record<string, number>,
+  reset() { this.orders = []; this.autoFill = true; this.refuse = ''; this.refuseCode = 'DH-906'; this.refuseStatus = 400; this.dropReply = false; this.positions = {}; },
   fill(order: BookOrder, price: number) {
     Object.assign(order, { orderStatus: 'TRADED', filledQty: order.quantity, averageTradedPrice: price });
     this.positions[order.securityId] = (this.positions[order.securityId] ?? 0) + (order.transactionType === 'BUY' ? 1 : -1) * order.quantity;
@@ -99,7 +100,7 @@ function fakeOrders(url: string, init?: RequestInit): Response | null {
     return Response.json(Object.entries(book.positions).map(([securityId, netQty]) => ({ securityId, productType: 'INTRADAY', netQty })));
   }
   if (path === '/orders' && method === 'POST') {
-    if (book.refuse) return Response.json({ errorType: 'Order_Error', errorCode: 'DH-906', errorMessage: book.refuse }, { status: 400 });
+    if (book.refuse) return Response.json({ errorType: 'Order_Error', errorCode: book.refuseCode, errorMessage: book.refuse }, { status: book.refuseStatus });
     const order = { ...JSON.parse(String(init!.body)), orderId: String(5000 + book.orders.length), orderStatus: 'PENDING', filledQty: 0, averageTradedPrice: 0 } as BookOrder;
     book.orders.push(order);
     if (book.autoFill && order.orderType === 'LIMIT') book.fill(order, dhan.prices[order.exchangeSegment][order.securityId]);
@@ -830,6 +831,72 @@ describe('India paper trading', () => {
       expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'ORDER_REJECTED', liveError: expect.stringMatching(/Static IP/) });
     });
 
+    it.each([
+      ['DH-905', 403, /Invalid IP.*Add the static IP/], ['DH-911', 400, /Invalid IP/], ['DH-901', 401, /Invalid IP/],
+    ])('keeps the broker\'s reason of a refusal (%s, HTTP %s) and shows it on the page', async (code, status, reason) => {
+      Object.assign(book, { refuse: 'Invalid IP', refuseCode: code, refuseStatus: status });
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      for (let i = 0; i < 40; i += 1) await run(ist('10:32:00') + i).catch(() => undefined);
+      expect(await only()).toMatchObject({ status: 'CANCELLED', exitReason: 'ORDER_REJECTED', liveError: expect.stringMatching(reason) });
+      await trades.updateOne({}, { $set: { tradingDay: new Date().toISOString().slice(0, 10) } }); // the tests use a fixed day
+      const { refused } = (await call('GET', '/india/overview')).body;
+      expect(refused).toEqual([expect.objectContaining({ exitReason: 'ORDER_REJECTED', underlying: 'NIFTY', liveError: expect.stringMatching(reason) })]);
+      expect(refused[0].orders).toBeUndefined();
+    });
+
+    describe('test order', () => {
+      const body = { underlying: 'NIFTY', optionType: 'CE' as const, confirm: true };
+      const test = (now = ist('10:32:00'), input = body) => app.get(OrderTestService).run(OWNER, input, now);
+      const names = (result: OrderTestResult) => result.steps.map((step) => `${step.ok ? '+' : '-'}${step.name}`);
+      const upToPrice = ['+Live trading allowed', '+Broker login', '+Market open', '+Option price'];
+
+      it('sends one lot far below the price, cancels it, and saves no trade', async () => {
+        book.autoFill = false;
+        const result = await test();
+        expect(result).toMatchObject({ ok: true, attention: false });
+        expect(names(result)).toEqual([...upToPrice, '+Order sent', '+Order cancelled']);
+        expect(book.orders).toHaveLength(1);
+        expect(book.orders[0]).toMatchObject({ transactionType: 'BUY', orderType: 'LIMIT', quantity: 65, orderStatus: 'CANCELLED', productType: 'INTRADAY' });
+        expect(Number(book.orders[0].price)).toBeCloseTo(0.8 * dhan.prices.NSE_FNO[book.orders[0].securityId as unknown as number], 2);
+        expect(await trades.countDocuments()).toBe(0);
+      });
+
+      it('shows the reason when the broker refuses it', async () => {
+        Object.assign(book, { refuse: 'Invalid IP', refuseCode: 'DH-905' });
+        const result = await test();
+        expect(names(result)).toEqual([...upToPrice, '-Order sent']);
+        expect(result.steps.at(-1)!.detail).toMatch(/Invalid IP.*Add the static IP/);
+        expect(result.attention).toBe(false);
+      });
+
+      it('finds and cancels the order when the broker\'s answer was lost', async () => {
+        Object.assign(book, { autoFill: false, dropReply: true });
+        expect(await test()).toMatchObject({ ok: true });
+        expect(book.orders.map((order) => order.orderStatus)).toEqual(['CANCELLED']);
+      });
+
+      it('warns when the order was filled all the same', async () => {
+        const result = await test();
+        expect(result).toMatchObject({ ok: false, attention: true });
+        expect(result.steps.at(-1)!.detail).toMatch(/was filled: 65 bought/);
+      });
+
+      it('sends nothing without confirmation, live access, a valid login or an open market', async () => {
+        await expect(test(undefined, { ...body, confirm: false })).rejects.toThrow(/Confirm/);
+        expect(names(await test(ist('16:00:00')))).toEqual(['+Live trading allowed', '+Broker login', '-Market open']);
+        await accounts.updateOne({}, { $set: { tokenExpiresAt: new Date(Date.now() - 1000) } });
+        expect(names(await test())).toEqual(['+Live trading allowed', '-Broker login']);
+        liveServer('off');
+        const { status, body: refused } = await call('POST', '/india/account/test-order', body);
+        expect(status).toBe(201);
+        expect(names(refused)).toEqual(['-Live trading allowed']);
+        expect((await call('POST', '/india/account/test-order', { ...body, optionType: 'XX' })).status).toBe(400);
+        expect(book.orders).toHaveLength(0);
+      });
+    });
+
     it('finds an order by its tag when the broker\'s answer was lost, and never sends it twice', async () => {
       book.dropReply = true;
       expect((await goLive()).status).toBe(200);
@@ -949,6 +1016,15 @@ describe('India paper trading', () => {
       await subscriptions().updateOne({}, { $set: { currentPeriodEnd: new Date(Date.now() - 1000) } });
       expect((await start(id)).status).toBe(403);
       expect((await call('GET', '/india/overview', undefined, CUSTOMER, 'admin')).status).toBe(200);
+    });
+
+    it('says on the strategy why it trades nothing without the plan', async () => {
+      await deployments.updateOne({}, { $set: { enabled: true } });
+      const lastError = async () => (await call('GET', '/india/overview', undefined, CUSTOMER, 'admin')).body.deployments[0].lastError;
+      (app.get(IndiaAccessService) as unknown as { cache: Map<string, unknown> }).cache.clear();
+      expect(await lastError()).toMatch(/plan does not include India auto trade/);
+      await deployments.updateOne({}, { $set: { enabled: false } });
+      expect(await lastError()).toBe('');
     });
 
     it('opens nothing after the plan ends, but still closes what is open', async () => {

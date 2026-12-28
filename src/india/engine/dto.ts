@@ -108,6 +108,13 @@ export class PositionTelegramDto extends PositionHistoryDto {
   @IsString() @MaxLength(64) chatId!: string;
 }
 
+/** One real order far below the market, cancelled again, to check the broker connection. */
+export class TestOrderDto {
+  @IsIn([...UNDERLYINGS]) underlying!: string;
+  @IsIn(['CE', 'PE']) optionType!: 'CE' | 'PE';
+  @IsBoolean() confirm!: boolean;
+}
+
 /** Live trading limits. */
 export class LiveLimitsDto {
   @IsOptional() @IsInt() @Min(1) @Max(50) maxLots?: number;

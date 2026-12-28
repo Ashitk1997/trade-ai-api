@@ -376,8 +376,10 @@ export class LiveOrdersService {
       });
       await this.setOrder(trade, order.tag, { orderId, status: 'OPEN' });
     } catch (error) {
-      if (error instanceof BrokerAuthError) throw error;
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      // Kept with the order: when the broker turns out not to have it, this is the reason to show.
+      if (!(error instanceof OrderRejectedError)) await this.setOrder(trade, order.tag, { message });
+      if (error instanceof BrokerAuthError) throw error;
       // Refused: certainly not placed. Otherwise unknown: it is looked up by its tag on the next pass.
       if (error instanceof OrderRejectedError) await this.setOrder(trade, order.tag, { status: 'REJECTED', message });
       await this.trades.updateOne({ _id: trade._id }, { $set: { liveError: message } }).exec();
@@ -395,7 +397,7 @@ export class LiveOrdersService {
     } else {
       next = {
         orderId: state.orderId, status: state.status, filled: state.filled, averagePrice: state.averagePrice,
-        checkedAt: new Date(ctx.now * 1000), ...(state.message ? { message: state.message } : {}),
+        checkedAt: new Date(ctx.now * 1000), message: state.message,
       };
     }
     await this.setOrder(trade, order.tag, next);

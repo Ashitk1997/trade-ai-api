@@ -7,8 +7,9 @@ import { IndiaGuard } from '../common/india.guard';
 import { AccountsService } from './accounts.service';
 import {
   CancelWaitingDto, ClosePositionsDto, ConnectAccountDto, PositionExportDto, PositionHistoryDto, PositionTelegramDto, CreateDeploymentDto, FinishLoginDto,
-  LiveLimitsDto, StartLoginDto, UpdateDeploymentDto,
+  LiveLimitsDto, StartLoginDto, TestOrderDto, UpdateDeploymentDto,
 } from './dto';
+import { OrderTestService } from './order-test.service';
 import { PositionReportService } from './position-report.service';
 import { TradingService } from './trading.service';
 
@@ -22,6 +23,7 @@ export class TradingController {
     private readonly accounts: AccountsService,
     private readonly trading: TradingService,
     private readonly reports: PositionReportService,
+    private readonly orderTest: OrderTestService,
   ) {}
 
   @Get('overview')
@@ -50,6 +52,13 @@ export class TradingController {
   @Patch('account/live')
   setLiveLimits(@Req() req: AuthenticatedRequest, @Body() body: LiveLimitsDto) {
     return this.accounts.setLiveLimits(req.user.id, body);
+  }
+
+  /** Sends one real order far below the market and cancels it; answers with what worked and what did not. */
+  @Post('account/test-order')
+  @SkipThrottle({ default: false })
+  testOrder(@Req() req: AuthenticatedRequest, @Body() body: TestOrderDto) {
+    return this.orderTest.run(req.user.id, body);
   }
 
   @Delete('account')
