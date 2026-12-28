@@ -50,6 +50,8 @@ export class Deployment {
   /** Start of the newest candle already checked, so a candle is never evaluated twice. */
   @Prop({ default: 0 }) lastBarTime!: number;
   @Prop({ default: '' }) lastError!: string;
+  /** Not an error: why a setup other customers wait for is not taken here now. */
+  @Prop() note?: string;
   /** Trailing stop, off when `trailDistanceR` is missing. See nextTrailStop in rules.ts. */
   @Prop() trailStartR?: number;
   @Prop() trailDistanceR?: number;
@@ -215,6 +217,7 @@ export class Trade {
 export const TradeSchema = SchemaFactory.createForClass(Trade);
 TradeSchema.index({ deploymentId: 1, barTime: 1 }, { unique: true });
 TradeSchema.index({ ownerId: 1, status: 1, createdAt: -1 });
+TradeSchema.index({ tradingDay: 1, status: 1 });
 
 export type BrokerAccountDocument = HydratedDocument<BrokerAccount>;
 export type DeploymentDocument = HydratedDocument<Deployment>;

@@ -1029,6 +1029,91 @@ describe('India paper trading', () => {
     });
   });
 
+  describe('the same setup for every customer', () => {
+    /** The owner's setup is waiting; the customer's strategy already looked at that candle and has nothing. */
+    const missed = async (extra: Partial<Deployment> = {}) => {
+      jest.spyOn(worker.get(IndiaAccessService), 'check').mockResolvedValue(true);
+      const { _id, ...account } = (await accounts.findOne({ ownerId: OWNER }).lean())!;
+      await accounts.create({ ...account, ownerId: CUSTOMER, clientId: '2000' });
+      await run(ist('10:30:03'));
+      expect(await trades.countDocuments({ ownerId: OWNER, status: 'WAITING' })).toBe(1);
+      await deployments.create({
+        ownerId: CUSTOMER, strategyId: 'BULLISH_ENGULFING', underlying: 'NIFTY', timeframe: 15, lots: 4, slBufferPoints: 8, enabled: true,
+        lastBarTime: ist('10:15:00'), ...extra,
+      });
+    };
+    const theirs = () => trades.find({ ownerId: CUSTOMER }).lean().exec();
+    afterEach(() => jest.restoreAllMocks());
+
+    it('is added while it waits, with the customer\'s own lots and SL buffer, and only once', async () => {
+      await missed();
+      await run(ist('10:31:00'), CUSTOMER);
+      const own = (await trades.findOne({ ownerId: OWNER }).lean())!;
+      const [first] = await theirs();
+      expect(first).toMatchObject({ status: 'WAITING', mode: 'PAPER', lots: 4, side: 'BUY', barTime: own.barTime, spotEntry: own.spotEntry });
+      expect(first.spotStop).toBe(own.spotStop - 3);
+      for (let i = 0; i < 5; i += 1) await Promise.all([run(ist('10:31:20') + i * 11, CUSTOMER), run(ist('10:31:20') + i * 11)]);
+      expect(await theirs()).toHaveLength(1);
+      expect(await trades.countDocuments({ ownerId: OWNER })).toBe(1);
+      dhan.prices.IDX_I[13] = 25036;
+      await run(ist('10:33:00'), CUSTOMER);
+      expect((await theirs()).map((trade) => trade.status)).toEqual(['OPEN']);
+    });
+
+    it('is not made again after the customer cancelled it or the broker refused it', async () => {
+      await missed();
+      await run(ist('10:31:00'), CUSTOMER);
+      await trades.updateOne({ ownerId: CUSTOMER }, { $set: { status: 'CANCELLED', exitReason: 'MANUAL' } });
+      await run(ist('10:31:20'), CUSTOMER);
+      expect((await theirs()).map((trade) => trade.status)).toEqual(['CANCELLED']);
+    });
+
+    it('is not added once the index is at the entry, or was there since', async () => {
+      await missed();
+      dhan.prices.IDX_I[13] = 25036;
+      await run(ist('10:31:00'), CUSTOMER);
+      expect(await theirs()).toEqual([]);
+      dhan.prices.IDX_I[13] = 25010;
+      dhan.candles[5] = [ist('10:30:00'), 25025, 25040, 25005, 25010];
+      await run(ist('10:31:20'), CUSTOMER);
+      expect(await theirs()).toEqual([]);
+    });
+
+    it('is not added to a stopped strategy, or to a live one where live is closed', async () => {
+      await missed({ enabled: false });
+      await run(ist('10:31:00'), CUSTOMER);
+      await deployments.updateOne({ ownerId: CUSTOMER }, { $set: { enabled: true, mode: 'LIVE' } });
+      await run(ist('10:31:20'), CUSTOMER);
+      expect(await theirs()).toEqual([]);
+    });
+
+    it('waits while an earlier trade of a one-at-a-time strategy runs, and says so', async () => {
+      const setting = { strategyId: 'OPENING_RANGE_MIDPOINT', underlying: 'NIFTY', timeframe: 5, slBufferPoints: 0, enabled: true };
+      await deployments.updateOne({ ownerId: OWNER }, { $set: { ...setting, lastBarTime: ist('09:25:00') } });
+      dhan.candles = ORR_PATTERN.slice(0, 4).map(([time, ...prices]) => [ist(`${time}:00`), ...prices]);
+      dhan.prices.IDX_I[13] = 25035;
+      jest.spyOn(worker.get(IndiaAccessService), 'check').mockResolvedValue(true);
+      const { _id, ...account } = (await accounts.findOne({ ownerId: OWNER }).lean())!;
+      await accounts.create({ ...account, ownerId: CUSTOMER, clientId: '2000' });
+      await run(ist('09:35:03'));
+      expect(await only()).toMatchObject({ status: 'WAITING', entryType: 'LIMIT', spotEntry: 25020 });
+      const row = await deployments.create({ ...setting, ownerId: CUSTOMER, lots: 1, lastBarTime: ist('09:30:00') });
+      const { _id: _own, orders: _none, ...setup } = await only();
+      await trades.create({
+        ...setup, ownerId: CUSTOMER, deploymentId: String(row._id), barTime: ist('09:20:00'), status: 'OPEN', lots: 1, quantity: 65,
+        spotStop: 24000, spotTarget: 26000, optionSegment: 'NSE_FNO', optionId: '102', optionType: 'CE', expiry: '2099-12-29', entryPrice: 100,
+      });
+      const note = async () => (await deployments.findById(row._id).lean())!.note ?? '';
+      await run(ist('09:36:00'), CUSTOMER);
+      expect(await theirs()).toHaveLength(1);
+      expect(await note()).toMatch(/one trade at a time/);
+      await trades.updateOne({ ownerId: CUSTOMER }, { $set: { status: 'CLOSED', exitAt: new Date(ist('09:36:05') * 1000) } });
+      await run(ist('09:36:20'), CUSTOMER);
+      expect((await theirs()).map((trade) => trade.status).sort()).toEqual(['CLOSED', 'WAITING']);
+      expect(await note()).toBe('');
+    });
+  });
+
   describe('billing', () => {
     const start = async (id: string) =>
       call('PATCH', `/india/deployments/${id}`, { enabled: true }, CUSTOMER, 'admin');

@@ -11,12 +11,12 @@ import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { isEntryAllowed, isSessionOpen, istClock, lastClosedBarStart } from '../market/session';
 import { findStrategy } from '../strategy/strategy.registry';
-import { Bar, optionsOf, StrategyContext, Timeframe } from '../strategy/strategy.types';
+import { Bar, optionsOf, Setup, StrategyContext, Timeframe } from '../strategy/strategy.types';
 import { withLevels } from '../strategy/target';
 import { tokenExpiry } from './accounts.service';
 import { heldByOrders, LiveContext, LiveOrdersService } from './live-orders.service';
 import { lotsOfPart, readPartExits } from './part-exits';
-import { decideExit, decideWaiting, firstTargetReached, nextTrailStop } from './rules';
+import { decideExit, decideWaiting, entryReached, firstTargetReached, nextTrailStop } from './rules';
 import { BrokerAccount, BrokerAccountDocument, Deployment, DeploymentDocument, Trade, TradeDocument } from './schemas';
 
 const RENEW_BEFORE_MS = 6 * 3_600_000;
@@ -24,6 +24,10 @@ const RENEW_RETRY_MS = 600_000;
 /** Seconds after a candle closes before asking the broker for it. */
 const CANDLE_DELAY = 2;
 const PLAN_CHECK_MS = 60_000;
+/** How often each customer's strategies are checked for setups that wait for others but not for them. */
+const CATCH_UP_S = 10;
+/** Customers with the same waiting setup it is worked out from, at most. */
+const CATCH_UP_SOURCES = 5;
 
 /**
  * The only code that opens or closes trades. IndiaWorkerService calls it each second. For each connected account:
@@ -40,6 +44,7 @@ export class EngineService {
   private readonly paused = new Map<string, { cipher: string; until: number }>();
   private readonly renewTriedAt = new Map<string, number>();
   private readonly candleRetryAt = new Map<string, number>();
+  private readonly caughtUpAt = new Map<string, number>();
 
   constructor(
     @InjectModel(BrokerAccount.name, INDIA_CONNECTION) private readonly accounts: Model<BrokerAccount>,
@@ -100,7 +105,10 @@ export class EngineService {
     const planAllowed = await this.access.check(account.ownerId, PLAN_CHECK_MS);
     const liveAllowed = await this.access.liveAllowed(account.ownerId, PLAN_CHECK_MS);
     await this.manageTrades(account, broker, credentials, now, planAllowed, liveAllowed);
-    if (planAllowed && isEntryAllowed(now)) await this.scan(account, broker, credentials, now, liveAllowed);
+    if (planAllowed && isEntryAllowed(now)) {
+      await this.scan(account, broker, credentials, now, liveAllowed);
+      await this.catchUp(account, broker, credentials, now, liveAllowed);
+    }
   }
 
   private async renewIfNeeded(account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials) {
@@ -484,32 +492,130 @@ export class EngineService {
     if (setup) setup = withLevels(setup, row);
     if (setup && reverse?.active) await this.reverseTrade(reverse.active);
     if (setup) {
-      // Upsert on (deployment, candle): a restart in the middle cannot create the setup twice.
-      await this.trades.updateOne({ deploymentId: String(row._id), barTime: setup.barTime }, {
-        $setOnInsert: {
-          ownerId: account.ownerId,
-          brokerId: account.brokerId,
-          mode: row.mode === 'LIVE' ? 'LIVE' : 'PAPER',
-          strategyId: row.strategyId,
-          underlying: row.underlying,
-          timeframe: row.timeframe,
-          side: setup.side,
-          tradingDay: istClock(now).day,
-          status: 'WAITING',
-          entryType: setup.entryType ?? 'STOP',
-          spotEntry: setup.entry,
-          spotStop: setup.stopLoss,
-          ...(setup.cancelAt === undefined ? {} : { spotCancel: setup.cancelAt }),
-          ...(setup.target1 === undefined ? {} : { spotTarget1: setup.target1 }),
-          ...(setup.target === undefined ? {} : { spotTarget: setup.target }),
-          ...(row.trailDistanceR === undefined ? {} : {
-            trailStartR: row.trailStartR, trailDistanceR: row.trailDistanceR, trailRemoveTarget: row.trailRemoveTarget,
-          }),
-          lots: row.lots,
-          exitRequested: false,
-        },
-      }, { upsert: true }).exec();
+      await this.saveSetup(account, row, setup, now);
     }
     await this.deployments.updateOne({ _id: row._id }, { $set: { lastBarTime: due, lastError: '' } }).exec();
+  }
+
+  private async saveSetup(account: BrokerAccountDocument, row: DeploymentDocument, setup: Setup, now: number): Promise<void> {
+    // Upsert on (deployment, candle): a restart in the middle cannot create the setup twice.
+    await this.trades.updateOne({ deploymentId: String(row._id), barTime: setup.barTime }, {
+      $setOnInsert: {
+        ownerId: account.ownerId,
+        brokerId: account.brokerId,
+        mode: row.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+        strategyId: row.strategyId,
+        underlying: row.underlying,
+        timeframe: row.timeframe,
+        side: setup.side,
+        tradingDay: istClock(now).day,
+        status: 'WAITING',
+        entryType: setup.entryType ?? 'STOP',
+        spotEntry: setup.entry,
+        spotStop: setup.stopLoss,
+        ...(setup.cancelAt === undefined ? {} : { spotCancel: setup.cancelAt }),
+        ...(setup.target1 === undefined ? {} : { spotTarget1: setup.target1 }),
+        ...(setup.target === undefined ? {} : { spotTarget: setup.target }),
+        ...(row.trailDistanceR === undefined ? {} : {
+          trailStartR: row.trailStartR, trailDistanceR: row.trailDistanceR, trailRemoveTarget: row.trailRemoveTarget,
+        }),
+        lots: row.lots,
+        exitRequested: false,
+      },
+    }, { upsert: true }).exec();
+  }
+
+  /**
+   * Customers with the same strategy get the same setups. One this customer missed (the strategy was switched on later, an
+   * earlier trade was still open, a candle came too late) is added while it still waits for another customer and the
+   * index has not reached its entry. It is worked out again from the candles with this customer's own settings.
+   *
+   * Never twice: a setup of that candle this customer already had, also one cancelled or refused, is not made again,
+   * and the unique index on (deployment, candle) holds that after a restart too.
+   */
+  private async catchUp(
+    account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, now: number, liveAllowed: boolean,
+  ): Promise<void> {
+    const key = String(account._id);
+    const last = this.caughtUpAt.get(key);
+    if (last !== undefined && now >= last && now - last < CATCH_UP_S) return;
+    this.caughtUpAt.set(key, now);
+    const rows = (await this.deployments.find({ ownerId: account.ownerId, enabled: true }).exec())
+      // India Fusion AI follows its own live calls; its setups are bought at once and never wait.
+      .filter((row) => !findStrategy(row.strategyId)?.reverses && (row.mode !== 'LIVE' || liveAllowed));
+    if (!rows.length) return;
+    const today = istClock(now).day;
+    const waiting = await this.trades.find({
+      tradingDay: today, status: 'WAITING', ownerId: { $ne: account.ownerId }, strategyId: { $in: rows.map((row) => row.strategyId) },
+      entryType: { $ne: 'MARKET' }, liveStep: { $exists: false }, 'orders.0': { $exists: false },
+    }).sort({ barTime: -1 }).lean().exec();
+    for (const row of rows) {
+      let note = '';
+      /** Per candle: settled, or how many customers' setups were tried. */
+      const tried = new Map<number, number>();
+      for (const other of waiting) {
+        if (other.strategyId !== row.strategyId || other.underlying !== row.underlying || other.timeframe !== row.timeframe) continue;
+        // The normal look at that candle comes first.
+        const count = tried.get(other.barTime) ?? 0;
+        if (other.barTime > row.lastBarTime || count >= CATCH_UP_SOURCES) continue;
+        try {
+          const result = await this.addMissed(account, broker, credentials, row, other, now);
+          // Not found from this customer's trades of the day: another one's may give it.
+          tried.set(other.barTime, result === 'NOT_FOUND' ? count + 1 : CATCH_UP_SOURCES);
+          if (result === 'NOT_FOUND') continue;
+          if (result === 'ADDED') {
+            note = '';
+            break;
+          }
+          note ||= result;
+        } catch (error) {
+          if (error instanceof BrokerAuthError) throw error;
+          this.logger.warn(`Missed setup of ${row.strategyId} ${row.underlying}: ${String(error)}`);
+        }
+      }
+      if (note !== (row.note ?? '')) await this.deployments.updateOne({ _id: row._id }, { $set: { note } }, { timestamps: false }).exec();
+    }
+  }
+
+  /** ADDED, NOT_FOUND (the strategy does not give it here), or a note for the user why it is not added ('' = nothing to say). */
+  private async addMissed(
+    account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, row: DeploymentDocument, other: Trade, now: number,
+  ): Promise<string> {
+    const strategy = findStrategy(row.strategyId);
+    const deploymentId = String(row._id);
+    if (!strategy || await this.trades.exists({ deploymentId, barTime: other.barTime }).exec()) return '';
+    const candles = await broker.candles(
+      credentials, row.underlying as Underlying, row.timeframe as Timeframe, now, strategy.lookbackDays ?? LOOKBACK_DAYS,
+    );
+    // Seen as the other customer's strategy saw it: after its trades that had ended before this candle was read.
+    const ended = (await this.trades
+      .find({ deploymentId: other.deploymentId, tradingDay: other.tradingDay, barTime: { $lt: other.barTime } })
+      .lean<Array<Trade & { updatedAt: Date }>>().exec())
+      .map((trade) => (trade.exitAt ?? trade.updatedAt).getTime() / 1000)
+      .filter((at) => at <= other.barTime + other.timeframe * 60);
+    const found = strategy.evaluate(
+      candles.filter((bar) => bar.time <= other.barTime),
+      { slBufferPoints: row.slBufferPoints, entryUntil: row.entryUntil, ...optionsOf(row) },
+      strategy.oneAtATime ? Math.max(0, ...ended) : 0,
+    );
+    if (!found || found.barTime !== other.barTime || found.side !== other.side) return 'NOT_FOUND';
+    const setup = withLevels(found, row);
+    if (setup.entryType === 'MARKET') return '';
+    const levels = { side: setup.side, entryType: setup.entryType ?? 'STOP' as const, spotEntry: setup.entry };
+    const cancelAt = setup.cancelAt ?? setup.stopLoss;
+    const over = (price: number) => entryReached(levels, price) || (setup.side === 'BUY' ? price <= cancelAt : price >= cancelAt);
+    // Reached at any time since: buying now would be late.
+    if (candles.some((bar) => bar.time > other.barTime && (over(bar.high) || over(bar.low)))) return '';
+    const index = broker.indexRef(row.underlying as Underlying);
+    const spot = (await broker.prices(credentials, [index])).get(priceKey(index));
+    if (spot === undefined || over(spot)) return '';
+    if (strategy.oneAtATime && await this.freeFrom(deploymentId, now, row.maxTradesPerDay) === null) {
+      return await this.activeSide(deploymentId)
+        ? 'A new setup is waiting, but this strategy takes one trade at a time and an earlier one is still running.'
+        : 'A new setup is waiting, but the trades per day you allow are used up.';
+    }
+    await this.saveSetup(account, row, setup, now);
+    this.logger.log(`Added a missed setup: ${row.strategyId} ${row.underlying} ${row.timeframe}m.`);
+    return 'ADDED';
   }
 }
