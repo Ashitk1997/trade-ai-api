@@ -10,6 +10,8 @@ import {
   validateBacktestProtectionSettings,
 } from '../strategies/profit-protection-backtest';
 import { barTimeToUtc } from '../strategies/bar-time.util';
+import { PublicMarketBarsService } from '../strategies/public-market-bars.service';
+import { MetaRpcTerminalNotFoundError } from '../brokers/metarpc.types';
 import { PriceBar } from '../strategies/strategy.types';
 import { runCandlestickStrategyBacktest } from './candlestick-backtest.engine';
 import {
@@ -57,6 +59,7 @@ export class CandlestickStrategiesService {
     private readonly telegram: CandlestickTelegramAlertService,
     private readonly dailyReport: CandlestickDailyReportService,
     private readonly brokerAccounts: BrokerAccountService,
+    private readonly publicBars: PublicMarketBarsService,
   ) {
     this.engine = new SignalGenerationEngine(this.pip, this.sl, this.tp, this.rr);
   }
@@ -171,12 +174,11 @@ export class CandlestickStrategiesService {
   }
 
   async runBacktest(ownerId: string, strategyId: CandlestickStrategyId, input: CandlestickBacktestDto) {
-    const account = await this.requireAccount(ownerId, input.accountId);
     const config = await this.getConfig(ownerId, strategyId);
     const symbol = (input.symbol ?? config.symbol).trim().toUpperCase();
     const tf = input.timeframe ?? config.timeframe;
     const maxBars = Math.min(Math.max(input.maxBars ?? 5000, 500), 30_000);
-    const bars = await this.loadBars(account, symbol, timeframeToMinutes(tf), maxBars);
+    const { bars, free } = await this.backtestBars(ownerId, input.accountId, symbol, timeframeToMinutes(tf), maxBars);
     if (bars.length < 100) throw new BadRequestException('Insufficient historical bars for backtest.');
     const spread = input.spread ?? 0;
     const protection = input.profitProtection as BacktestProfitProtection | undefined;
@@ -194,6 +196,7 @@ export class CandlestickStrategiesService {
     const toUtc = barTimeToUtc(bars);
     return {
       ...result,
+      dataSource: free ? `Free data (Yahoo${/^(XAUUSD|GOLD)/.test(symbol) ? ' gold futures, not XAUUSD spot' : ''})` : 'MT5',
       trades: result.trades.map((trade) => ({
         ...trade,
         entryTime: toUtc(trade.entryTime),
@@ -444,15 +447,30 @@ export class CandlestickStrategiesService {
     }
   }
 
-  private async requireAccount(ownerId: string, accountId: string) {
-    if (!isValidObjectId(accountId)) throw new NotFoundException('Broker account not found.');
-    const account = await this.accounts.findOne({
-      _id: accountId,
-      ownerId: new Types.ObjectId(ownerId),
-      connectionStatus: 'CONNECTED',
-    }).exec();
-    if (!account?.terminalId) throw new NotFoundException('Connect an MT5 account first.');
-    return account;
+  /** The user's MT5 candles; without a connected account the free ones. */
+  private async backtestBars(
+    ownerId: string, accountId: string | undefined, symbol: string, minutes: number, maxBars: number,
+  ): Promise<{ bars: PriceBar[]; free: boolean }> {
+    const account = await this.connectedAccount(ownerId, accountId);
+    if (account) {
+      try {
+        return { bars: await this.loadBars(account, symbol, minutes, maxBars), free: false };
+      } catch (error) {
+        if (!(error instanceof MetaRpcTerminalNotFoundError)) throw error;
+      }
+    }
+    const toTime = Math.floor(Date.now() / 1000);
+    const period = minutes * 60;
+    return { bars: await this.publicBars.history(symbol, period, { fromTime: toTime - maxBars * period * 2, toTime, maxBars }), free: true };
+  }
+
+  /** The chosen account when it is connected, else any connected MT5 account of the user. */
+  private async connectedAccount(ownerId: string, accountId?: string) {
+    const connected = {
+      ownerId: new Types.ObjectId(ownerId), platform: 'MT5' as const, connectionStatus: 'CONNECTED' as const, terminalId: { $exists: true, $ne: '' },
+    };
+    const chosen = accountId && isValidObjectId(accountId) ? await this.accounts.findOne({ ...connected, _id: accountId }).exec() : null;
+    return chosen ?? this.accounts.findOne(connected).exec();
   }
 
   private async loadBars(

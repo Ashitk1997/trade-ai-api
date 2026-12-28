@@ -60,3 +60,13 @@ export function aggregateBars(bars: PriceBar[], factor: number): PriceBar[] {
   }
   return out;
 }
+
+/** The largest Yahoo candle that builds `periodSec`, with how far back it goes and how much one call may ask for. */
+export function yahooBaseInterval(periodSec: number, ageSec: number): { interval: string; maxDays: number; daysPerCall: number } {
+  if (periodSec >= 86_400 && ageSec > 729 * 86_400) return { interval: '1d', maxDays: 7_300, daysPerCall: 7_300 };
+  if (periodSec % 3_600 === 0) return { interval: '60m', maxDays: 729, daysPerCall: 729 };
+  for (const minutes of [30, 15, 5]) {
+    if (periodSec % (minutes * 60) === 0) return { interval: `${minutes}m`, maxDays: 59, daysPerCall: 59 };
+  }
+  return { interval: '1m', maxDays: 29, daysPerCall: 7 };
+}

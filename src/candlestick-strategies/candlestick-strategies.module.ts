@@ -8,6 +8,7 @@ import { CandlestickStrategiesController } from './candlestick-strategies.contro
 import { CandlestickStrategiesScheduler } from './candlestick-strategies.scheduler';
 import { CandlestickStrategiesService } from './candlestick-strategies.service';
 import { CandlestickTelegramAlertService } from './candlestick-telegram-alert.service';
+import { PublicMarketBarsService } from '../strategies/public-market-bars.service';
 import { DynamicTakeProfitService } from './core/dynamic-take-profit.service';
 import { PipCalculationService } from './core/pip-calculation.service';
 import { RiskRewardCalculationService } from './core/risk-reward.service';
@@ -53,6 +54,7 @@ import {
     SwingDetectionService,
     RiskRewardCalculationService,
     DynamicTakeProfitService,
+    PublicMarketBarsService,
   ],
   exports: [CandlestickStrategiesService],
 })

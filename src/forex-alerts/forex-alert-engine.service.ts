@@ -39,8 +39,9 @@ type NewSignal = Pick<ForexAlertSignal, 'side' | 'entry' | 'stop' | 'target1' | 
 const istDay = (now: number) => new Date(now * 1000 + 5.5 * 3_600_000).toISOString().slice(0, 10);
 
 /**
- * Telegram alerts of every forex strategy. Candles and prices come from the owner's MT5 account; engines are
- * evaluated with the same code as AI auto trade (evaluateStrategyLive), candlestick patterns with the candlestick
+ * Telegram alerts of every forex strategy. Candles and prices come from the owner's MT5 account, or from
+ * free data while that is not connected (then no MT5 order is placed); engines are evaluated
+ * with the same code as AI auto trade (evaluateStrategyLive), candlestick patterns with the candlestick
  * engine. Paid group: the card, then replies (ACTIVE, TP1, exit). Free group: the entry once FREE_STEP in profit,
  * "++" replies, the target. Only candlestick rows with MT5 auto trade place an order.
  */
@@ -99,12 +100,10 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
   private async follow(now: number): Promise<void> {
     const active = await this.signals.find({ status: { $in: ['WAITING', 'OPEN'] } }).exec();
     if (!active.length) return;
-    const account = await this.market.ownerAccount();
-    if (!account) return;
     const ticks = new Map<string, Tick>();
     for (const symbol of new Set(active.map((signal) => signal.symbol))) {
       try {
-        ticks.set(symbol, await this.market.tick(account, symbol));
+        ticks.set(symbol, await this.market.tick(symbol));
       } catch (error) {
         this.logger.warn(`No price for ${symbol}: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -222,7 +221,9 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
     const row = isValidObjectId(signal.settingId) ? await this.settings.findById(signal.settingId).lean().exec() : null;
     if (!row?.mt5AutoTrade || findForexAlertStrategy(row.strategyId)?.kind !== 'candlestick') return;
     let set: Partial<ForexAlertSignal>;
-    if (!isValidObjectId(row.accountId)) {
+    if ((await this.market.source(signal.symbol)) !== 'MT5') {
+      set = { mt5Error: 'Not placed: the alert came from free prices. Orders need the MT5 price feed.' };
+    } else if (!isValidObjectId(row.accountId)) {
       set = { mt5Error: 'Pick the MT5 account for auto trade.' };
     } else {
       try {
@@ -244,8 +245,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
   private async scan(now: number): Promise<void> {
     const rows = await this.settings.find({ enabled: true }).exec();
     if (!rows.length) return;
-    const account = await this.market.ownerAccount();
-    if (!account) {
+    if ((await this.market.source()) === 'OFF') {
       await this.showError(rows, 'The forex price feed is not connected yet (owner MT5 account).');
       return;
     }
@@ -255,7 +255,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
       const { symbol, timeframe } = group[0];
       let closed: number | undefined;
       try {
-        const bars = await this.market.bars(account, symbol, timeframe, 3);
+        const bars = await this.market.bars(symbol, timeframe, 3);
         closed = bars[bars.length - 2]?.time;
       } catch (error) {
         await this.showError(group, `No ${symbol} candles: ${error instanceof Error ? error.message : String(error)}`);
@@ -270,7 +270,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
         try {
-          await this.evaluate(row, account, closed, now);
+          await this.evaluate(row, closed, now);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (row.lastError !== message) await this.settings.updateOne({ _id: row._id }, { $set: { lastError: message } }).exec();
@@ -285,7 +285,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async evaluate(
-    row: ForexAlertSettingDocument, account: NonNullable<Awaited<ReturnType<ForexMarketService['ownerAccount']>>>, closed: number, now: number,
+    row: ForexAlertSettingDocument, closed: number, now: number,
   ) {
     const seen = { $set: { lastBarTime: closed, lastError: '' } };
     const allowed = await this.access.check(row.ownerId, PLAN_CHECK_MS);
@@ -301,8 +301,8 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     const found = strategy.kind === 'candlestick'
-      ? await this.candlestickSignal(row, account, now)
-      : await this.engineSignal(row, account, closed, now);
+      ? await this.candlestickSignal(row, now)
+      : await this.engineSignal(row, closed, now);
     if (found) {
       const pipSize = pipSizeOf(row.symbol);
       const market = found.entryType === 'MARKET';
@@ -331,17 +331,17 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
 
   /** An engine's live signal on the closed candle: a market entry, or a setup that waits for its break. */
   private async engineSignal(
-    row: ForexAlertSettingDocument, account: NonNullable<Awaited<ReturnType<ForexMarketService['ownerAccount']>>>, closed: number, now: number,
+    row: ForexAlertSettingDocument, closed: number, now: number,
   ): Promise<NewSignal | null> {
     const strategyId = row.strategyId as StrategyId;
-    const tick = await this.market.tick(account, row.symbol);
+    const tick = await this.market.tick(row.symbol);
     const { evaluation } = await this.evaluateLive({
       strategyId,
       symbol: row.symbol,
       timeframe: row.timeframe,
       params: mergeLiveStrategyParams(strategyId, { strategyId }, {}),
       tick,
-      load: (timeframe, maxBars) => this.market.bars(account, row.symbol, timeframe, maxBars),
+      load: (timeframe, maxBars) => this.market.bars(row.symbol, timeframe, maxBars),
     });
     const plan = planFromEvaluation(row.symbol, evaluation, tick);
     const target3 = evaluation.messageTarget3 === undefined ? {} : { target3: evaluation.messageTarget3 };
@@ -360,13 +360,13 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
 
   /** A candlestick pattern on the closed candle: waits for its breakout (or retest). */
   private async candlestickSignal(
-    row: ForexAlertSettingDocument, account: NonNullable<Awaited<ReturnType<ForexMarketService['ownerAccount']>>>, now: number,
+    row: ForexAlertSettingDocument, now: number,
   ): Promise<NewSignal | null> {
     const config = {
       ...defaultCandlestickStrategyConfig(row.strategyId as CandlestickStrategyId),
       enabled: true, symbol: row.symbol, timeframe: minutesToTimeframe(row.timeframe),
     };
-    const bars = await this.market.bars(account, row.symbol, row.timeframe, 400);
+    const bars = await this.market.bars(row.symbol, row.timeframe, 400);
     if (bars.length < 5) return null;
     const pip = pipSizeOf(row.symbol);
     const pattern = this.candles.scanPattern(config, bars, pip);

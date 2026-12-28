@@ -1988,7 +1988,7 @@ export function buildBacktestReport(reportInput: {
     : '';
   const providerNote =
     input.historyProvider === 'public'
-      ? ' Candle source: delayed public feed (not broker MT5). Connect MT5 for exact symbol history.'
+      ? ` Candle source: free Yahoo data, not your broker.${/^(XAUUSD|GOLD)/i.test(input.symbol) ? ' Gold is the futures price (GC=F), which differs from XAUUSD spot by some points.' : ''} Connect MT5 for exact symbol history.`
       : '';
   const protection = input.profitProtection;
   const protectionNote = protection
@@ -2011,7 +2011,7 @@ export function buildBacktestReport(reportInput: {
   const historyNote = !first
     ? `No candles were returned for this symbol.${providerNote}${dayNote}${challengeNote}${swingNote}`
     : toUtc(first.time) > input.fromSec
-      ? `Terminal history starts ${formatIst(toUtc(first.time))}. Dates before that are not in this run.${providerNote}${dayNote}${challengeNote}${swingNote}`
+      ? `${input.historyProvider === 'public' ? 'Free' : 'Terminal'} history starts ${formatIst(toUtc(first.time))}. Dates before that are not in this run.${providerNote}${dayNote}${challengeNote}${swingNote}`
       : `Simulated on ${input.bars.length} candles from ${formatIst(toUtc(first.time))} to ${formatIst(toUtc(last.time))}. Not live performance.${providerNote}${dayNote}${challengeNote}${swingNote}`;
   const period = barPeriodSeconds(input.preset.timeframe);
   const stale = !last || toUtc(last.time) + period * 3 < input.toSec;

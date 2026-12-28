@@ -733,10 +733,15 @@ export class StrategiesService {
         if (telemetry) telemetry.usedPublicFallback = true;
       }
     }
-    const raw = await this.publicBars.load(trimmed, timeframe, query.maxBars);
-    const from = query.fromTime ?? 0;
-    const to = query.toTime ?? Number.MAX_SAFE_INTEGER;
-    return raw.filter((bar) => bar.time >= from && bar.time <= to);
+    const period = barPeriodSeconds(timeframe);
+    const toTime = query.toTime ?? Math.floor(Date.now() / 1000);
+    if (period > 86_400) {
+      const raw = await this.publicBars.load(trimmed, timeframe, query.maxBars);
+      return raw.filter((bar) => bar.time >= (query.fromTime ?? 0) && bar.time <= toTime);
+    }
+    return this.publicBars.history(trimmed, period, {
+      fromTime: query.fromTime ?? toTime - query.maxBars * period * 2, toTime, maxBars: query.maxBars,
+    });
   }
 
   private async findConnectedAccount(ownerId: string) {

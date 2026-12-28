@@ -62,8 +62,10 @@ export class UpsertCandlestickConfigDto {
 }
 
 export class CandlestickBacktestDto {
+  /** Without a connected MT5 account the backtest uses free data. */
+  @IsOptional()
   @IsString()
-  accountId!: string;
+  accountId?: string;
 
   @IsOptional()
   @IsString()

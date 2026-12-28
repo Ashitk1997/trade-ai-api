@@ -9,8 +9,25 @@ Code: `src/forex-alerts/`. Tests: `npm test -- src/forex-alerts`.
 
 ## Prices
 
-Candles and live prices come from the owner's MT5 account: the super admin's connected MT5 accounts, paper first. The
-page shows "MT5 prices off" when no such account is connected; nothing is scanned then.
+Candles and live prices come from the owner's MT5 account: the super admin's connected MT5 accounts, paper first.
+Without one, or when it fails for a symbol for a minute, free data takes over until MT5 answers again. The page shows
+which one is used (`feedSource`: `MT5`, `FREE`, `OFF`). `FOREX_FREE_DATA=off` switches free data off.
+
+| Symbol | Free live price | Free candles |
+| --- | --- | --- |
+| XAUUSD | Swissquote public quotes | Built here from the live price (see below) |
+| EURUSD, GBPUSD, USDJPY | Swissquote, else Yahoo | Yahoo |
+| BTCUSD | Yahoo (one price, no spread) | Yahoo |
+
+- Yahoo's gold is the futures price and 10 minutes late, so it is never used for alerts.
+- Gold is read every 5 seconds all the time and kept as 1-minute candles for 60 days (`forex_free_minutes`). The last
+  closed candles read from MT5 are kept too (`forex_bar_snapshots`) and the own minutes continue them.
+- A hole of more than 5 minutes (server stopped, no price) drops what is before it. Until there are enough candles the
+  row shows "still being collected" and sends nothing.
+- Free candles use the broker's server clock (`forex_feed_state`), so a change of source neither repeats nor skips a
+  candle.
+- Alerts found on free prices place no MT5 order.
+- Both sources are public pages without a contract: they can change or stop, so they are only a reserve.
 
 ## What is sent
 

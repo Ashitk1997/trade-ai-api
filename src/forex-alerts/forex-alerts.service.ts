@@ -119,13 +119,13 @@ export class ForexAlertsService implements OnModuleInit {
   }
 
   async overview(ownerId: string) {
-    const [planAllowed, channel, rows, recent, closed, account, mt5Accounts] = await Promise.all([
+    const [planAllowed, channel, rows, recent, closed, feedSource, mt5Accounts] = await Promise.all([
       this.access.check(ownerId),
       this.channels.findOne({ ownerId }).lean().exec(),
       this.settings.find({ ownerId }).sort({ createdAt: 1 }).lean().exec(),
       this.signals.find({ ownerId }).sort({ createdAt: -1 }).limit(50).lean().exec(),
       this.signals.find({ ownerId, status: 'CLOSED' }).select('settingId pips').lean().exec(),
-      this.market.ownerAccount().catch(() => null),
+      this.market.source().catch(() => 'OFF' as const),
       isValidObjectId(ownerId)
         ? this.accounts.find({ ownerId: new Types.ObjectId(ownerId), platform: 'MT5' }).select('displayName brokerName accountLogin').lean().exec()
         : Promise.resolve([]),
@@ -141,7 +141,8 @@ export class ForexAlertsService implements OnModuleInit {
     const nameOf = (id: string) => findForexAlertStrategy(id)?.name ?? id;
     return {
       planAllowed: planAllowed !== false,
-      feedConnected: Boolean(account),
+      feedConnected: feedSource === 'MT5',
+      feedSource,
       telegramConfigured: this.sender.configured(),
       channel: {
         telegramChatId: channel?.telegramChatId ?? '', freeChatId: channel?.freeChatId ?? '', premiumLink: channel?.premiumLink ?? '',

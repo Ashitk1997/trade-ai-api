@@ -42,9 +42,9 @@ describe('Forex Strategies alerts', () => {
   const sent: Array<{ chat: string; text: string; html: string; id: number; replyTo?: number }> = [];
   let nextId = 1;
   const shown = (html: string) => html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-  const market = { tick: { bid: 2650, ask: 2650.2 }, bars: [{ time: 100 }, { time: 200 }, { time: 300 }], evaluation: { signal: 'HOLD' } as LiveSignalEvaluation };
+  const market = { source: 'MT5', tick: { bid: 2650, ask: 2650.2 }, bars: [{ time: 100 }, { time: 200 }, { time: 300 }], evaluation: { signal: 'HOLD' } as LiveSignalEvaluation };
   const marketService = {
-    ownerAccount: async () => ({ platform: 'MT5', terminalId: 't1' }),
+    source: async () => market.source,
     bars: async () => market.bars,
     tick: async () => market.tick,
   };
@@ -85,6 +85,7 @@ describe('Forex Strategies alerts', () => {
     orders.length = 0;
     market.tick = { bid: 2650, ask: 2650.2 };
     market.evaluation = { signal: 'HOLD' };
+    market.source = 'MT5';
     engine = new ForexAlertEngineService(
       channels, settings, signals, marketService as unknown as ForexMarketService, access as unknown as ForexAlertAccess,
       sender as unknown as AlertSender, brokerAccounts as unknown as BrokerAccountService,
@@ -209,6 +210,26 @@ describe('Forex Strategies alerts', () => {
     await engine.tick(utc('10:30:00'));
     expect(first(0)).toBe('❎ SETUP CANCELLED  ·  #BUE');
     expect(sent[0].text).toContain('Entry not reached in time');
+  });
+
+  it('on free prices the alert goes but no MT5 order; the page shows the source', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    const account = new mongoose.Types.ObjectId().toString();
+    const row = await addSetting({ strategyId: 'BULLISH_ENGULFING', symbol: 'EURUSD', timeframe: 15, mt5AutoTrade: true, accountId: account });
+    await signals.create({
+      ownerId: 'u1', settingId: String(row._id), strategyId: 'BULLISH_ENGULFING', symbol: 'EURUSD', timeframe: 15, side: 'BUY', key: 'f',
+      tradingDay: '2026-12-16', status: 'WAITING', entryType: 'STOP', entry: 1.085, stop: 1.083, target1: 1.087, target: 1.089, pipSize: 0.0001,
+    });
+    market.source = 'FREE';
+    market.tick = { bid: 1.08508, ask: 1.0851 };
+    await engine.tick(utc('10:00:00'));
+    expect(first(0)).toBe('✅ ACTIVE  ·  #BUE');
+    expect(orders).toHaveLength(0);
+    expect((await signals.findOne({ key: 'f' }).lean())!.mt5Error).toContain('free prices');
+    expect(await service.overview('u1')).toMatchObject({ feedConnected: false, feedSource: 'FREE' });
+    market.source = 'OFF';
+    await engine.tick(utc('10:05:00'));
+    expect((await settings.findById(row._id))!.lastError).toContain('not connected');
   });
 
   it('closes what is open at the Friday close', async () => {
