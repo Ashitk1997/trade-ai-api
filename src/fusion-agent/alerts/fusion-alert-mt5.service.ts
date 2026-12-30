@@ -117,8 +117,8 @@ export class FusionAlertMt5Service {
     const r = await this.mt5.executeWithTargets(ownerId, signal, free, {
       groupId: 'fusion-agent',
       messageId,
-      // SL trail: the last target must be at the broker, nothing else ends the trade in profit.
-      omitTakeProfit: !settings.slTrail && settings.mt5AutoTradeOmitTakeProfit !== false,
+      // SL trail or no profit protection: the last target must be at the broker, nothing else ends the trade in profit.
+      omitTakeProfit: !settings.slTrail && free.every((t) => t.profitProtect?.enabled) && settings.mt5AutoTradeOmitTakeProfit !== false,
       tolerancePoints: fusionEntryTolerancePrice(result.symbol, tolPips),
       updateLinkOnError: false,
     });
@@ -127,7 +127,8 @@ export class FusionAlertMt5Service {
       mt5AutoTradeAt: new Date(),
     };
     if (r.executions.length) {
-      patch.mt5TradeExecutions = r.executions;
+      const off = new Set(free.filter((t) => !t.profitProtect?.enabled).map((t) => t.accountId));
+      patch.mt5TradeExecutions = r.executions.map((e) => (off.has(String(e.accountId)) ? { ...e, profitProtectOff: true } : e));
       patch.mt5AutoTradeError = undefined;
       this.logger.log(
         `Fusion MT5 ${result.symbol} ${result.decision} alert=${alertId} tickets=${r.executions.map(e => e.tradeTicket).join(',')}`,

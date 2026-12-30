@@ -32,13 +32,11 @@ export function fusionAiProfitProtect(
   const lossGuard = normalizeLossGuard(raw?.lossGuard);
   const rows = normalizeReentrySlRows(raw?.reEntrySlBySymbol);
   const bySymbol = rows ? { reEntrySlBySymbol: rows } : {};
-  if (!enabled) {
-    return { ...FUSION_AI_PROFIT_PROTECT_DEFAULTS, ...bySymbol, enabled: false, lossGuard };
-  }
   return {
     lossGuard,
     ...FUSION_AI_PROFIT_PROTECT_DEFAULTS,
-    enabled: true,
+    /** Off keeps the numbers, so switching it on again brings them back. */
+    enabled,
     bookPct: raw?.bookPct ?? FUSION_AI_PROFIT_PROTECT_DEFAULTS.bookPct,
     bookVolumePct: raw?.bookVolumePct ?? FUSION_AI_PROFIT_PROTECT_DEFAULTS.bookVolumePct,
     fullCloseRetracePct: raw?.fullCloseRetracePct ?? FUSION_AI_PROFIT_PROTECT_DEFAULTS.fullCloseRetracePct,

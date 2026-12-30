@@ -98,6 +98,31 @@ describe('Fusion SL trail', () => {
     expect(modifyOrder).not.toHaveBeenCalled();
   });
 
+  it('profit protection off when opened: nothing is booked, only the broker SL and TP end the trade', async () => {
+    setup(0.1, 'BUY', { enabled: false });
+    exec.profitProtectOff = true;
+    for (const price of [4009, 4003, 4010, 4021, 4004]) { bid = price; await run(false); }
+    expect(closePosition).not.toHaveBeenCalled();
+    expect(modifyOrder).not.toHaveBeenCalled();
+  });
+
+  it('profit protection switched off later: a running trade without a TP is still booked, but not entered again', async () => {
+    setup(0.01, 'BUY', { enabled: false, reEntryEnabled: true });
+    bid = 4009;
+    await run(false);
+    bid = 4003;
+    await run(false);
+    expect(closePosition).toHaveBeenCalledTimes(1);
+    expect(exec.profitProtectPhase).toBe('COMPLETE');
+  });
+
+  it('profit protection switched on later leaves a trade opened without it alone', async () => {
+    setup(0.1);
+    exec.profitProtectOff = true;
+    for (const price of [4009, 4003, 4010]) { bid = price; await run(false); }
+    expect(closePosition).not.toHaveBeenCalled();
+  });
+
   it('does not close a second half when the answer of the first close was lost', async () => {
     setup(0.1);
     closePosition.mockImplementationOnce(async () => { pos.volume = 0.05; throw new Error('timeout'); });

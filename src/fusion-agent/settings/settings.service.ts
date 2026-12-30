@@ -277,18 +277,20 @@ export class SettingsService {
     if (dto.mt5AutoTradeAccounts !== undefined) {
       const rows = Array.isArray(dto.mt5AutoTradeAccounts) ? dto.mt5AutoTradeAccounts : [];
       const withPp: AutoTradeAccountVolumeInput[] = [];
+      const off = new Set<string>();
       for (const row of rows as Array<{ accountId?: string; volume: number; profitProtect?: Record<string, unknown> }>) {
         const accountId = String(row.accountId ?? '').trim();
         if (!accountId) continue;
-        const pp = row.profitProtect;
-        withPp.push({
-          accountId,
-          volume: row.volume,
-          profitProtect: fusionAiProfitProtect(pp as Parameters<typeof fusionAiProfitProtect>[0]),
-        });
+        const pp = row.profitProtect ?? doc.mt5AutoTradeAccounts?.find((one) => String(one.accountId) === accountId)?.profitProtect;
+        const profitProtect = fusionAiProfitProtect(pp as Parameters<typeof fusionAiProfitProtect>[0]);
+        if (!profitProtect.enabled) off.add(accountId);
+        // Saved as on, then marked off below: the shared code drops the numbers of a protection that is off.
+        withPp.push({ accountId, volume: row.volume, profitProtect: { ...profitProtect, enabled: true } });
       }
       if (withPp.length > 0) {
-        doc.mt5AutoTradeAccounts = normalizeAutoTradeAccountRows(withPp, doc.mt5AutoTradeAccounts) as AlertSettingsDoc['mt5AutoTradeAccounts'];
+        doc.mt5AutoTradeAccounts = normalizeAutoTradeAccountRows(withPp, doc.mt5AutoTradeAccounts).map((row) => (
+          off.has(String(row.accountId)) ? { ...row, profitProtect: { ...row.profitProtect!, enabled: false } } : row
+        )) as AlertSettingsDoc['mt5AutoTradeAccounts'];
       } else if (dto.mt5AutoTradeEnabled === false) {
         doc.mt5AutoTradeAccounts = [];
       }

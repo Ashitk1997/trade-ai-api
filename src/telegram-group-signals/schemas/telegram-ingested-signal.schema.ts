@@ -88,6 +88,10 @@ export class TelegramSignalTradeExecution {
   @Prop()
   ladderTp2ClosedAt?: Date;
 
+  /** Fusion: opened with the profit protection switched off, so the broker holds the TP. Switching it on later does not change it. */
+  @Prop()
+  profitProtectOff?: boolean;
+
   /** SL trail: failed tries to close half at TP1. */
   @Prop()
   slTrailTries?: number;

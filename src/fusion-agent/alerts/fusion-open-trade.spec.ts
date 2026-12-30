@@ -15,6 +15,7 @@ async function run(opts: {
   noEarlier?: boolean;
   live?: Record<string, { ticket: number; comment?: string }[]>;
   unreadable?: boolean;
+  protect?: boolean;
 }) {
   const earlier = opts.noEarlier ? [] : [{ _id: OLD, mt5TradeExecutions: opts.executions ?? [] }];
   const chain: Record<string, unknown> = {};
@@ -22,7 +23,7 @@ async function run(opts: {
   chain.lean = async () => earlier;
   const find = jest.fn(() => chain);
   const updateOne = jest.fn(async (..._args: any[]) => undefined);
-  const execute = jest.fn(async (..._args: any[]) => ({ executions: [{ tradeTicket: 9 }] }));
+  const execute = jest.fn(async (..._args: any[]) => ({ executions: [{ tradeTicket: 9, accountId: A }] }));
   const readLiveOrders = jest.fn(async (_o: string, id: string) => {
     if (opts.unreadable) throw new Error('offline');
     return opts.live?.[id] ?? [];
@@ -35,13 +36,15 @@ async function run(opts: {
   );
   await service.maybeExecuteNewAlert('owner', NEW, result, {
     mt5AutoTradeEnabled: true,
-    mt5AutoTradeAccounts: [{ accountId: A, volume: 0.01 }, { accountId: B, volume: 0.01 }],
+    mt5AutoTradeAccounts: [{ accountId: A, volume: 0.01, profitProtect: { enabled: opts.protect } }, { accountId: B, volume: 0.01 }],
   } as never);
   return {
     accounts: (execute.mock.calls[0]?.[2] ?? []).map((t: { accountId: string }) => t.accountId),
     error: updateOne.mock.calls.map((c) => c[1].$set?.mt5AutoTradeError).find(Boolean) as string | undefined,
     find,
     readLiveOrders,
+    omitTakeProfit: execute.mock.calls[0]?.[3]?.omitTakeProfit,
+    saved: updateOne.mock.calls.map((c) => c[1].$set?.mt5TradeExecutions).find(Boolean),
   };
 }
 
@@ -74,6 +77,15 @@ describe('Fusion auto-trade with a trade already running', () => {
     const r = await run({ noEarlier: true });
     expect(r.accounts).toEqual([A, B]);
     expect(r.readLiveOrders).not.toHaveBeenCalled();
+  });
+
+  it('sends the TP to the broker and marks the trade when the profit protection is off', async () => {
+    const off = await run({ noEarlier: true, protect: false });
+    expect(off.omitTakeProfit).toBe(false);
+    expect(off.saved).toEqual([{ tradeTicket: 9, accountId: A, profitProtectOff: true }]);
+    const on = await run({ noEarlier: true });
+    expect(on.omitTakeProfit).toBe(true);
+    expect(on.saved).toEqual([{ tradeTicket: 9, accountId: A }]);
   });
 
   it('counts a trade waiting for automatic re-entry as running', async () => {

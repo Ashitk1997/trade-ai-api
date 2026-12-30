@@ -106,11 +106,19 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
     fusionTargets: TelegramAutoTradeTarget[],
     accountId: string,
     slTrail: boolean,
+    openedOff: boolean,
   ): { target: TelegramAutoTradeTarget; settings: ReturnType<typeof normalizeProfitProtectSettings> } | null {
     const row = fusionTargets.find((t) => t.accountId === accountId);
-    if (!row?.profitProtect || !(slTrail || protectionActive(row.profitProtect))) return null;
+    if (!row?.profitProtect) return null;
     // Fusion already normalised these (its own defaults); re-normalising would swap in Telegram defaults.
-    return { target: row, settings: row.profitProtect };
+    // A trade keeps the rule it was opened with: without protection its TP is at the broker, with it there may be none.
+    // Only a new entry after a profit book stops at once when the protection is switched off.
+    const settings = {
+      ...row.profitProtect,
+      enabled: !openedOff,
+      reEntryEnabled: row.profitProtect.enabled && row.profitProtect.reEntryEnabled,
+    };
+    return slTrail || protectionActive(settings) ? { target: row, settings } : null;
   }
 
   private targetSettings(
@@ -255,11 +263,11 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
         const exec = executions[i];
         const signalSl = exec.smartStopLoss ?? row.payload.stopLoss;
         if (signalSl == null || signalSl <= 0) continue;
-        const takeProfit = exec.smartTakeProfit ?? (omitTp ? undefined : resolveBrokerTakeProfit(row.payload));
+        const takeProfit = exec.smartTakeProfit ?? (omitTp && !exec.profitProtectOff ? undefined : resolveBrokerTakeProfit(row.payload));
         const finalTp = takeProfit ?? resolveFinalSignalTargetPrice(row.payload);
         const accountId = String(exec.accountId);
         const mapped = fusionTargets
-          ? this.targetSettingsFromFusion(fusionTargets, accountId, Boolean(row.slTrail))
+          ? this.targetSettingsFromFusion(fusionTargets, accountId, Boolean(row.slTrail), Boolean(exec.profitProtectOff))
           : this.targetSettings(link, accountId);
         if (!mapped) continue;
         const { target, settings } = mapped;
