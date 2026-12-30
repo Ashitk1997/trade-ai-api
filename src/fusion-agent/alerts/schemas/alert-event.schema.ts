@@ -41,6 +41,10 @@ export class AlertEvent {
   @Prop() socialDetail?: string;
   @Prop() telegramSentAt?: Date;
   @Prop() telegramMessageId?: number;
+  /** The Telegram group the alert is in. */
+  @Prop() telegramChatId?: string;
+  /** The group already had this alert from another account: message id and time are that one's, and nothing more is sent for this row. */
+  @Prop() telegramRepeat?: boolean;
   @Prop() exitPrice?: number;
   @Prop() telegramTp1At?: Date;
   @Prop() telegramTp2At?: Date;

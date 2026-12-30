@@ -359,6 +359,15 @@ describe('take profit and break-even', () => {
     expect(result.signals[0].trade).toMatchObject({ exit: 'SL', exitPrice: 2012, points: -3 });
   });
 
+  it('SL trail: halfway to the only target the stop moves to the entry; off, the SL is hit', () => {
+    const rows: Ohlc[] = [...BUY_SETUP_HEAD, FILL, [2016, 2034, 2016, 2033], [2033, 2033.5, 2010, 2011]];
+    const on = tuesday(rows, 2011, { slTrail: true }).signals[0];
+    expect(on).toMatchObject({ stepTarget: 2032.5, stepAt: tueBar(5), trade: { exitPrice: 2015 } });
+    expect(tuesday(rows, 2011).signals[0].trade).toMatchObject({ exit: 'SL', exitPrice: 2012 });
+    expect(resolveLsfSettings({ slTrail: 1 }).slTrail).toBe(true);
+    expect(resolveLsfSettings({}).slTrail).toBe(false);
+  });
+
   it('maps takeProfitR and breakEvenAtR params', () => {
     expect(resolveLsfSettings({})).toMatchObject({ takeProfitRewardMultiple: 0, breakEvenAtR: 1, exitTarget: 2, fibAnchor: 'PD', fibTargets: FIB4 });
     expect(resolveLsfSettings({ takeProfitR: 0, breakEvenAtR: 0 })).toMatchObject({ takeProfitRewardMultiple: 0, breakEvenAtR: 0 });

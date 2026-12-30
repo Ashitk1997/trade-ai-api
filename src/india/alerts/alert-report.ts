@@ -103,8 +103,18 @@ const inr = (value: number) => `${value < 0 ? '−' : value > 0 ? '+' : ''}₹${
 const pts = (value: number) => `${value < 0 ? '−' : value > 0 ? '+' : ''}${Math.abs(Math.round(value * 100) / 100)}`;
 const toneOf = (value?: number) => (value === undefined || value === 0 ? '#cbd5e1' : value > 0 ? GREEN : RED);
 
+/** Other words for the same card, e.g. the India Fusion AI paper trades. */
+export interface ReportWords {
+  heading: string;
+  title: string;
+  moneyNote: string;
+}
+const ALERT_WORDS: ReportWords = {
+  heading: 'INDIA INDEX OPTIONS', title: 'Daily Alerts Report', moneyNote: 'P&L for 1 lot = option points × lot size',
+};
+
 /** The report as an SVG card (dark, like the Telegram alerts). */
-export function reportSvg(report: DailyReport, groupName = ''): string {
+export function reportSvg(report: DailyReport, groupName = '', words: ReportWords = ALERT_WORDS): string {
   const W = 1520;
   const pad = 48;
   const rowH = 58;
@@ -169,7 +179,7 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
   const notes = [
     report.cancelled ? `${report.cancelled} setup${report.cancelled === 1 ? '' : 's'} cancelled before the entry` : '',
     report.unpriced ? `${report.unpriced} without an option price (not in the totals)` : '',
-    'P&L for 1 lot = option points × lot size',
+    words.moneyNote,
     'HIGH = best option price after the entry, before the exit',
   ].filter(Boolean).join('   ·   ');
 
@@ -180,8 +190,8 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
   </defs>
   <rect width="${W}" height="${H}" fill="url(#bg)"/>
   <rect x="0" y="0" width="${W}" height="8" fill="url(#band)"/>
-  ${text(pad, 78, 'INDIA INDEX OPTIONS', 20, GOLD, 700)}
-  ${text(pad, 126, 'Daily Alerts Report', 40, '#f8fafc', 700)}
+  ${text(pad, 78, words.heading, 20, GOLD, 700)}
+  ${text(pad, 126, words.title, 40, '#f8fafc', 700)}
   ${text(W - pad, 78, dayTitle(report.day), 22, '#e2e8f0', 600, 'end')}
   ${groupName ? text(W - pad, 112, groupName, 18, '#8aa0bd', 400, 'end') : ''}
   ${tileSvg}
@@ -196,6 +206,6 @@ export function reportSvg(report: DailyReport, groupName = ''): string {
 }
 
 /** The report as a PNG. */
-export async function reportPng(report: DailyReport, groupName = ''): Promise<Buffer> {
-  return sharp(Buffer.from(reportSvg(report, groupName))).png().toBuffer();
+export async function reportPng(report: DailyReport, groupName = '', words?: ReportWords): Promise<Buffer> {
+  return sharp(Buffer.from(reportSvg(report, groupName, words))).png().toBuffer();
 }

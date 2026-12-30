@@ -597,6 +597,8 @@ export function scanXauusdMrpcScalpSetups(
   symbol: string,
   spread = 0.35,
   entrySec: number = XAUUSD_MRPC_PERIOD_SEC.M5,
+  /** Only signal candles that close from here on: live needs just the last one. */
+  fromSec = 0,
 ): XauusdMrpcScalpSetup[] {
   const setups: XauusdMrpcScalpSetup[] = [];
   const cfg = readXauusdMrpcScalpConfig();
@@ -606,6 +608,7 @@ export function scanXauusdMrpcScalpSetups(
   for (let i = 80; i < full.m5.length; i += 1) {
     const t = full.m5[i].time;
     const closedAt = t + entrySec;
+    if (closedAt < fromSec) continue;
     const m5 = closedBars(full.m5, entrySec, closedAt);
     // The quick check first: most candles stop here.
     if (!m5MomentumSide(m5)) continue;
@@ -674,6 +677,7 @@ export function xauusdMrpcScalpSetupsToRaw(
     timeframe: 'M5',
     bars,
     entryAtBarOpen: true,
+    reason: s.reasons.join(' · '),
   }));
 }
 

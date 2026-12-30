@@ -25,6 +25,8 @@ export class CreateForexAlertDto {
   @IsOptional() @IsBoolean() mt5AutoTrade?: boolean;
   @IsOptional() @IsString() @MaxLength(40) accountId?: string;
   @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01) @Max(100) lots?: number;
+  /** SL trail of the MT5 order. */
+  @IsOptional() @IsBoolean() slTrail?: boolean;
 }
 
 export class UpdateForexAlertDto {
@@ -34,6 +36,8 @@ export class UpdateForexAlertDto {
   @IsOptional() @IsBoolean() mt5AutoTrade?: boolean;
   @IsOptional() @IsString() @MaxLength(40) accountId?: string;
   @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01) @Max(100) lots?: number;
+  /** SL trail of the MT5 order. */
+  @IsOptional() @IsBoolean() slTrail?: boolean;
 }
 
 export class TestForexAlertDto {

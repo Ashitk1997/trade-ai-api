@@ -54,6 +54,8 @@ export interface LsfSettings {
   exitTarget: number;
   /** Move SL to entry once a candle closes this many R in profit. 0 = off. */
   breakEvenAtR: number;
+  /** SL trail (strategies/sl-trail.ts) in place of the break-even at R. */
+  slTrail: boolean;
 }
 
 export interface LsfTradingDay {
@@ -147,6 +149,8 @@ export interface LsfTradeState {
   resolution?: 'LTF' | 'CONSERVATIVE';
   /** The trade was closed by the break-even stop (SL moved to entry). */
   breakEven?: boolean;
+  /** SL trail: points of the half closed at the step and of the rest (`points` counts them half and half). */
+  parts?: { step: number; rest: number };
   /** Best price reached while the trade was open (before the exit), and its distance from the fill. */
   maxFavorablePrice?: number;
   maxFavorablePoints?: number;
@@ -176,6 +180,9 @@ export interface LsfSignal {
   initialStopLoss: number;
   /** Close time of the candle that moved the stop to entry. */
   breakEvenAt?: number;
+  /** SL trail: where half is closed, and the candle that reached it. */
+  stepTarget?: number;
+  stepAt?: number;
   createdAt: number;
   createdBarIndex: number;
   filledBarIndex?: number;

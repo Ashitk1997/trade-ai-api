@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { AlertSender } from '../india/alerts/alert-sender.service';
 import { buildForexReport, forexReportPng, ForexDailyReport } from './forex-alert-report';
 import { ForexAlertChannel, ForexAlertSignal } from './forex-alert.schemas';
@@ -31,6 +32,8 @@ export class ForexAlertReportService implements OnModuleInit, OnModuleDestroy {
     @InjectModel(ForexAlertChannel.name) private readonly channels: Model<ForexAlertChannel>,
     @InjectModel(ForexAlertSignal.name) private readonly signals: Model<ForexAlertSignal>,
     private readonly sender: AlertSender,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   onModuleInit() {
@@ -63,6 +66,7 @@ export class ForexAlertReportService implements OnModuleInit, OnModuleDestroy {
     try {
       const owners = await this.signals.distinct('ownerId', { entryAt: dayBounds(clock.day) }).exec();
       for (const ownerId of owners as string[]) {
+        if (this.rules && !(await this.rules.telegram(ownerId))) continue;
         const channel = await this.channels.findOneAndUpdate(
           { ownerId, telegramChatId: { $ne: '' }, reportDay: { $ne: clock.day } },
           { $set: { reportDay: clock.day } },

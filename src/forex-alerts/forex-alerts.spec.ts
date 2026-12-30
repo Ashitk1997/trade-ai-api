@@ -1,3 +1,4 @@
+import type { StrategyAccessService } from '../access/strategy-access.service';
 import 'reflect-metadata';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose, { Connection, Model } from 'mongoose';
@@ -26,6 +27,17 @@ jest.setTimeout(120_000);
 
 // Wednesday 2026-12-16, UTC
 const utc = (time: string, day = '2026-12-16') => Date.parse(`${day}T${time}Z`) / 1000;
+
+/** The owner's switches as the services ask them. */
+const switches = { off: [] as string[], telegram: true };
+const rules = {
+  of: async () => ({ owner: false, telegram: switches.telegram, allows: (_market: string, id: string) => !switches.off.includes(id) }),
+  allows: async (_owner: string, _market: string, id: string) => !switches.off.includes(id),
+  telegram: async () => switches.telegram,
+  assertStrategy: async (_owner: string, _market: string, id: string) => { if (switches.off.includes(id)) throw new Error('STRATEGY_OFF'); },
+  assertTelegram: async () => { if (!switches.telegram) throw new Error('TELEGRAM_OFF'); },
+  assertChat: async (_owner: string, next?: string) => { if (next && !switches.telegram) throw new Error('TELEGRAM_OFF'); },
+} as unknown as StrategyAccessService;
 
 describe('Forex Strategies alerts', () => {
   let mongo: MongoMemoryServer;
@@ -88,13 +100,14 @@ describe('Forex Strategies alerts', () => {
     market.source = 'MT5';
     engine = new ForexAlertEngineService(
       channels, settings, signals, marketService as unknown as ForexMarketService, access as unknown as ForexAlertAccess,
-      sender as unknown as AlertSender, brokerAccounts as unknown as BrokerAccountService,
+      sender as unknown as AlertSender, brokerAccounts as unknown as BrokerAccountService, rules,
     );
     engine.evaluateLive = async () => ({ evaluation: market.evaluation });
     service = new ForexAlertsService(
       channels, settings, signals, candlestickConfigs, accounts, autoTrade, access as unknown as ForexAlertAccess, sender as unknown as AlertSender,
-      marketService as unknown as ForexMarketService, config as unknown as ConfigService,
+      marketService as unknown as ForexMarketService, config as unknown as ConfigService, rules,
     );
+    Object.assign(switches, { off: [], telegram: true });
     service.sampleGapMs = 0;
   });
 
@@ -102,6 +115,59 @@ describe('Forex Strategies alerts', () => {
     ownerId: 'u1', strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 240, enabled: true, telegramChatId: '', lastBarTime: 100, ...extra,
   });
   const first = (index: number) => sent[index].text.split('\n')[0];
+
+  it('owner switch: a strategy that is off gives no new signal, but an open one still goes to its target', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    await addSetting();
+    market.evaluation = { signal: 'BUY', stopLoss: 2645, takeProfit1: 2655, takeProfit2: 2660, alertKey: 'gs:1' };
+    await engine.tick(utc('10:00:00'));
+    switches.off = ['GOLD_SCALP'];
+    market.tick = { bid: 2661, ask: 2661.2 };
+    await engine.tick(utc('10:00:20'));
+    expect((await signals.findOne().lean())!).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET' });
+
+    await settings.updateMany({}, { $set: { lastBarTime: 100 } });
+    market.evaluation = { signal: 'BUY', stopLoss: 2645, takeProfit1: 2655, takeProfit2: 2680, alertKey: 'gs:2' };
+    await engine.tick(utc('10:05:00'));
+    expect(await signals.countDocuments()).toBe(1);
+    expect((await settings.findOne().lean())!.lastError).toMatch(/switched off by the platform owner/);
+
+    // Hidden on the page, and it cannot be added or switched on again.
+    const page = await service.overview('u1');
+    expect(page.settings).toEqual([]);
+    expect(page.options.strategies.map(({ id }) => id)).not.toContain('GOLD_SCALP');
+    expect(page.options.strategies.length).toBeGreaterThan(5);
+    await expect(service.create('u1', { strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 240 } as never)).rejects.toThrow('STRATEGY_OFF');
+  });
+
+  it('owner switch: a setup still waiting when its strategy goes off is cancelled without a message', async () => {
+    const row = await addSetting();
+    await signals.create({
+      ownerId: 'u1', settingId: String(row._id), strategyId: 'GOLD_SCALP', symbol: 'XAUUSD', timeframe: 240, side: 'BUY', status: 'WAITING', key: 'w',
+      entry: 2650, stop: 2645, target1: 2655, target: 2660, entryType: 'STOP', tradingDay: '2026-01-01', pipSize: 0.1, expiresAt: utc('23:00:00'),
+    });
+    switches.off = ['GOLD_SCALP'];
+    await engine.tick(utc('10:00:00'));
+    expect((await signals.findOne().lean())!).toMatchObject({ status: 'CANCELLED', exitReason: 'STOPPED' });
+    expect(sent).toHaveLength(0);
+  });
+
+  it('owner switch: without Telegram settings signals are made and followed, but nothing is sent, and no group can be set', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: '-100777' });
+    await addSetting({ telegramChatId: '-100555' });
+    switches.telegram = false;
+    market.evaluation = { signal: 'BUY', stopLoss: 2645, takeProfit1: 2655, takeProfit2: 2660, alertKey: 'gs:1' };
+    await engine.tick(utc('10:00:00'));
+    market.tick = { bid: 2654.5, ask: 2654.7 };
+    await engine.tick(utc('10:00:20'));
+    market.tick = { bid: 2661, ask: 2661.2 };
+    await engine.tick(utc('10:00:40'));
+    expect((await signals.findOne().lean())!).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET' });
+    expect(sent).toHaveLength(0);
+    expect((await settings.findOne().lean())!.lastError).toBe('');
+    await expect(service.setChannel('u1', { telegramChatId: '-1009' })).rejects.toThrow('TELEGRAM_OFF');
+    await expect(service.test('u1', {})).rejects.toThrow('TELEGRAM_OFF');
+  });
 
   it('engine: one ACTIVE card, free group steps of $2 up to the target, TP1 and TP2 as replies; no lots', async () => {
     await channels.create({ ownerId: 'u1', telegramChatId: '-100123', freeChatId: '-100777', premiumLink: 'https://t.me/+vip' });
@@ -210,6 +276,35 @@ describe('Forex Strategies alerts', () => {
     await engine.tick(utc('10:30:00'));
     expect(first(0)).toBe('❎ SETUP CANCELLED  ·  #BUE');
     expect(sent[0].text).toContain('Entry not reached in time');
+  });
+
+  it.each([[0.2, [0.1]], [0.01, []]])('SL trail of the MT5 order, %f lots: half closed halfway, SL to the entry, the alert is unchanged', async (lots, halves) => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    const accountId = new mongoose.Types.ObjectId().toString();
+    const row = await addSetting({ strategyId: 'BULLISH_ENGULFING', symbol: 'EURUSD', timeframe: 15, mt5AutoTrade: true, accountId, lots, slTrail: true });
+    await signals.create({
+      ownerId: 'u1', settingId: String(row._id), strategyId: 'BULLISH_ENGULFING', symbol: 'EURUSD', timeframe: 15, side: 'BUY', key: 'a',
+      tradingDay: '2026-12-16', status: 'WAITING', entryType: 'STOP', entry: 1.085, stop: 1.083, target1: 1.087, target: 1.089, pipSize: 0.0001,
+      paidChatId: '-100123', paidMessageId: 42,
+    });
+    const position = { ticket: 777, volume: lots, priceOpen: 1.085, stopLoss: 1.083 };
+    const closed: number[] = [];
+    const stops: number[] = [];
+    Object.assign(brokerAccounts, {
+      listOpenPositions: async () => ({ positions: [position] }),
+      closePosition: async (_o: string, _a: string, { volume }: { volume: number }) => { closed.push(volume); position.volume -= volume; },
+      modifyOrder: async (_o: string, _a: string, { stopLoss }: { stopLoss: number }) => { stops.push(stopLoss); position.stopLoss = stopLoss; },
+    });
+    market.tick = { bid: 1.08508, ask: 1.0851 };
+    await engine.tick(utc('10:00:00'));
+    expect(await signals.findOne({ key: 'a' }).lean()).toMatchObject({ status: 'OPEN', mt5StepTarget: 1.087, mt5Lots: lots });
+    expect(closed).toEqual([]);
+    market.tick = { bid: 1.0871, ask: 1.0872 };
+    await engine.tick(utc('10:01:00'));
+    await engine.tick(utc('10:02:00'));
+    expect(closed).toEqual(halves);
+    expect(stops).toEqual([1.085]);
+    expect(await signals.findOne({ key: 'a' }).lean()).toMatchObject({ status: 'OPEN', stop: 1.083, mt5StepDone: true });
   });
 
   it('on free prices the alert goes but no MT5 order; the page shows the source', async () => {

@@ -36,13 +36,15 @@ export interface StrategyParams {
   targetR?: number;
   /** The user's SL in index points from the entry; 0 or missing = the strategy's own. Kept by the engine and the backtest too. */
   stopPoints?: number;
+  /** SL trail: at the first target half of the lots is sold and the SL moves to the entry (strategy/target.ts); missing = off. */
+  slTrail?: boolean;
 }
 
 /** The settings of a `configurable` strategy, or of one with `fvgEntries`, and the SL and target, as they are saved on it. */
-export type StrategyOptions = Pick<StrategyParams, 'tradeSide' | 'maxStopPercent' | 'maxTradesPerDay' | 'targetR' | 'stopPoints' | FvgEntryOption>;
+export type StrategyOptions = Pick<StrategyParams, 'tradeSide' | 'maxStopPercent' | 'maxTradesPerDay' | 'targetR' | 'stopPoints' | 'slTrail' | FvgEntryOption>;
 export const FVG_ENTRY_OPTIONS = ['enablePullback', 'enableBreakaway', 'enableIfvg'] as const;
 export type FvgEntryOption = (typeof FVG_ENTRY_OPTIONS)[number];
-export const OPTION_KEYS = ['tradeSide', 'maxStopPercent', 'maxTradesPerDay', 'targetR', 'stopPoints', ...FVG_ENTRY_OPTIONS] as const;
+export const OPTION_KEYS = ['tradeSide', 'maxStopPercent', 'maxTradesPerDay', 'targetR', 'stopPoints', 'slTrail', ...FVG_ENTRY_OPTIONS] as const;
 /** Only the options that are set. */
 export const optionsOf = (from: StrategyOptions): StrategyOptions =>
   Object.fromEntries(OPTION_KEYS.filter((key) => from[key] !== undefined && from[key] !== null).map((key) => [key, from[key]]));
@@ -70,7 +72,7 @@ export interface Setup {
   stopLoss: number;
   /** Only with an SL chosen by the user: the strategy's own SL, at which a setup that still waits is cancelled. */
   cancelAt?: number;
-  /** Optional: half is sold here, then the stop moves to the entry. Needs `evenLots`. */
+  /** Optional: half is sold here (whole lots, 1 lot is held), then the stop moves to the entry. */
   target1?: number;
   /** Missing only when the strategy has its own exits (`partExits`) and the user chose no target. */
   target?: number;
@@ -132,8 +134,6 @@ export interface Strategy {
   readonly entryUntil?: readonly string[];
   /** Paid plan feature needed besides India auto trade. */
   readonly feature?: string;
-  /** Not approved for real orders: it cannot be switched to live. */
-  readonly paperOnly?: boolean;
   /** Has no SL buffer setting (its stop does not come from a pattern). */
   readonly noSlBuffer?: boolean;
   /**

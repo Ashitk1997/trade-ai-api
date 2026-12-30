@@ -48,6 +48,8 @@ export class StrategyOptionsDto {
   @IsOptional() @IsIn([...TARGET_CHOICES], { message: 'Choose a target from 1:1 to 1:5, or the strategy default.' }) targetR?: number;
   /** SL in index points from the entry; 0 = the strategy's own. */
   @IsOptional() @IsNumber() @Min(0) @Max(5000) stopPoints?: number;
+  /** Any strategy: at TP1 half of the lots is sold and the SL moves to the entry. */
+  @IsOptional() @IsBoolean() slTrail?: boolean;
 }
 
 export class CreateDeploymentDto extends StrategyOptionsDto {

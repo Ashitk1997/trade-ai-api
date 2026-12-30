@@ -2,7 +2,6 @@ import { Controller, Delete, Get, Post, Query, Sse, UseGuards, Req } from '@nest
 import { Observable, interval, map, mergeMap, startWith } from 'rxjs';
 import { AuthGuard, AuthenticatedRequest } from '../../auth/auth.guard';
 import { AlertsService } from './alerts.service';
-import { DailyReportService } from './daily-report.service';
 import { AlertOutcomeService } from './alert-outcome.service';
 import { RequiresFeature } from '../../billing/plan-feature.guard';
 
@@ -11,7 +10,6 @@ import { RequiresFeature } from '../../billing/plan-feature.guard';
 export class FusionAgentAlertsController {
   constructor(
     private readonly alerts: AlertsService,
-    private readonly dailyReport: DailyReportService,
     private readonly outcomes: AlertOutcomeService,
   ) {}
 
@@ -29,11 +27,6 @@ export class FusionAgentAlertsController {
   @Post('run')
   runNow(@Req() request: AuthenticatedRequest) {
     return this.alerts.runPipeline(request.user.id);
-  }
-
-  @Post('daily-report')
-  dailyReportNow(@Query('force') force?: string) {
-    return this.dailyReport.sendYesterdayReport(force === 'true' || force === '1');
   }
 
   @Post('cleanup-duplicates')

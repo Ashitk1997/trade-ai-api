@@ -236,6 +236,8 @@ export class AlertOutcomeService {
           { returnDocument: 'after' },
         );
         if (!claimed) continue;
+        // Another account's row of the same message: that one replies.
+        if (alert.telegramRepeat || !(await this.settings.telegramOpen(alert.ownerId))) continue;
 
         let chatOverride = chatByOwner.get(alert.ownerId);
         if (chatOverride === undefined) {
@@ -265,6 +267,8 @@ export class AlertOutcomeService {
           { $set: { telegramSlAt: new Date(), exitPrice: alert.sl } },
         );
         if (!claimed) continue;
+        // Another account's row of the same message: that one replies.
+        if (alert.telegramRepeat || !(await this.settings.telegramOpen(alert.ownerId))) continue;
 
         let chatOverride = chatByOwner.get(alert.ownerId);
         if (chatOverride === undefined) {

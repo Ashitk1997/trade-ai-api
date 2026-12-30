@@ -42,24 +42,19 @@ describe('gold scalping H1 strategy', () => {
     expect(setups[0]?.side).toBe('SELL');
   });
 
-  it('live forming green H1 buys at market (not prior closed red)', () => {
-    const prevRed = h1Bar(1_700_000_000, 2420, 2400, 5);
-    const formingT = 1_700_000_000 + SMC_PERIOD_SEC.H1;
-    const forming = { time: formingT, open: 2395, high: 2396, low: 2390, close: 2396 };
-    const nowSec = formingT + 600;
-    jest.spyOn(Date, 'now').mockReturnValue(nowSec * 1000);
+  it('live uses the closed H1 on the broker clock, not the candle still open and not UTC', () => {
+    const offset = 3 * 3600;
+    const utc = (row: PriceBar): PriceBar => ({ ...row, timeUtc: row.time - offset });
+    const t0 = 1_700_006_400;
+    const red = utc(h1Bar(t0, 2420, 2400, 5));
+    const green = utc({ time: t0 + 3600, open: 2401, high: 2412, low: 2400, close: 2410 });
+    const m15 = [...m15Series(t0 - 3600, 8, 'SELL'), { time: t0 + 3600, open: 2401, high: 2412, low: 2400, close: 2410 }].map(utc);
+    // 30 seconds into the green candle. Read as UTC, its time would still be 3 hours away.
+    jest.spyOn(Date, 'now').mockReturnValue((t0 + 3600 - offset + 30) * 1000);
     const live = evaluateGoldScalpingH1Live({
-      symbol: 'XAUUSD',
-      params: { slBufferPoints: 1, stopLossPoints: 10 },
-      goldScalpH1Bars: {
-        h1: [prevRed, forming],
-        m15: m15Series(formingT, 8, 'BUY'),
-      },
-      ask: 2410,
-      bid: 2409,
+      symbol: 'XAUUSD', params: { slBufferPoints: 1, stopLossPoints: 10 }, goldScalpH1Bars: { h1: [red, green], m15 }, ask: 2410, bid: 2409,
     });
-    expect(live.signal).toBe('BUY');
-    expect(live.alertKey).toContain(':forming:');
+    expect(live).toMatchObject({ signal: 'SELL', alertKey: `GOLD_SCALP_H1:${t0}`, entryPrice: 2401, setupAgeSec: 30 });
     jest.restoreAllMocks();
   });
 });

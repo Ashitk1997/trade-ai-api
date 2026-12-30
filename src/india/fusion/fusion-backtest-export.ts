@@ -4,7 +4,7 @@ import {
 import type { FusionBacktestGroup, FusionBacktestMonth, FusionBacktestSummary, FusionBacktestTrade } from './fusion-backtest';
 import type { IndiaFusionBacktest } from './fusion.schema';
 
-export const FUSION_EXIT_LABEL: Record<string, string> = { TARGET: 'TP2', STOP_LOSS: 'Stop loss', SQUARE_OFF: '3:15 close', REVERSED: 'Reversed' };
+export const FUSION_EXIT_LABEL: Record<string, string> = { TARGET: 'TP2', STOP_LOSS: 'Stop loss', BREAKEVEN: 'SL at entry', SQUARE_OFF: '3:15 close', REVERSED: 'Reversed' };
 
 export const fusionExitText = (trade: Pick<FusionBacktestTrade, 'exitReason' | 'target1At'>) => {
   const label = FUSION_EXIT_LABEL[trade.exitReason] ?? trade.exitReason;
@@ -67,7 +67,7 @@ export function fusionBacktestModel(run: IndiaFusionBacktest, trades: FusionBack
     kicker: 'TRADEAI PRO  ·  INDIA FUSION AI BACKTEST',
     title: `India Fusion AI · ${run.underlyings.join(', ')}`,
     period: periodLabel(run.from, run.to),
-    filters: `Alerts 09:30 to ${run.alertUntil} · 1 lot each (${lots || '—'})`,
+    filters: `Alerts 09:30 to ${run.alertUntil} · 1 lot each (${lots || '—'})${run.slTrail ? ' · SL trail on' : ''}`,
     unit: 'RUPEES',
     estimated: true,
     hero: {

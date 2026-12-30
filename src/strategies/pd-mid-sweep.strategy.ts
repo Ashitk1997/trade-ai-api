@@ -8,6 +8,7 @@
  * Backtest, chart, forward test, alerts and auto trade all use this scan.
  */
 import { buildTradingDays, resolvePreviousDayLevels } from '../liquidity-sweep-fvg/core/previous-day-levels';
+import { nowOnBarClock } from './bar-time.util';
 import { priceDigits } from './chart-trade-levels.util';
 import { brokerServerOffsetSec, PD_FVG_SIGNAL_TF_SEC } from './pd-fvg-fib-vp.strategy';
 import { completedBars } from './smc/smc-detect';
@@ -242,6 +243,8 @@ export function evaluatePdMidSweepLive(input: {
   takeProfit2?: number;
   takeProfit3?: number;
   alertKey?: string;
+  setupAgeSec?: number;
+  signalSec?: number;
 } {
   const realNow = input.nowSec ?? Math.floor(Date.now() / 1000);
   const closed = closedPdMidSweepBars(input.bars, realNow);
@@ -260,6 +263,9 @@ export function evaluatePdMidSweepLive(input: {
     signal: trade.side,
     alertKey: `${PD_MID_SWEEP_ID}:${trade.time}:${trade.side}`,
     note: trade.reason,
+    // The backtest enters at the close of the sweep candle.
+    setupAgeSec: Math.max(0, nowOnBarClock(input.bars, realNow) - trade.time - PD_FVG_SIGNAL_TF_SEC),
+    signalSec: PD_FVG_SIGNAL_TF_SEC,
     entryPrice: trade.entry,
     stopLoss: trade.stopLoss,
     takeProfit: trade.tp2,

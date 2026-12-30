@@ -74,6 +74,9 @@ IndiaFusionSnapshotSchema.index({ tradingDay: 1, alerted: 1 });
 IndiaFusionSnapshotSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 86_400 });
 export type IndiaFusionSnapshotDocument = HydratedDocument<IndiaFusionSnapshot>;
 
+/** Where an alert was sent, for the replies to it. `ownerId` is missing on messages of before 30 December 2026. */
+export type FusionMessage = { ownerId?: string; chatId: string; messageId: number };
+
 export type FusionExitReason = 'TARGET' | 'STOP_LOSS' | 'SQUARE_OFF' | 'REVERSED';
 
 /**
@@ -114,7 +117,7 @@ export class IndiaFusionTrade {
   @Prop() charges?: number;
   @Prop() netPnl?: number;
   /** The alert message in each chat, so the updates are replies to it. */
-  @Prop({ type: [{ chatId: String, messageId: Number, _id: false }], default: [] }) messages!: Array<{ chatId: string; messageId: number }>;
+  @Prop({ type: [{ ownerId: String, chatId: String, messageId: Number, _id: false }], default: [] }) messages!: FusionMessage[];
 }
 export const IndiaFusionTradeSchema = SchemaFactory.createForClass(IndiaFusionTrade);
 IndiaFusionTradeSchema.index({ status: 1, underlying: 1 });
@@ -134,6 +137,8 @@ export class IndiaFusionBacktest {
   @Prop({ required: true }) to!: string;
   @Prop({ type: [String], required: true }) underlyings!: string[];
   @Prop({ type: String, default: DEFAULT_ALERT_UNTIL, enum: ALERT_UNTIL_OPTIONS }) alertUntil!: AlertUntil;
+  /** SL trail: the stop loss moves to the entry at TP1; missing = off. */
+  @Prop() slTrail?: boolean;
   @Prop({ type: String, default: 'QUEUED', enum: ['QUEUED', 'RUNNING', 'DONE', 'FAILED', 'CANCELLED'] }) status!: FusionBacktestStatus;
   /** True while queued or running. */
   @Prop({ default: true }) active!: boolean;

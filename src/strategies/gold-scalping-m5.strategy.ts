@@ -1,8 +1,7 @@
 import { priceDigits } from './chart-trade-levels.util';
 import { capStopLossPointsDistance, GLOBAL_MAX_STOP_LOSS_POINTS } from './stop-loss-cap.util';
-import { completedBars } from './smc/smc-detect';
+import { evaluateGoldScalpLive } from './gold-scalp-live';
 import { SMC_PERIOD_SEC } from './smc/smc.types';
-import { isFxSpotSessionOpen, tradeOnSelectedDays } from './strategy-ist-calendar.util';
 import { type GoldScalpSetup, resolveGoldScalpParams, type ScalpFrames } from './gold-scalping.strategy';
 import { LiveSignalEvaluation, PriceBar, StrategyParams } from './strategy.types';
 
@@ -176,16 +175,6 @@ export function scanGoldScalpingM5Setups(
   return setups;
 }
 
-export function isGoldScalpEntryM5Active(entryTime: number, nowSec = Math.floor(Date.now() / 1000)): boolean {
-  return nowSec >= entryTime && nowSec < entryTime + SMC_PERIOD_SEC.M5;
-}
-
-function m5BarsForLiveScan(rawM5: PriceBar[], closed: PriceBar[], entryTime: number): PriceBar[] {
-  if (closed.some((bar) => bar.time === entryTime)) return closed;
-  const forming = rawM5.find((bar) => bar.time === entryTime);
-  return forming ? [...closed, forming] : closed;
-}
-
 export async function loadGoldScalpM5BarSet(
   load: (timeframe: number, maxBars: number) => Promise<PriceBar[]>,
 ): Promise<GoldScalpM5BarSet> {
@@ -201,38 +190,16 @@ export function evaluateGoldScalpingM5Live(input: {
   bid: number;
   strategyId?: string;
 }): LiveSignalEvaluation {
-  const alertPrefix = input.strategyId?.trim() || 'GOLD_SCALP_M5';
-  const now = Math.floor(Date.now() / 1000);
-  if (!isFxSpotSessionOpen(now)) return { signal: 'HOLD', note: 'Weekend market break — no Gold Scalp M5 live signal (Sat–Sun IST).' };
-
-  const m5Closed = completedBars(input.goldScalpM5Bars.m5, SMC_PERIOD_SEC.M5, now);
-  const m1All = input.goldScalpM5Bars.m1;
-  if (m1All.length < 4) return { signal: 'HOLD', note: 'Gold Scalping (M5) is waiting for M1 history.' };
-  if (m5Closed.length < 1) {
-    return { signal: 'HOLD', note: 'Waiting for the current M5 candle to close before choosing direction.' };
-  }
-  const signalBar = m5Closed.at(-1)!;
-  const entryTime = signalBar.time + SMC_PERIOD_SEC.M5;
-  if (!tradeOnSelectedDays(entryTime, 'ALL')) return { signal: 'HOLD', note: 'Entry M5 falls on weekend (backtest excludes Sat–Sun IST).' };
-  if (now < entryTime) return { signal: 'HOLD', note: 'Signal M5 closed — waiting for next M5 open (backtest entry time).' };
-  if (!isGoldScalpEntryM5Active(entryTime, now)) {
-    return { signal: 'HOLD', note: 'Entry window for the next M5 candle ended — wait for the next M5 close.' };
-  }
-
-  const m5ForScan = m5BarsForLiveScan(input.goldScalpM5Bars.m5, m5Closed, entryTime);
-  const setups = scanGoldScalpingM5Setups(m5ForScan, m1All, input.params, input.symbol);
-  const fresh = setups.find((row) => row.signalTime === signalBar.time && row.entryTime === entryTime);
-  if (!fresh) return { signal: 'HOLD', note: 'Latest M5 close is not a clear red (sell) or green (buy) candle.' };
-  return {
-    signal: fresh.side,
-    alertKey: `${alertPrefix}:${fresh.signalTime}`,
-    setupEntryTime: fresh.entryTime,
-    note: fresh.reason,
-    entryPrice: fresh.entryPrice,
-    stopLoss: fresh.stopLoss,
-    takeProfit: fresh.takeProfit1,
-    takeProfit1: fresh.takeProfit1,
-    takeProfit2: fresh.takeProfit2,
-    takeProfit3: fresh.takeProfit3,
-  };
+  return evaluateGoldScalpLive({
+    label: 'Gold Scalping (M5)',
+    frame: 'M5',
+    keyPrefix: input.strategyId?.trim() || 'GOLD_SCALP_M5',
+    signalBars: input.goldScalpM5Bars.m5,
+    stopBars: input.goldScalpM5Bars.m1,
+    signalSec: SMC_PERIOD_SEC.M5,
+    stopSec: 60,
+    bid: input.bid,
+    scan: (m5, m1) => scanGoldScalpingM5Setups(m5, m1, input.params, input.symbol),
+    noSetup: 'Latest M5 close is not a clear red (sell) or green (buy) candle.',
+  });
 }

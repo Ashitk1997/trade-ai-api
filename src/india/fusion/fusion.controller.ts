@@ -1,5 +1,6 @@
 import { Body, Controller, Delete, ForbiddenException, Get, Param, Post, Put, Query, Req, ServiceUnavailableException, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { AuthGuard, type AuthenticatedRequest } from '../../auth/auth.guard';
 import { isPlatformStaff } from '../../users/user-role';
 import { IndiaAccessService } from '../common/india-access.service';
@@ -15,6 +16,7 @@ export class FusionController {
     private readonly fusion: FusionService,
     private readonly backtests: FusionBacktestService,
     private readonly access: IndiaAccessService,
+    private readonly rules: StrategyAccessService,
   ) {}
 
   private isStaff(req: AuthenticatedRequest): boolean {
@@ -23,6 +25,7 @@ export class FusionController {
 
   /** The user's id, once they may use it. */
   private async staff(req: AuthenticatedRequest): Promise<string> {
+    await this.rules.assertStrategy(req.user.id, 'INDIA', 'FUSION_AI');
     if (await this.access.fusionAllowed(req.user.id, this.isStaff(req))) return req.user.id;
     throw new ForbiddenException({
       statusCode: 403,

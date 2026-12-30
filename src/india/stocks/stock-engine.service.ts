@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
+import { TELEGRAM_OFF } from '../../access/strategy-access.util';
 import { AlertAccessService } from '../alerts/alert-access.service';
 import { AlertSender } from '../alerts/alert-sender.service';
 import { AlertChannel } from '../alerts/alert.schemas';
@@ -91,6 +93,8 @@ export class StockEngineService {
     private readonly upstox: UpstoxIndex,
     private readonly access: AlertAccessService,
     private readonly sender: AlertSender,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   async prepare(): Promise<void> {
@@ -530,6 +534,10 @@ export class StockEngineService {
     const allowed = await this.access.check(row.ownerId, PLAN_CHECK_MS);
     if (!allowed) {
       await problem(allowed === null ? 'Your plan could not be checked, so this alert was not sent.' : 'Your plan does not include India strategy alerts.');
+      return;
+    }
+    if (this.rules && !(await this.rules.telegram(row.ownerId))) {
+      await problem(TELEGRAM_OFF);
       return;
     }
     const starred = row.starredOnly

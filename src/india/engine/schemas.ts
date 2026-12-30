@@ -69,6 +69,8 @@ export class Deployment {
   @Prop() targetR?: number;
   /** SL in index points from the entry; 0 or missing = the strategy's own. */
   @Prop() stopPoints?: number;
+  /** SL trail: half sold at TP1, then the SL at the entry; missing = off. */
+  @Prop() slTrail?: boolean;
   /** Set by the API from the user's role: platform staff may use paid strategies without the plan feature. */
   @Prop({ default: false }) staff!: boolean;
 }

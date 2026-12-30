@@ -25,6 +25,8 @@ export class CreateFusionBacktestDto {
   @IsIn([...UNDERLYINGS], { each: true })
   underlyings!: string[];
   @IsOptional() @IsIn([...ALERT_UNTIL_OPTIONS]) alertUntil?: AlertUntil;
+  /** SL trail: the stop loss moves to the entry at TP1. */
+  @IsOptional() @IsBoolean() slTrail?: boolean;
 }
 
 export class FusionExportDto {

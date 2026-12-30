@@ -1,4 +1,5 @@
 import type { BrokerAccountDocument } from '../brokers/broker-account.schema';
+import { partialCloseVolume } from '../auto-trade/profit-protect.util';
 import type { BrokerAccountService } from '../brokers/broker-account.service';
 import type { MetaRpcConnectionService } from '../brokers/metarpc-connection.service';
 import { MetaRpcUnknownOutcomeError } from '../brokers/metarpc.types';
@@ -8,6 +9,7 @@ import {
   PD_FVG_SIGNAL_TF_SEC,
   runPdSweepFvgEngine,
 } from '../strategies/pd-fvg-fib-vp.strategy';
+import { slTrailReached } from '../strategies/sl-trail';
 import { resolveLsfSettings } from './core';
 import {
   limitPriceValid,
@@ -20,7 +22,7 @@ import {
 } from './pd-limit-orders';
 
 export interface PdLimitRunnerDeps {
-  brokerAccounts: Pick<BrokerAccountService, 'placeOrder' | 'cancelOrCloseByTicket' | 'lookupOrderByComment' | 'modifyOrder'>;
+  brokerAccounts: Pick<BrokerAccountService, 'placeOrder' | 'cancelOrCloseByTicket' | 'lookupOrderByComment' | 'modifyOrder' | 'closePosition'>;
   connections: Pick<
     MetaRpcConnectionService,
     'priceHistory' | 'listPendingOrders' | 'listPositions' | 'accountSummary' | 'symbolSpecification' | 'invalidateTerminalPositionReads'
@@ -36,8 +38,8 @@ export interface PdLimitRunContext {
   records: PdLimitOrderRecord[];
   account: BrokerAccountDocument;
   tick: { bid: number; ask: number };
-  /** Send broker orders only on a demo server; any other account is simulated (PAPER). */
-  demoOnly?: boolean;
+  /** False: no new limit, and limits that wait are cancelled; filled trades go on. */
+  allowEntries?: boolean;
   /** Persists `records` (called before every broker send, so a crash can never cause a re-send). */
   persist: (records: PdLimitOrderRecord[]) => Promise<void>;
   log: (kind: 'INFO' | 'OPEN' | 'CLOSE' | 'SIGNAL' | 'ERROR', message: string) => void;
@@ -47,11 +49,6 @@ export interface PdLimitRunContext {
 export interface PdLimitRunResult {
   records: PdLimitOrderRecord[];
   note: string;
-}
-
-/** The app stores no demo flag, so the broker's server name decides. Unknown (e.g. a bare host) = not demo. */
-export function isDemoServer(serverName: string | undefined): boolean {
-  return /demo/i.test(serverName ?? '');
 }
 
 function errorText(error: unknown): string {
@@ -74,14 +71,25 @@ async function applyLiveBreakEven(
   for (const record of records) {
     if (record.mode !== 'LIVE' || record.status !== 'FILLED' || record.ticket === undefined || record.breakEvenAt !== undefined) continue;
     const signal = bySignal.get(record.signalId);
-    if (signal?.breakEvenAt === undefined) continue;
     const position = positionRows.find((row) => row.ticket === record.ticket && !row.pending);
+    // With SL trail the live price decides, below; without it the candles of the engine do.
+    if (record.stepTarget === undefined ? signal?.breakEvenAt === undefined : !record.stepTries && !record.stepDone) continue;
     if (!position) continue;
     const price = position.priceOpen > 0 ? position.priceOpen : record.entry;
     const alreadySet = typeof position.stopLoss === 'number'
       && (record.side === 'BUY' ? position.stopLoss >= price : position.stopLoss > 0 && position.stopLoss <= price);
     if (!alreadySet) {
       const passive = record.side === 'BUY' ? ctx.tick.bid > price : ctx.tick.ask < price;
+      if (!passive && record.stepTarget !== undefined) {
+        try {
+          await deps.brokerAccounts.closePosition(ctx.ownerId, ctx.accountId, { ticket: record.ticket, volume: 0 });
+          Object.assign(record, { breakEvenAt: nowSec, breakEvenPrice: price, updatedAt: nowSec });
+          ctx.log('CLOSE', `${record.side} ${record.ticket}: SL trail, price is back at entry ${price}; closed at market.`);
+        } catch (error) {
+          ctx.log('ERROR', `${record.side} ${record.ticket}: could not close at entry ${price}: ${errorText(error)} (retrying next cycle).`);
+        }
+        continue;
+      }
       if (!passive) {
         ctx.log('INFO', `${record.side} ${record.ticket}: break-even due but price is back at entry ${price}; waiting.`);
         continue;
@@ -100,6 +108,51 @@ async function applyLiveBreakEven(
   }
 }
 
+/** After this many refusals the lot is held whole; its SL still moves. */
+const STEP_TRIES = 3;
+
+/**
+ * SL trail (LIVE, strategies/sl-trail.ts): once the price reaches the step, half of the position is closed. The SL then
+ * moves to the entry in applyLiveBreakEven.
+ */
+async function applyLiveStep(
+  deps: PdLimitRunnerDeps,
+  ctx: PdLimitRunContext,
+  records: PdLimitOrderRecord[],
+  positionRows: Awaited<ReturnType<PdLimitRunnerDeps['connections']['listPositions']>>,
+  nowSec: number,
+): Promise<void> {
+  const open = records.filter((row) => row.mode === 'LIVE' && row.status === 'FILLED' && row.stepTarget !== undefined && !row.stepDone
+    && positionRows.some((position) => position.ticket === row.ticket && !position.pending));
+  if (!open.length) return;
+  const minutes = await deps.connections.priceHistory(ctx.account.platform, ctx.account.terminalId!, { symbol: ctx.symbol, timeframe: 1, maxBars: 5 });
+  const spread = Math.max(0, ctx.tick.ask - ctx.tick.bid);
+  for (const record of open) {
+    const position = positionRows.find((row) => row.ticket === record.ticket)!;
+    const mark = record.side === 'BUY' ? ctx.tick.bid : ctx.tick.ask;
+    // A limit is filled by a price that comes from the side of the target: only minutes after the fill count.
+    const seen = minutes.filter((bar) => record.filledAt !== undefined && bar.time >= record.filledAt)
+      .map((bar) => (record.side === 'BUY' ? bar.high : bar.low + spread));
+    if (!record.stepTries && ![mark, ...seen].some((price) => slTrailReached(record.side, price, record.stepTarget!))) continue;
+    // Smaller than the order: the half was closed by a request whose answer was lost, or the user closed a part.
+    const half = position.volume < record.volume - 0.0005 ? 0 : partialCloseVolume(position.volume, 50);
+    if (half > 0) {
+      record.stepTries = (record.stepTries ?? 0) + 1;
+      record.updatedAt = nowSec;
+      await ctx.persist(records);
+      try {
+        await deps.brokerAccounts.closePosition(ctx.ownerId, ctx.accountId, { ticket: position.ticket, volume: half });
+        record.stepDone = true;
+      } catch (error) {
+        record.stepDone = record.stepTries >= STEP_TRIES;
+        ctx.log('ERROR', `${record.side} ${record.ticket}: SL trail could not close ${half} of ${position.volume} lots: ${errorText(error)}.`);
+        continue;
+      }
+    } else record.stepDone = true;
+    ctx.log('INFO', `${record.side} ${record.ticket}: SL trail, ${record.stepTarget} reached; ${half > 0 ? `closed ${half} of ${position.volume} lots` : `${position.volume} lots kept open`}.`);
+  }
+}
+
 /**
  * One auto-trade cycle for PDH_PDL_FVG_FIB and PDH_PDL_BREAKOUT_FVG: replay the engine on closed candles, then place, sync and
  * cancel broker LIMIT orders (LIVE) or follow the simulation (PAPER). Broker SL/TP close filled trades.
@@ -111,8 +164,7 @@ export async function runPdLimitCycle(deps: PdLimitRunnerDeps, ctx: PdLimitRunCo
   const platform = account.platform;
   const records = ctx.records.map((record) => ({ ...record }));
   const settings = resolveLsfSettings(ctx.params);
-  const demoBlocked = ctx.demoOnly === true && !isDemoServer(account.serverName);
-  const live = account.liveTradingEnabled === true && account.tradingMode === 'LIVE' && !demoBlocked;
+  const live = account.liveTradingEnabled === true && account.tradingMode === 'LIVE';
   const mode: 'LIVE' | 'PAPER' = live ? 'LIVE' : 'PAPER';
 
   const bars = await loadPdFvgFibVpBarSet(
@@ -144,6 +196,7 @@ export async function runPdLimitCycle(deps: PdLimitRunnerDeps, ctx: PdLimitRunCo
       if (found.status === 'found') {
         record.ticket = found.ticket;
         record.status = found.pending ? 'PENDING' : 'FILLED';
+        if (!found.pending) record.filledAt = nowSec;
         record.updatedAt = nowSec;
         ctx.log('INFO', `Recovered ${record.side} limit ${found.ticket} by comment ${record.comment}.`);
       } else if (found.status === 'not_found' && nowSec - (record.sentAt ?? record.updatedAt) > PD_LIMIT_RECOVERY_WINDOW_SEC) {
@@ -161,6 +214,7 @@ export async function runPdLimitCycle(deps: PdLimitRunnerDeps, ctx: PdLimitRunCo
     )) {
       ctx.log(change.record.status === 'FILLED' ? 'OPEN' : 'INFO', change.message);
     }
+    await applyLiveStep(deps, ctx, records, positionRows, nowSec);
     await applyLiveBreakEven(deps, ctx, records, engine, positionRows, nowSec);
   }
 
@@ -174,7 +228,23 @@ export async function runPdLimitCycle(deps: PdLimitRunnerDeps, ctx: PdLimitRunCo
     breakout: settings.setupMode === 'BREAKOUT',
   });
 
+  if (ctx.allowEntries === false) {
+    for (const record of records) {
+      if (record.status !== 'PENDING') continue;
+      try {
+        if (record.mode === 'LIVE' && record.ticket !== undefined) {
+          await deps.brokerAccounts.cancelOrCloseByTicket(ctx.ownerId, ctx.accountId, record.ticket);
+        }
+        Object.assign(record, { status: 'CANCELLED', reason: 'strategy switched off', updatedAt: nowSec });
+        ctx.log('INFO', `${record.side} limit ${record.ticket ?? record.entry} cancelled: strategy switched off.`);
+      } catch (error) {
+        ctx.log('ERROR', `Could not cancel ${record.side} limit ${record.ticket}: ${errorText(error)} (retrying next cycle).`);
+      }
+    }
+  }
+
   for (const action of actions) {
+    if (ctx.allowEntries === false && action.kind !== 'UPDATE') continue;
     if (action.kind === 'UPDATE') {
       const record = records.find((row) => row.signalId === action.signalId);
       if (!record) continue;
@@ -217,7 +287,7 @@ export async function runPdLimitCycle(deps: PdLimitRunnerDeps, ctx: PdLimitRunCo
         expiresAt: action.expiresAt,
         updatedAt: nowSec,
       });
-      ctx.log('SIGNAL', `Paper ${describe} (no broker order: ${demoBlocked ? 'this strategy trades on demo accounts only' : 'account is not in live mode'}).`);
+      ctx.log('SIGNAL', `Paper ${describe} (no broker order: account is not in live mode).`);
       continue;
     }
 
@@ -259,6 +329,7 @@ export async function runPdLimitCycle(deps: PdLimitRunnerDeps, ctx: PdLimitRunCo
       stopLoss: signal.stopLoss,
       takeProfit: signal.takeProfit,
       volume,
+      ...(signal.stepTarget === undefined ? {} : { stepTarget: signal.stepTarget }),
       mode: 'LIVE',
       status: 'CREATED',
       comment: action.comment,
@@ -300,7 +371,7 @@ export async function runPdLimitCycle(deps: PdLimitRunnerDeps, ctx: PdLimitRunCo
   const levels = engine.levels.at(-1);
   const active = records.filter((row) => row.status === 'PENDING' || row.status === 'CREATED' || row.status === 'UNKNOWN');
   const note = levels
-    ? `PDH ${levels.pdh} / PDL ${levels.pdl} · ${mode}${demoBlocked ? ' (demo accounts only)' : ''} · active limits: ${active.length ? active.map((row) => `${row.side} @ ${row.entry}`).join(', ') : 'none'}`
+    ? `PDH ${levels.pdh} / PDL ${levels.pdl} · ${mode} · active limits: ${active.length ? active.map((row) => `${row.side} @ ${row.entry}`).join(', ') : 'none'}`
     : 'Waiting for a completed previous trading day.';
   return { records: records.slice(-PD_LIMIT_RECORDS_MAX), note };
 }

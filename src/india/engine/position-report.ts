@@ -7,7 +7,8 @@ export type HistoryRow = ReturnType<typeof closedView> & { tradingDay: string };
 
 export type ReportFilters = { mode?: string; underlying?: string; strategyId?: string; strategyName?: string; result?: string };
 
-type Group = { id: string; name: string; trades: number; wins: number; winRate: number; pnl: number; netPnl: number };
+/** `profitFactor`: net won ÷ net lost; null when nothing was lost. `returnPct`: net per 100 rupees of premium paid. */
+type Group = { id: string; name: string; trades: number; wins: number; winRate: number; pnl: number; netPnl: number; profitFactor: number | null; returnPct: number | null };
 type TradeRef = { id: string; contract: string; strategyName: string; tradingDay: string; netPnl: number };
 
 /** What the page shows above the trades, and what the PDF, CSV and Telegram caption are made of. */
@@ -29,7 +30,9 @@ export type HistoryInsights = {
   byIndex: Group[];
   /** Oldest day first, with the running net. */
   daily: Array<{ day: string; trades: number; netPnl: number; cumulative: number }>;
-  exits: Array<{ reason: string; label: string; count: number }>;
+  /** By the IST hour a trade was opened in, earliest first. */
+  byHour: Array<{ hour: number; trades: number; wins: number; netPnl: number }>;
+  exits: Array<{ reason: string; label: string; count: number; netPnl: number }>;
 };
 
 export type PositionReport = {
@@ -43,7 +46,7 @@ export type PositionReport = {
 };
 
 export const EXIT_LABEL: Record<string, string> = {
-  TARGET: 'Target', CONVERSION: 'Conversion line', BASE: 'Base line', CLOUD: 'Cloud exit', STOP_LOSS: 'Stop loss', BREAKEVEN: 'Cost (SL at entry)', TRAILING_STOP: 'Trailing stop',
+  TARGET: 'Target', TARGET_1: 'TP1', CONVERSION: 'Conversion line', BASE: 'Base line', CLOUD: 'Cloud exit', STOP_LOSS: 'Stop loss', BREAKEVEN: 'Cost (SL at entry)', TRAILING_STOP: 'Trailing stop',
   SQUARE_OFF: '3:15 square-off', LATE_SQUARE_OFF: 'Late square-off', MANUAL: 'Closed by you', DAILY_LOSS_LIMIT: 'Daily loss limit',
   BROKER_STOP: 'Broker stop', SESSION_END: 'Session end', STOPPED: 'Strategy stopped', PLAN_ENDED: 'Plan ended',
   EXPIRED_NO_PRICE: 'Expired without a price',
@@ -53,18 +56,29 @@ const round2 = (value: number) => Math.round(value * 100) / 100;
 const netOf = (row: HistoryRow) => row.netPnl ?? row.pnl ?? 0;
 
 function groups(rows: HistoryRow[], key: (row: HistoryRow) => string, name: (row: HistoryRow) => string): Group[] {
-  const map = new Map<string, Group>();
+  const map = new Map<string, Group & { won: number; lost: number; paid: number; paidNet: number }>();
   for (const row of rows) {
     const id = key(row);
-    const group = map.get(id) ?? { id, name: name(row), trades: 0, wins: 0, winRate: 0, pnl: 0, netPnl: 0 };
+    const group = map.get(id) ?? { id, name: name(row), trades: 0, wins: 0, winRate: 0, pnl: 0, netPnl: 0, profitFactor: null, returnPct: null, won: 0, lost: 0, paid: 0, paidNet: 0 };
     group.trades += 1;
     if ((row.pnl ?? 0) > 0) group.wins += 1;
     group.pnl = round2(group.pnl + (row.pnl ?? 0));
     group.netPnl = round2(group.netPnl + netOf(row));
+    group.won += Math.max(0, netOf(row));
+    group.lost += Math.max(0, -netOf(row));
+    if (row.capital) {
+      group.paid += row.capital;
+      group.paidNet += netOf(row);
+    }
     map.set(id, group);
   }
   return [...map.values()]
-    .map((group) => ({ ...group, winRate: Math.round((group.wins / group.trades) * 100) }))
+    .map(({ won, lost, paid, paidNet, ...group }) => ({
+      ...group,
+      winRate: Math.round((group.wins / group.trades) * 100),
+      profitFactor: lost > 0 ? round2(won / lost) : null,
+      returnPct: paid > 0 ? round2((paidNet / paid) * 100) : null,
+    }))
     .sort((a, b) => b.netPnl - a.netPnl);
 }
 
@@ -105,8 +119,16 @@ export function historyInsights(rows: HistoryRow[]): HistoryInsights {
     return { day, trades: value.trades, netPnl: round2(value.netPnl), cumulative: round2(cumulative) };
   });
 
-  const exitMap = new Map<string, number>();
-  for (const row of rows) exitMap.set(row.exitReason ?? 'UNKNOWN', (exitMap.get(row.exitReason ?? 'UNKNOWN') ?? 0) + 1);
+  const exitMap = new Map<string, { count: number; netPnl: number }>();
+  const hourMap = new Map<number, { trades: number; wins: number; netPnl: number }>();
+  for (const row of rows) {
+    const exit = exitMap.get(row.exitReason ?? 'UNKNOWN') ?? { count: 0, netPnl: 0 };
+    exitMap.set(row.exitReason ?? 'UNKNOWN', { count: exit.count + 1, netPnl: exit.netPnl + netOf(row) });
+    if (!row.entryAt) continue;
+    const hour = Number(istClockText(row.entryAt).slice(0, 2));
+    const sum = hourMap.get(hour) ?? { trades: 0, wins: 0, netPnl: 0 };
+    hourMap.set(hour, { trades: sum.trades + 1, wins: sum.wins + ((row.pnl ?? 0) > 0 ? 1 : 0), netPnl: sum.netPnl + netOf(row) });
+  }
 
   const byNet = [...rows].sort((a, b) => netOf(b) - netOf(a));
   return {
@@ -123,8 +145,9 @@ export function historyInsights(rows: HistoryRow[]): HistoryInsights {
     byStrategy: groups(rows, (row) => row.strategyId, (row) => row.strategyName),
     byIndex: groups(rows, (row) => row.underlying, (row) => row.underlying),
     daily,
+    byHour: [...hourMap.entries()].sort(([a], [b]) => a - b).map(([hour, sum]) => ({ hour, ...sum, netPnl: round2(sum.netPnl) })),
     exits: [...exitMap.entries()]
-      .map(([reason, count]) => ({ reason, label: EXIT_LABEL[reason] ?? reason, count }))
+      .map(([reason, { count, netPnl }]) => ({ reason, label: EXIT_LABEL[reason] ?? reason, count, netPnl: round2(netPnl) }))
       .sort((a, b) => b.count - a.count),
   };
 }
@@ -211,7 +234,7 @@ export function positionsCsv(report: PositionReport): string {
   ];
   const lines = report.rows.map((row) => [
     row.tradingDay, istClockText(row.entryAt), istClockText(row.exitAt), row.mode, row.underlying, row.contract, row.strategyName,
-    row.timeframe, row.lots, row.quantity, row.entryPrice, row.exitPrice, row.target1Done ? row.target1Price : row.partsPrice ?? '', row.points,
+    row.timeframe, row.lots, row.quantity, row.entryPrice, row.exitPrice, row.target1Done && row.target1Price !== undefined ? row.target1Price : row.partsPrice ?? '', row.points,
     row.capital, row.pnl, row.charges, row.netPnl, EXIT_LABEL[row.exitReason ?? ''] ?? row.exitReason ?? '',
     row.premiumHigh, row.highPoints, row.highPnl,
   ]);
@@ -449,7 +472,7 @@ function tradesPage(report: PositionReport, lines: Line[]): string {
       ${t(cols[1].x, ry + 22, cut(row.contract, 22), 15, STRONG, 700)}
       ${t(cols[1].x, ry + 37, `${row.mode === 'LIVE' ? 'LIVE' : 'PAPER'} · ${cut(exit, 20)}`, 11, row.mode === 'LIVE' ? GOLD : '#64748b', 600)}
       ${t(cols[2].x, ry + 22, cut(row.strategyName, 22), 14, '#cbd5e1')}
-      ${t(cols[2].x, ry + 37, `${row.timeframe}m${row.target1Done ? ` · TP1 ₹${num(row.target1Price)}` : row.partsSold ? ` · ${row.lotsSold} lot${row.lotsSold === 1 ? '' : 's'} ₹${num(row.partsPrice)}` : ''}`, 11, '#64748b')}
+      ${t(cols[2].x, ry + 37, `${row.timeframe}m${row.target1Done ? ` · TP1 ${row.target1Price === undefined ? '✓' : `₹${num(row.target1Price)}`}` : row.partsSold ? ` · ${row.lotsSold} lot${row.lotsSold === 1 ? '' : 's'} ₹${num(row.partsPrice)}` : ''}`, 11, '#64748b')}
       ${t(cols[3].x, ry + 22, `${row.lots} lot${row.lots === 1 ? '' : 's'}`, 14, '#cbd5e1', 400, 'end')}
       ${t(cols[3].x, ry + 37, `${row.quantity ?? '—'} qty`, 11, '#64748b', 400, 'end')}
       ${t(cols[4].x, ry + 22, `₹${num(row.entryPrice)} → ₹${num(row.exitPrice)}`, 14, '#cbd5e1', 400, 'end')}

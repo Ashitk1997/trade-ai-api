@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model, Types } from 'mongoose';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { CANDLESTICK_AUTO_TRADE_COMMENT } from '../auto-trade/auto-trade-order.constants';
 import { BrokerAccountService } from '../brokers/broker-account.service';
 import { BrokerAccount } from '../brokers/broker-account.schema';
@@ -60,6 +61,8 @@ export class CandlestickStrategiesService {
     private readonly dailyReport: CandlestickDailyReportService,
     private readonly brokerAccounts: BrokerAccountService,
     private readonly publicBars: PublicMarketBarsService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {
     this.engine = new SignalGenerationEngine(this.pip, this.sl, this.tp, this.rr);
   }
@@ -109,6 +112,8 @@ export class CandlestickStrategiesService {
     const ownerOid = new Types.ObjectId(ownerId);
     const existing = await this.configs.findOne({ ownerId: ownerOid, strategyId }).lean().exec();
     const prev = existing ? this.mapConfigRow(existing as CandlestickStrategyConfigRecord) : base;
+    if (input.enabled && !prev.enabled) await this.rules?.assertStrategy(ownerId, 'FOREX', strategyId);
+    await this.rules?.assertChat(ownerId, input.telegramChatId, prev.telegramChatId);
     const payload = {
       ownerId: ownerOid,
       strategyId,
@@ -191,7 +196,7 @@ export class CandlestickStrategiesService {
       bars,
       { ...config, timeframe: tf },
       spread,
-      { lots, profitProtection: protection, toSec, maxStopLossPoints: input.maxStopLossPoints },
+      { lots, profitProtection: protection, toSec, maxStopLossPoints: input.maxStopLossPoints, slTrail: input.slTrail },
     );
     const toUtc = barTimeToUtc(bars);
     return {
@@ -232,7 +237,16 @@ export class CandlestickStrategiesService {
     }).exec();
     if (!account?.terminalId) return;
 
-    const config = this.mapConfigRow(row);
+    const open = await this.rules?.of(ownerId);
+    const config = { ...this.mapConfigRow(row), ...(open && !open.telegram ? { telegramChatId: undefined } : {}) };
+    if (open && !open.allows('FOREX', row.strategyId)) {
+      await this.signals.updateMany(
+        { ownerId: new Types.ObjectId(ownerId), strategyId: row.strategyId, status: { $in: ['WAITING_FOR_ENTRY', 'CONFIRMED'] } },
+        { $set: { status: 'CANCELLED' } },
+      ).exec();
+      await this.refreshOpenSignals(ownerId, config, account);
+      return;
+    }
     const bars = await this.loadBars(account, config.symbol, timeframeToMinutes(config.timeframe), 400);
     if (bars.length < 5) return;
 

@@ -6,6 +6,8 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AutoTradeModule } from './auto-trade/auto-trade.module';
 import { StrategiesModule } from './strategies/strategies.module';
 import { AuthModule } from './auth/auth.module';
+import { AccessApiModule } from './access/access-api.module';
+import { StrategyAccessModule } from './access/strategy-access.module';
 import { SymbolsModule } from './symbols/symbols.module';
 import { BrokersModule } from './brokers/brokers.module';
 import { RiskModule } from './risk/risk.module';
@@ -58,6 +60,8 @@ import { HealthController } from './health/health.controller';
     }),
     PlatformModule,
     AuthModule,
+    StrategyAccessModule,
+    AccessApiModule,
     SymbolsModule,
     BrokersModule,
     AutoTradeModule,

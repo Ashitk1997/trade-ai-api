@@ -35,6 +35,12 @@ export interface PdLimitOrderRecord {
   /** When the stop was moved to entry (+1R reached); the original stop stays in stopLoss. */
   breakEvenAt?: number;
   breakEvenPrice?: number;
+  /** SL trail: the price where half is closed; its tries, and whether that part is over. */
+  stepTarget?: number;
+  stepTries?: number;
+  stepDone?: boolean;
+  /** When the fill was first seen, broker server time. */
+  filledAt?: number;
 }
 
 /** Signals of the breakout strategy carry their own id prefix (see the engine). */
@@ -161,6 +167,7 @@ export function syncLiveRecordsWithBroker(
     if (broker.pendingTickets.has(record.ticket)) continue;
     if (broker.positionTickets.has(record.ticket) || bySignal.get(record.signalId)?.order.status === 'FILLED') {
       record.status = 'FILLED';
+      record.filledAt = nowSec;
       record.updatedAt = nowSec;
       changes.push({ record, message: `${record.side} limit ${record.ticket} filled at the broker` });
     } else {

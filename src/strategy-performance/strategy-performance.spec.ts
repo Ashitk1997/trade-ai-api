@@ -4,6 +4,7 @@ import mongoose, { Connection, Model, Types } from 'mongoose';
 import { BrokerAccount, BrokerAccountSchema } from '../brokers/broker-account.schema';
 import { MetaRpcConnectionService } from '../brokers/metarpc-connection.service';
 import { Backtest, BacktestSchema, BacktestTrades, BacktestTradesSchema } from '../india/backtest/backtest.schema';
+import { summarize } from '../india/backtest/report';
 import { UpstoxIndex } from '../india/backtest/upstox-index';
 import { STRATEGIES } from '../india/strategy/strategy.registry';
 import type { PriceBar } from '../strategies/strategy.types';
@@ -11,6 +12,7 @@ import { User, UserSchema } from '../users/user.schema';
 import type { StrategiesService } from '../strategies/strategies.service';
 import { ENGINE_STRATEGY_IDS, engineRow } from './forex-engine-performance';
 import { forexRows } from './forex-performance';
+import { cellOf, cellsOf, istDayOf, readPeriod, rowInPeriod } from './performance-period';
 import { StrategyPerformance, StrategyPerformanceSchema } from './strategy-performance.schema';
 import { PERFORMANCE_OWNER, StrategyPerformanceService } from './strategy-performance.service';
 
@@ -26,11 +28,11 @@ describe('Strategy performance', () => {
   const upstox = { configured: () => true };
   let users: Model<User>;
   let accounts: Model<BrokerAccount>;
-  const asked: Array<{ terminal: string; symbol: string }> = [];
+  const asked: Array<{ terminal: string; symbol: string; timeframe?: number; fromTime?: number }> = [];
   let history: (terminal: string, symbol: string) => PriceBar[] = () => [];
   const connections = {
-    priceHistory: async (_platform: string, terminal: string, input: { symbol: string }) => {
-      asked.push({ terminal, symbol: input.symbol });
+    priceHistory: async (_platform: string, terminal: string, input: { symbol: string; timeframe: number; fromTime?: number }) => {
+      asked.push({ terminal, symbol: input.symbol, timeframe: input.timeframe, fromTime: input.fromTime });
       return history(terminal, input.symbol);
     },
   };
@@ -141,6 +143,34 @@ describe('Strategy performance', () => {
     })]);
   });
 
+  it('India results over chosen dates, from the trades of the newest finished run', async () => {
+    const trade = (day: string, points: number, estimate: number) => ({
+      side: 'BUY', entryAt: at(`${day}T10:00:00+05:30`) / 1000, exitAt: at(`${day}T11:00:00+05:30`) / 1000, points, estimate, exitReason: 'TARGET',
+    });
+    const list = [trade('2026-11-30', 40, 4000), trade('2026-12-01', -10, -1000), trade('2026-12-02', 25, 2500), trade('2026-12-03', -5, -500)];
+    const { summary } = summarize(9, list as never, 0, 'POINTS');
+    const item = { underlying: 'NIFTY', timeframe: 15, slBufferPoints: 0, lotSize: 65, summary };
+    const run = await backtests.create({
+      ownerId: PERFORMANCE_OWNER, lots: 2, from: '2025-12-18', to: '2026-12-17', unit: 'POINTS', status: 'DONE', active: false,
+      items: [{ ...item, strategyId: 'HAMMER' }, { ...item, strategyId: 'MORNING_STAR' }],
+    });
+    await trades.create({ backtestId: String(run._id), item: 0, trades: list as never });
+    const some = (await service.india({ from: '2026-12-01', to: '2026-12-02' }))!;
+    expect(some).toMatchObject({ from: '2026-12-01', to: '2026-12-02', stored: { from: '2025-12-18', to: '2026-12-17' }, ready: true });
+    expect(some.rows[0]).toMatchObject({ strategyId: 'HAMMER', trades: 2, wins: 1, winRate: 50, netPoints: 15, profitFactor: 2.5, maxDrawdownPoints: 10, estimateInr: 1500 });
+    expect(some.rows[1]).toMatchObject({ strategyId: 'MORNING_STAR', trades: 0, winRate: 0, netPoints: 0 });
+    expect(some).toMatchObject({ cell: 'DAY' });
+    expect(some.rows[0].cells).toEqual([['2026-12-01', -10, 1], ['2026-12-02', 25, 1]]);
+    // The whole year is the stored result.
+    const all = (await service.india({ from: '2025-01-01', to: '2027-01-01' }))!;
+    expect(all).toMatchObject({ from: '2025-12-18', to: '2026-12-17' });
+    const { cells, ...whole } = all.rows[0];
+    expect(whole).toEqual((await service.india())!.rows[0]);
+    // Weeks from Monday: 30 November and all of these days are one week.
+    expect(all.cell).toBe('WEEK');
+    expect(cells).toEqual([['2026-11-30', 50, 4]]);
+  });
+
   const zigzag = () => {
     // A falling then rising zig-zag, enough candles for the patterns to appear.
     const bars: PriceBar[] = [];
@@ -173,11 +203,30 @@ describe('Strategy performance', () => {
     expect(await service.refreshForex()).toBe(true);
     expect(asked.some((one) => one.terminal === 'customer-1')).toBe(false);
     expect(asked.slice(0, 3).map((one) => `${one.terminal}:${one.symbol}`)).toEqual(['paper-1:XAUUSDm', 'paper-1:EURUSDm', 'paper-1:GBPUSDm']);
+    // MT5's own code for one hour (60 is refused), and dates.
+    expect(asked.every((one) => one.timeframe === 16385 && one.fromTime! > 0)).toBe(true);
     expect(asked.slice(3).map((one) => one.terminal)).toEqual(['paper-1', 'live-1']);
     const forex = (await service.forex())!;
     expect(forex.rows).toHaveLength(24);
     // Fresh: not read again within the day.
     expect(await service.refreshForex()).toBe(false);
+  });
+
+  it('forex: without an owner MT5 account, only the user named in the settings is used', async () => {
+    const [owner, named, customer] = [new Types.ObjectId(), new Types.ObjectId(), new Types.ObjectId()];
+    await users.collection.insertMany([{ _id: owner, role: 'super_admin' }, { _id: named, role: 'user' }, { _id: customer, role: 'user' }]);
+    await accounts.collection.insertMany([[named, 'named-1'], [customer, 'customer-1']].map(([ownerId, terminalId]) => ({
+      ownerId, platform: 'MT5', serverName: 'Demo', accountLogin: terminalId, terminalId, tradingMode: 'PAPER_TRADING', connectionStatus: 'CONNECTED', enabled: true,
+    })));
+    history = () => zigzag();
+    await expect(service.refreshForex()).rejects.toThrow('no connected MT5 account');
+    process.env.STRATEGY_PERFORMANCE_USER_ID = String(named);
+    try {
+      expect(await service.refreshForex()).toBe(true);
+    } finally {
+      delete process.env.STRATEGY_PERFORMANCE_USER_ID;
+    }
+    expect(new Set(asked.map((one) => one.terminal))).toEqual(new Set(['named-1']));
   });
 
   it('forex: without an owner MT5 account nothing is stored', async () => {
@@ -220,9 +269,85 @@ describe('Strategy performance', () => {
     expect(website.rows.map((row) => row.strategyId)).not.toEqual(expect.arrayContaining(['PDH_PDL_BREAKOUT_FVG']));
     expect(website.rows.map((row) => row.strategyId)).not.toEqual(expect.arrayContaining(['SMC_GOLD_CHALLENGE']));
     expect(website.rows.map((row) => row.strategyId)).not.toEqual(expect.arrayContaining(['ICHIMOKU_CLOUD']));
-    expect(website.rows).toHaveLength(ENGINE_STRATEGY_IDS.length - 3);
+    expect(website.rows.map((row) => row.strategyId)).not.toEqual(expect.arrayContaining(['GOLD_EMA_40_75']));
+    expect(website.rows).toHaveLength(ENGINE_STRATEGY_IDS.length - 4);
+    // The single trades stay in the database.
+    expect(JSON.stringify([dashboard, website])).not.toContain('closed');
     // Fresh: not run again within the day.
     expect(await service.refreshForexEngine(at('2026-12-18T15:00:00+05:30'))).toBe(false);
+  });
+
+  it('results over chosen dates: only trades entered on those days; the whole period gives the stored result', async () => {
+    const DAY = 86_400;
+    const start = at('2026-12-01T00:00:00+05:30') / 1000;
+    const row = engineRow('GOLD_SCALP', {
+      summary: { signals: 4, wins: 2, winRate: 50, profitFactor: 1.5, netPoints: 5 },
+      trades: [
+        { time: start + 2 * DAY - 1, exit: 'TARGET_1', netPoints: 5 },
+        { time: start + DAY, exit: 'STOP_LOSS', netPoints: -8 },
+        { time: start + DAY - 1, exit: 'TARGET_1', netPoints: 10 },
+        { time: start + 2 * DAY, exit: 'STOP_LOSS', netPoints: -2 },
+      ],
+    } as never);
+    const { closed: _closed, ...stored } = row;
+    expect(rowInPeriod(row, { from: '2026-12-01', to: '2026-12-31' })).toEqual(stored);
+    expect(rowInPeriod(row, { from: '2026-12-02', to: '2026-12-02' })).toMatchObject({ trades: 2, wins: 1, winRate: 50, netPips: -30, profitFactor: 0.63, maxDrawdownPips: 80 });
+    expect(rowInPeriod(row, { from: '2026-11-01', to: '2026-11-30' })).toMatchObject({ trades: 0, wins: 0, winRate: 0, netPips: 0, profitFactor: null });
+
+    await snapshots.create({ market: 'FOREX_ENGINE', from: '2026-12-01', to: '2026-12-10', rows: [row], version: 3 });
+    const asked = (await service.forexEngine(false, { from: '2026-11-20', to: '2026-12-01' }))!;
+    expect(asked).toMatchObject({ from: '2026-12-01', to: '2026-12-01', ready: true, stored: { from: '2026-12-01', to: '2026-12-10' }, rows: [{ trades: 1, netPips: 100 }] });
+    expect(JSON.stringify(asked)).not.toContain('closed');
+    // Stored by an older version, without trades: the whole period comes back and says so.
+    await snapshots.updateOne({ market: 'FOREX_ENGINE' }, { $set: { rows: [stored] } });
+    expect(await service.forexEngine(false, { from: '2026-12-02', to: '2026-12-02' })).toMatchObject({ ready: false, from: '2026-12-01', to: '2026-12-10', rows: [{ trades: 4 }] });
+  });
+
+  it('candlestick results over the whole period are the stored ones', () => {
+    for (const row of forexRows('XAUUSD', zigzag())) {
+      const { closed, ...stored } = row;
+      expect(closed).toHaveLength(row.trades);
+      const all = rowInPeriod(row, { from: '2000-01-01', to: '2100-01-01' });
+      expect(all).toMatchObject({ trades: stored.trades, wins: stored.wins, winRate: stored.winRate, profitFactor: stored.profitFactor });
+      expect(all.netPips).toBeCloseTo(stored.netPips, 0);
+      expect(all.maxDrawdownPips).toBeCloseTo(stored.maxDrawdownPips, 0);
+    }
+  });
+
+  it('days up to a month, then weeks that begin on Monday; the cells add up to the result', () => {
+    expect(cellOf({ from: '2026-12-01', to: '2026-12-30' })).toBe('DAY');
+    expect(cellOf({ from: '2026-10-01', to: '2026-12-30' })).toBe('WEEK');
+    const time = (iso: string) => at(iso) / 1000;
+    // Sunday 23:59 in India is still the week before.
+    const list = [[time('2026-12-06T23:59:00+05:30'), 5], [time('2026-12-07T00:00:00+05:30'), -3], [time('2026-12-13T12:00:00+05:30'), 1]] as const;
+    expect(cellsOf(list, 'WEEK')).toEqual([['2026-11-30', 5, 1], ['2026-12-07', -2, 2]]);
+    for (const row of forexRows('XAUUSD', zigzag())) {
+      const cells = cellsOf(row.closed!, 'WEEK');
+      expect(cells.reduce((sum, [, , count]) => sum + count, 0)).toBe(row.trades);
+      expect(cells.reduce((sum, [, net]) => sum + net, 0)).toBeCloseTo(row.netPips, 0);
+    }
+  });
+
+  it('dates: IST days, both needed, the start first', () => {
+    expect(istDayOf(at('2026-12-01T23:59:59+05:30') / 1000)).toBe('2026-12-01');
+    expect(readPeriod('2026-12-01', '2026-12-01')).toEqual({ from: '2026-12-01', to: '2026-12-01' });
+    for (const [from, to] of [['2026-12-02', '2026-12-01'], ['2026-12-01', undefined], ['2026-13-01', '2026-13-02'], ['x', 'y']]) expect(readPeriod(from, to)).toBeNull();
+  });
+
+  it('strategy cards: the year of every strategy, gold with three months until its year is there', async () => {
+    const time = at('2026-12-10T12:00:00+05:30') / 1000;
+    const row = (strategyId: string, netPips: number) => ({
+      strategyId, name: strategyId, side: 'BOTH', symbol: 'XAUUSD', timeframe: 'H1', trades: 4, wins: 2, winRate: 50, profitFactor: 2,
+      netPips, maxDrawdownPips: 5, closed: [[time, 1]],
+    } as never);
+    await snapshots.create({ market: 'FOREX_ENGINE', from: '2026-09-18', to: '2026-12-17', rows: [row('GOLD_SCALP', 50), row('EMA_CROSS', 20)], version: 3 });
+    await snapshots.create({ market: 'FOREX_ENGINE_YEAR', from: '2025-12-18', to: '2026-12-17', rows: [row('GOLD_SCALP', 300)], version: 3 });
+    const rows = await service.year();
+    expect(rows).toHaveLength(2);
+    // 300 pips = 30 points of gold = $30 for 0.01 lot. The first trade tells from when there were candles.
+    expect(rows[0]).toMatchObject({ strategyId: 'GOLD_SCALP', market: 'XAUUSD', net: 300, unit: 'pips', money: 30, currency: 'USD', from: '2026-12-10', to: '2026-12-17' });
+    expect(rows[1]).toMatchObject({ strategyId: 'EMA_CROSS', net: 20 });
+    expect(JSON.stringify(rows)).not.toContain('closed');
   });
 
   it('forex strategies: a strategy that fails on every account is left out, the rest are kept', async () => {

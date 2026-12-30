@@ -21,6 +21,7 @@ export const changedOptions = (item: StrategyOptions & { rangeFilter?: boolean; 
   item.enableIfvg === false ? 'IFVG off' : '',
   item.stopPoints ? `SL ${item.stopPoints} pts` : '',
   item.targetR ? `target 1:${item.targetR}` : '',
+  item.slTrail ? 'SL trail on' : '',
 ].filter(Boolean).join(', ');
 export const itemTitle = (item: BacktestItem) =>
   `${findStrategy(item.strategyId)?.name ?? item.strategyId} · ${item.underlying} ${item.timeframe}m${item.trailDistanceR === undefined ? '' : ' · trail'}`;
@@ -126,8 +127,8 @@ export function indiaBacktestModel(run: Backtest & { _id?: unknown }, items: Bac
     points
       ? 'No real option prices were available: premiums marked ≈ are calculated from the index, India VIX and the days to expiry. Expect the real result to be lower.'
       : 'Real option prices from the broker. Every trade uses today’s lot size and charges (brokerage ₹20 per order, STT, exchange fees, GST, stamp duty).',
-    ...(rows.some((row) => row.spotTarget1 !== undefined) ? ['Half is sold at TP1 and the stop loss then moves to the entry; points are the average of both halves.'] : []),
-    ...(rows.some((row) => (row.parts?.length ?? 0) > 1) ? ['Ichimoku Cloud exited by lots: 1 lot at the conversion line, 2 lots one by one, 3 or more in thirds, each at the next line that breaks; its exit price and points are averages.'] : []),
+    ...(rows.some((row) => row.spotTarget1 !== undefined) ? ['Half is sold at TP1 and the stop loss then moves to the entry; points are the average of both parts. Only whole lots are sold: 1 lot is held and only its stop loss moves.'] : []),
+    ...(rows.some((row) => (row.parts?.length ?? 0) > 1 && !row.parts!.some((part) => part.reason === 'TARGET_1')) ? ['Ichimoku Cloud exited by lots: 1 lot at the conversion line, 2 lots one by one, 3 or more in thirds, each at the next line that breaks; its exit price and points are averages.'] : []),
     ...(changed.length ? [`Ichimoku Cloud settings: ${changed.join(' · ')}.`] : []),
   ];
 

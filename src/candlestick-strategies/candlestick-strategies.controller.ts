@@ -1,4 +1,5 @@
 import { Body, Controller, Get, Param, Post, Put, Query, Req, UseGuards, BadRequestException } from '@nestjs/common';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { AuthGuard, AuthenticatedRequest } from '../auth/auth.guard';
 import { CandlestickStrategiesService, isCandlestickStrategyId } from './candlestick-strategies.service';
 import { CandlestickBacktestDto, UpsertCandlestickConfigDto } from './dto/candlestick-strategies.dto';
@@ -7,11 +8,12 @@ import { RequiresFeature } from '../billing/plan-feature.guard';
 @Controller('candlestick-strategies')
 @UseGuards(AuthGuard)
 export class CandlestickStrategiesController {
-  constructor(private readonly service: CandlestickStrategiesService) {}
+  constructor(private readonly service: CandlestickStrategiesService, private readonly rules: StrategyAccessService) {}
 
   @Get()
-  list() {
-    return this.service.listStrategies();
+  async list(@Req() req: AuthenticatedRequest) {
+    const { allows } = await this.rules.of(req.user.id);
+    return this.service.listStrategies().filter(({ id }) => allows('FOREX', id));
   }
 
   @Get('combined/performance')
@@ -69,11 +71,12 @@ export class CandlestickStrategiesController {
 
   @RequiresFeature('candlestick')
   @Post(':strategyId/backtest')
-  backtest(
+  async backtest(
     @Req() req: AuthenticatedRequest,
     @Param('strategyId') strategyId: string,
     @Body() body: CandlestickBacktestDto,
   ) {
+    await this.rules.assertStrategy(req.user.id, 'FOREX', this.parseId(strategyId));
     return this.service.runBacktest(req.user.id, this.parseId(strategyId), body);
   }
 

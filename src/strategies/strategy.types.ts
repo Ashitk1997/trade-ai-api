@@ -33,6 +33,7 @@ export const STRATEGY_IDS = [
   'PDH_PDL_MID_SWEEP',
   'ICHIMOKU_CLOUD',
   'FVG_IFVG',
+  'GOLD_EMA_40_75',
 ] as const;
 
 export type StrategyId = (typeof STRATEGY_IDS)[number];
@@ -78,6 +79,8 @@ export interface StrategyParams {
   trailBufferPoints?: number;
   /** Peak-profit lock % for trailed SL in backtest / ladder sim (default 50). */
   trailPeakLockPct?: number;
+  /** SL trail (sl-trail.ts): 1 = half closed at the first level and the SL of the rest at the entry. */
+  slTrail?: number;
   /** 1 = trail rules anchor after TP1, 2 after TP2, 3 after TP3 */
   trailSlAfterTarget?: number;
   swingLeft?: number;
@@ -208,6 +211,8 @@ export interface StrategyParams {
   enableIfvg?: number;
   /** PDH/PDL sweep: move SL to entry after a close N×risk in profit (0 = off). */
   breakEvenAtR?: number;
+  /** GOLD_EMA_40_75: distance of the emergency SL from the entry, in price points. */
+  emergencyStopPoints?: number;
   /** ICHIMOKU_CLOUD: line periods. */
   conversionPeriod?: number;
   basePeriod?: number;
@@ -287,6 +292,12 @@ export interface LiveSignalEvaluation {
   alertKey?: string;
   /** GOLD_SCALP: unix sec when the entry H4 bar opened. */
   setupEntryTime?: number;
+  /** Seconds since the first price of the entry candle; missing while that candle has no price yet. */
+  setupAgeSec?: number;
+  /** Candle length of the signal in seconds: the entry window follows from it. */
+  signalSec?: number;
+  /** Real UTC from when the trailing SL of the backtest counts the price. */
+  trailFromSec?: number;
   entryPrice?: number;
   stopLoss?: number;
   takeProfit?: number;

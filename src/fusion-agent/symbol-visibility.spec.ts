@@ -89,7 +89,7 @@ describe('alerts and news follow My symbols', () => {
     const find = jest.fn((_f: unknown) => ({ sort: () => ({ limit: () => ({ lean: async () => [] }) }) }));
     const updateMany = jest.fn(async (_f: unknown, _u: unknown) => undefined);
     const model = { find, updateMany, distinct: async () => ['XAUUSD', 'BTCUSD'] };
-    const settings = { symbolView: async (id: string) => ({ visible: await access.visibleTo(id), enabled: [] }), getOrCreate: async () => ({ telegramEnabled: true }) };
+    const settings = { telegramOpen: async () => true, symbolView: async (id: string) => ({ visible: await access.visibleTo(id), enabled: [] }), getOrCreate: async () => ({ telegramEnabled: true }) };
     const telegram = { sendMarketBias: jest.fn() };
     const alerts = new AlertsService(
       model as never,

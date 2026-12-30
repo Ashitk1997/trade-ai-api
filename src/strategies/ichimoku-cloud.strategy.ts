@@ -4,8 +4,10 @@
  * ahead of the price:
  * BUY at the close of the candle on which leading span A crosses above leading span B; SELL when it crosses below.
  * SL: the low of the candle before the entry candle for a BUY, its high for a SELL; it does not move.
+ * With SL trail (sl-trail.ts) half closes at 1R and the SL of the rest moves to the entry.
  * Exit (the target): the close of the candle on which the spans cross back. That candle opens the opposite trade.
  */
+import { slTrailOn, slTrailReached, slTrailRiskStep, slTrailStepBar } from './sl-trail';
 import type { PriceBar, StrategyParams } from './strategy.types';
 
 export const ICHIMOKU_ID = 'ICHIMOKU_CLOUD';
@@ -23,6 +25,7 @@ export interface IchimokuSettings {
   onlySide?: 'BUY' | 'SELL';
   /** Most entries in one day of the candles' clock (0 = no limit). */
   maxTradesPerDay: number;
+  slTrail: boolean;
 }
 
 export function resolveIchimokuSettings(params: StrategyParams = {}): IchimokuSettings {
@@ -37,6 +40,7 @@ export function resolveIchimokuSettings(params: StrategyParams = {}): IchimokuSe
     maxStopPoints: read(params.maxStopPoints, 0, 0),
     ...(params.tradeSide === 1 ? { onlySide: 'BUY' as const } : params.tradeSide === 2 ? { onlySide: 'SELL' as const } : {}),
     maxTradesPerDay: Math.floor(read(params.maxTradesPerDay, 0, 0)),
+    slTrail: slTrailOn(params),
   };
 }
 
@@ -158,8 +162,8 @@ export function ichimokuExit(lines: IchimokuLines, i: number, side: Side): boole
   return now !== null && now !== side;
 }
 
-/** CLOUD: the leading spans crossed back. */
-export type IchimokuExitReason = 'CLOUD' | 'STOP_LOSS';
+/** CLOUD: the leading spans crossed back. BREAK_EVEN: the SL that SL trail moved to the entry. */
+export type IchimokuExitReason = 'CLOUD' | 'STOP_LOSS' | 'BREAK_EVEN';
 
 export interface IchimokuTrade {
   side: Side;
@@ -175,15 +179,19 @@ export interface IchimokuTrade {
   exitTime: number;
   /** Points of the whole position, before costs. */
   points: number;
+  /** SL trail: points of the half closed at 1R and of the rest (`points` counts them half and half). */
+  parts?: { step: number; rest: number };
   maxFavorablePrice: number;
   maxFavorablePoints: number;
 }
 
 function followTrade(
-  bars: PriceBar[], lines: IchimokuLines, start: number, side: Side, stopLoss: number,
+  bars: PriceBar[], lines: IchimokuLines, start: number, side: Side, stopLoss: number, slTrail: boolean,
 ): IchimokuTrade & { exitIndex: number } {
   const dir = side === 'BUY' ? 1 : -1;
   const entry = bars[start].close;
+  const step = slTrail ? slTrailRiskStep(entry, stopLoss) : undefined;
+  let stepped = false;
   let best = entry;
   let i = start;
   let exitReason: IchimokuExitReason | undefined;
@@ -192,23 +200,35 @@ function followTrade(
     i += 1;
     const bar = bars[i];
     const adverse = side === 'BUY' ? bar.low : bar.high;
-    if ((adverse - stopLoss) * dir <= 0) {
-      exitReason = 'STOP_LOSS';
+    const stop = stepped ? entry : stopLoss;
+    if ((adverse - stop) * dir <= 0) {
+      exitReason = stepped ? 'BREAK_EVEN' : 'STOP_LOSS';
       // A candle that opens beyond the stop fills at its open, not at the stop.
-      exitPrice = (bar.open - stopLoss) * dir < 0 ? bar.open : stopLoss;
+      exitPrice = (bar.open - stop) * dir < 0 ? bar.open : stop;
       break;
     }
     const favorable = side === 'BUY' ? bar.high : bar.low;
     if ((favorable - best) * dir > 0) best = favorable;
+    if (step !== undefined && !stepped && slTrailReached(side, favorable, step)) {
+      stepped = true;
+      if (slTrailStepBar(side, bar, entry) === 'ENTRY') {
+        exitReason = 'BREAK_EVEN';
+        exitPrice = entry;
+        break;
+      }
+    }
     if (ichimokuExit(lines, i, side)) {
       exitReason = 'CLOUD';
       exitPrice = bar.close;
     }
   }
+  const rest = (exitPrice - entry) * dir;
+  const parts = stepped ? { step: (step! - entry) * dir, rest } : undefined;
   return {
     side, time: bars[start].time, entry, stopLoss, ...(exitReason ? { exitReason } : {}), open: !exitReason, exitPrice,
     exitTime: bars[i].time,
-    points: (exitPrice - entry) * dir,
+    points: parts ? (parts.step + rest) / 2 : rest,
+    ...(parts ? { parts } : {}),
     maxFavorablePrice: best,
     maxFavorablePoints: (best - entry) * dir,
     exitIndex: exitReason ? i : bars.length,
@@ -250,7 +270,7 @@ export function scanIchimoku(bars: PriceBar[], params: StrategyParams = {}): Ich
       continue;
     }
     entriesOn.set(day, taken + 1);
-    const { exitIndex, ...trade } = followTrade(bars, lines, i, side, stopLoss);
+    const { exitIndex, ...trade } = followTrade(bars, lines, i, side, stopLoss, settings.slTrail);
     trades.push(trade);
     busyUntil = exitIndex;
     note = `${side}: span A crossed ${side === 'BUY' ? 'above' : 'below'} span B. SL at the ${side === 'BUY' ? 'low' : 'high'} of the candle before; exit when they cross back.`;

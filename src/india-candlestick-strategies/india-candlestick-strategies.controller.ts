@@ -10,6 +10,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { AuthGuard, AuthenticatedRequest } from '../auth/auth.guard';
 import { IndiaCandlestickStrategiesService } from './india-candlestick-strategies.service';
 import {
@@ -28,6 +29,7 @@ export class IndiaCandlestickStrategiesController {
   constructor(
     private readonly service: IndiaCandlestickStrategiesService,
     private readonly upstox: UpstoxConnectionService,
+    private readonly rules: StrategyAccessService,
   ) {}
 
   @Get('upstox/status')
@@ -47,8 +49,9 @@ export class IndiaCandlestickStrategiesController {
   }
 
   @Get()
-  list() {
-    return this.service.listStrategies();
+  async list(@Req() req: AuthenticatedRequest) {
+    const { allows } = await this.rules.of(req.user.id);
+    return this.service.listStrategies().filter(({ id }) => allows('INDIA', id));
   }
 
   @Get('combined/performance')
@@ -59,8 +62,9 @@ export class IndiaCandlestickStrategiesController {
   @Get('overview')
   async overview(@Req() req: AuthenticatedRequest) {
     const ownerId = req.user.id;
+    const { allows } = await this.rules.of(ownerId);
     const strategies = await Promise.all(
-      CANDLESTICK_STRATEGY_IDS.map((strategyId) => this.service.getStrategy(ownerId, strategyId)),
+      CANDLESTICK_STRATEGY_IDS.filter((id) => allows('INDIA', id)).map((strategyId) => this.service.getStrategy(ownerId, strategyId)),
     );
     const combined = await this.service.getCombinedPerformance(ownerId);
     const upstox = await this.upstox.status(ownerId);
@@ -89,11 +93,12 @@ export class IndiaCandlestickStrategiesController {
 
   @RequiresFeature('india_candlestick')
   @Post(':strategyId/backtest')
-  backtest(
+  async backtest(
     @Req() req: AuthenticatedRequest,
     @Param('strategyId') strategyId: string,
     @Body() body: IndiaCandlestickBacktestDto,
   ) {
+    await this.rules.assertStrategy(req.user.id, 'INDIA', this.parseId(strategyId));
     return this.service.runBacktest(req.user.id, this.parseId(strategyId), body);
   }
 

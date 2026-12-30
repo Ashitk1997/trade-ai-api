@@ -35,12 +35,12 @@ const shiftDay = (day: string, days: number) =>
   new Date(Date.parse(`${day}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 
 /** Every sale of a trade and its share of the position. */
-function salesOf({ partial, parts, exit }: FollowedTrade): Array<{ fill: Fill; share: number }> {
+function salesOf({ partial, partialShare = 1 / 2, parts, exit }: FollowedTrade): Array<{ fill: Fill; share: number }> {
   if (parts) {
     const total = parts.reduce((sum, { lots }) => sum + lots, 0);
     return parts.map(({ fill, lots }) => ({ fill, share: lots / total }));
   }
-  return partial ? [{ fill: partial, share: 1 / 2 }, { fill: exit, share: 1 / 2 }] : [{ fill: exit, share: 1 }];
+  return partial && partialShare ? [{ fill: partial, share: partialShare }, { fill: exit, share: 1 - partialShare }] : [{ fill: exit, share: 1 }];
 }
 
 /** Rupees of each sell order: parts sold in the same minute are one order. */
@@ -262,7 +262,7 @@ export class BacktestRunner {
   private setPrices(row: BacktestTrade, trade: Entered, sold: Array<{ share: number }>, prices: number[]): void {
     row.exitPrice = trade.parts
       ? round(prices.reduce((sum, price, i) => sum + price * sold[i].share, 0)) : prices[prices.length - 1];
-    if (trade.partial) row.target1Price = prices[0];
+    if (trade.partial && !trade.parts && prices.length > 1) row.target1Price = prices[0];
     row.parts?.forEach((part, i) => { part.price = prices[i]; });
   }
 

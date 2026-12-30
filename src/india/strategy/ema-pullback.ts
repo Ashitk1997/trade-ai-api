@@ -55,7 +55,7 @@ function trendAgrees(bars: Bar[], timeframe: number, side: Side, now: number): b
  * 9 & 15 EMA pullback on 5-minute candles, after the scalping method made popular by Mayank Raj (The Trade Room). The
  * exact rules here are our own reading of it. In a clear trend the index comes back to EMA 9, a rejection candle closes
  * on the trend's side of EMA 15, and the break of that candle is bought.
- * Tested on 2022 to 2026 it only about broke even after costs, so it is paper only.
+ * Tested on 2022 to 2026 it only about broke even after costs.
  */
 export const EMA_PULLBACK: Strategy = {
   id: 'EMA_PULLBACK',
@@ -65,7 +65,6 @@ export const EMA_PULLBACK: Strategy = {
   timeframes: [5],
   defaultSlBuffer: 0,
   oneAtATime: true,
-  paperOnly: true,
   // 60-minute candles: seven a day.
   lookbackDays: 30,
   evaluate(bars, { slBufferPoints, timeframe = 5 }, freeFrom = 0) {

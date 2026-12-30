@@ -14,8 +14,10 @@ export interface Fill {
 }
 export interface FollowedTrade {
   entry: Fill;
-  /** Half was sold here, when the setup has a first target and it was reached. */
+  /** The first target was reached here and the stop moved to the entry, when the setup has one. */
   partial?: Fill;
+  /** The share of the lots sold there: half in whole lots, so 0 for 1 lot. */
+  partialShare?: number;
   /** The sales in order and their lots (strategies with their own exits); the last one is also `exit`. */
   parts?: Array<{ fill: Fill; reason: string; lots: number }>;
   exit: Fill;
@@ -48,12 +50,12 @@ export function groupMinutes(minutes: Bar[], timeframe: number): Bar[] {
 
 /**
  * Setups of one day and what became of them. The strategy sees what the live engine shows it: the closed
- * candles of the last `lookbackDays` days. `minutes` are the day's one-minute candles. `lots` decide only the exits of
- * strategies that sell by lots.
+ * candles of the last `lookbackDays` days. `minutes` are the day's one-minute candles. `lots` decide what
+ * is sold before the last exit: whole lots only.
  */
 export function runDay(
   strategy: Strategy, params: StrategyParams, candles: Bar[], minutes: Bar[], timeframe: number, day: string, lookbackDays: number,
-  trail: Trail = {}, lots = 1,
+  trail: Trail = {}, lots?: number,
 ): Array<{ setup: Setup; result: Followed }> {
   const size = timeframe * 60;
   const out: Array<{ setup: Setup; result: Followed }> = [];
@@ -72,7 +74,7 @@ export function runDay(
     if (!found) continue;
     const setup = withLevels(found, params);
     const result = strategy.partExits
-      ? followParts(strategy.partExits, setup, i, candles, size, minutes, lots) : followSetup(setup, knownAt, minutes, trail);
+      ? followParts(strategy.partExits, setup, i, candles, size, minutes, lots ?? 1) : followSetup(setup, knownAt, minutes, trail, lots);
     out.push({ setup, result });
     if (!strategy.oneAtATime) continue;
     if (result === 'NO_DATA') break;
@@ -113,10 +115,12 @@ const asTrade = (setup: Setup, tradingDay: string, trail: Trail = {}) => ({
  * The order of prices inside a minute is unknown, so when the stop and another level are both touched,
  * the stop counts. A trailing stop moves at the end of each minute. Returns null when it was never entered, and 'NO_DATA' when the candles end before the trade does.
  */
-export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail: Trail = {}): Followed {
+export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail: Trail = {}, lots = 2): Followed {
   const trade = asTrade(setup, istClock(knownAt).day, trail);
   let entry: Fill | null = null;
   let partial: Fill | undefined;
+  const partialShare = Math.floor(lots / 2) / lots;
+  const step = () => ({ partial, ...(partial ? { partialShare } : {}) });
   for (const bar of minutes) {
     if (bar.time < knownAt) continue;
     const worst = setup.side === 'BUY' ? bar.low : bar.high;
@@ -124,7 +128,7 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
     let enteredInside = false;
     if (entry) {
       const reason = decideExit(trade, bar.open, bar.time);
-      if (reason) return { entry, partial, exit: { bar, spot: bar.open, atOpen: true }, reason };
+      if (reason) return { entry, ...step(), exit: { bar, spot: bar.open, atOpen: true }, reason };
       if (firstTargetReached(trade, bar.open)) {
         partial = { bar, spot: bar.open, atOpen: true };
         trade.target1Done = true;
@@ -132,7 +136,10 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
     } else {
       const decision = decideWaiting(trade, bar.open, bar.time);
       if (decision !== 'ENTER' && decision !== 'WAIT') return null;
-      if (decision === 'ENTER') entry = { bar, spot: bar.open, atOpen: true };
+      if (decision === 'ENTER') {
+        entry = { bar, spot: bar.open, atOpen: true };
+        enteredInside = trade.entryType === 'MARKET';
+      }
       else if (chasing(trade, bar.open)) {
         // Opened past the chase line: bought only when the index comes back to it, at that line.
         const level = entryChaseLevel(trade)!;
@@ -155,7 +162,7 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
     const exitAtStop = (): FollowedTrade | null => {
       const reason = decideExit(trade, worst, bar.time);
       return reason === 'STOP_LOSS' || reason === 'BREAKEVEN' || reason === 'TRAILING_STOP'
-        ? { entry: held, partial, exit: { bar, spot: currentStop(trade), atOpen: false }, reason } : null;
+        ? { entry: held, ...step(), exit: { bar, spot: currentStop(trade), atOpen: false }, reason } : null;
     };
     const stop = exitAtStop();
     if (stop) return stop;
@@ -167,7 +174,7 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
       if (breakeven) return breakeven;
     }
     if (decideExit(trade, best, bar.time) === 'TARGET') {
-      return { entry, partial, exit: { bar, spot: setup.target!, atOpen: false }, reason: 'TARGET' };
+      return { entry, ...step(), exit: { bar, spot: setup.target!, atOpen: false }, reason: 'TARGET' };
     }
     // From the next minute on: the order of prices inside this one is unknown.
     trade.trailStop = nextTrailStop(trade, best) ?? trade.trailStop;
@@ -178,7 +185,8 @@ export function followSetup(setup: Setup, knownAt: number, minutes: Bar[], trail
 /**
  * Follows a setup whose strategy has its own exits. It is bought at the first minute after the setup candle `from`.
  * A part is sold at the first minute after the candle that says so; the stop, the user's target and 15:15 sell
- * everything left. When one minute touches both the stop and the target, the stop counts.
+ * everything left. With a first target (SL trail) half of the lots, in whole lots, is sold there and the stop moves to
+ * the entry. When one minute touches both the stop and the target, the stop counts.
  */
 function followParts(
   partExits: NonNullable<Strategy['partExits']>, setup: Setup, from: number, candles: Bar[], size: number, minutes: Bar[],
@@ -187,16 +195,24 @@ function followParts(
   const knownAt = candles[from].time + size;
   const trade = asTrade(setup, istClock(knownAt).day);
   const parts: NonNullable<FollowedTrade['parts']> = [];
+  let partial: Fill | undefined;
   let broken: string[] = [];
   let entry: Fill | null = null;
   let next = from + 1;
   const finish = (fill: Fill, reason: string): FollowedTrade => {
     parts.push({ fill, reason, lots: lots - parts.reduce((sum, part) => sum + part.lots, 0) });
-    return { entry: entry!, parts, exit: fill, reason };
+    return { entry: entry!, ...(partial ? { partial } : {}), parts, exit: fill, reason };
+  };
+  const step = (fill: Fill) => {
+    partial = fill;
+    trade.target1Done = true;
+    const half = Math.floor(lots / 2);
+    if (half) parts.push({ fill, reason: 'TARGET_1', lots: half });
   };
   for (const bar of minutes) {
     if (bar.time < knownAt) continue;
     const open: Fill = { bar, spot: bar.open, atOpen: true };
+    let enteredNow = true;
     if (!entry) {
       if (decideWaiting(trade, bar.open, bar.time) !== 'ENTER') return null;
       entry = open;
@@ -205,16 +221,29 @@ function followParts(
     } else {
       const reason = decideExit(trade, bar.open, bar.time);
       if (reason) return finish(open, reason);
+      enteredNow = false;
       for (; next < candles.length && candles[next].time + size <= bar.time; next += 1) {
         const read = readCandle(partExits(candles, next, setup.side), broken, parts.length, partsOf(lots));
         if (read.last) return finish(open, read.last);
         broken = read.broken;
         for (const part of read.due) parts.push({ fill: open, reason: part, lots: lotsOfPart(lots, parts.length) });
       }
+      if (firstTargetReached(trade, bar.open)) step(open);
     }
     const worst = setup.side === 'BUY' ? bar.low : bar.high;
-    if (decideExit(trade, worst, bar.time) === 'STOP_LOSS') return finish({ bar, spot: currentStop(trade), atOpen: false }, 'STOP_LOSS');
+    const atStop = () => {
+      const reason = decideExit(trade, worst, bar.time);
+      return reason === 'STOP_LOSS' || reason === 'BREAKEVEN' ? finish({ bar, spot: currentStop(trade), atOpen: false }, reason) : null;
+    };
+    const stop = atStop();
+    if (stop) return stop;
     const best = setup.side === 'BUY' ? bar.high : bar.low;
+    if (firstTargetReached(trade, best)) {
+      step({ bar, spot: setup.target1!, atOpen: false });
+      // In the minute of the entry the index was at the entry anyway.
+      const breakeven = enteredNow ? null : atStop();
+      if (breakeven) return breakeven;
+    }
     if (decideExit(trade, best, bar.time) === 'TARGET') return finish({ bar, spot: setup.target!, atOpen: false }, 'TARGET');
   }
   return entry ? 'NO_DATA' : null;

@@ -33,6 +33,8 @@ export class ForexAlertSetting {
   @Prop({ default: false }) mt5AutoTrade!: boolean;
   @Prop({ default: '' }) accountId!: string;
   @Prop({ default: 0.01 }) lots!: number;
+  /** SL trail of that order (strategies/sl-trail.ts): halfway to the target half is closed and the SL moves to the entry. */
+  @Prop({ default: false }) slTrail!: boolean;
   /** Open time of the newest closed candle already evaluated (epoch seconds, as MT5 gives it). */
   @Prop({ default: 0 }) lastBarTime!: number;
   @Prop({ default: '' }) lastError!: string;
@@ -89,6 +91,13 @@ export class ForexAlertSignal {
   @Prop({ default: 0 }) freeStep!: number;
   @Prop({ default: false }) freeDone!: boolean;
   @Prop() mt5Ticket?: number;
+  /** SL trail of the MT5 order: account, lots and step as they were at the entry; set while it is followed. */
+  @Prop() mt5AccountId?: string;
+  @Prop() mt5Lots?: number;
+  @Prop() mt5StepTarget?: number;
+  @Prop() mt5StepTries?: number;
+  @Prop() mt5HalfDone?: boolean;
+  @Prop() mt5StepDone?: boolean;
   @Prop() mt5Error?: string;
 }
 export const ForexAlertSignalSchema = SchemaFactory.createForClass(ForexAlertSignal);

@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { UpstoxIndex } from '../backtest/upstox-index';
 import { Underlying, UNDERLYINGS } from '../broker/broker.types';
 import { soldAfterParts } from '../engine/part-exits';
@@ -25,15 +26,18 @@ export class AlertsService {
     private readonly access: AlertAccessService,
     private readonly sender: AlertSender,
     private readonly upstox: UpstoxIndex,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   async overview(ownerId: string) {
-    const [planAllowed, channel, rows, recent, closed] = await Promise.all([
+    const [planAllowed, channel, rows, recent, closed, open] = await Promise.all([
       this.access.check(ownerId),
       this.channels.findOne({ ownerId }).lean().exec(),
       this.settings.find({ ownerId }).sort({ createdAt: 1 }).lean().exec(),
       this.signals.find({ ownerId }).sort({ createdAt: -1 }).limit(50).lean().exec(),
       this.signals.find({ ownerId, status: 'CLOSED' }).select('settingId points').lean().exec(),
+      this.rules?.of(ownerId),
     ]);
     const stats = new Map<string, { closed: number; wins: number; points: number }>();
     for (const signal of closed) {
@@ -43,6 +47,7 @@ export class AlertsService {
       row.points = Math.round((row.points + (signal.points ?? 0)) * 100) / 100;
       stats.set(signal.settingId, row);
     }
+    const shown = (id: string) => open?.allows('INDIA', id) ?? true;
     return {
       planAllowed: planAllowed !== false,
       upstoxConfigured: this.upstox.configured(),
@@ -52,14 +57,14 @@ export class AlertsService {
         freeChatId: channel?.freeChatId ?? '', premiumLink: channel?.premiumLink ?? '',
       },
       options: {
-        strategies: STRATEGIES.map((strategy) => ({
+        strategies: STRATEGIES.filter(({ id }) => shown(id)).map((strategy) => ({
           id: strategy.id, name: strategy.name, code: strategyCode(strategy.id), side: strategy.side, summary: strategy.summary ?? '',
           timeframes: [...(strategy.timeframes ?? TIMEFRAMES)], defaultSlBuffer: strategy.defaultSlBuffer ?? 0,
           expiryDayOnly: [...(strategy.expiryDayOnly ?? [])], evenLots: Boolean(strategy.evenLots), sellsByLots: Boolean(strategy.partExits) && !strategy.flips,
         })),
         underlyings: [...UNDERLYINGS],
       },
-      settings: rows.map((row) => ({
+      settings: rows.filter((row) => shown(row.strategyId)).map((row) => ({
         id: String(row._id), strategyId: row.strategyId, strategyName: findStrategy(row.strategyId)?.name ?? row.strategyId,
         underlying: row.underlying, timeframe: row.timeframe, slBufferPoints: row.slBufferPoints, lots: row.lots ?? 1, enabled: row.enabled, sendFree: row.sendFree !== false,
         telegramChatId: row.telegramChatId ?? '', lastError: row.lastError ?? '',
@@ -81,6 +86,7 @@ export class AlertsService {
 
   /** Only the fields sent change. */
   async setChannel(ownerId: string, body: UpdateAlertChannelDto) {
+    await this.rules?.assertTelegram(ownerId);
     const set: Partial<AlertChannel> = {};
     if (body.telegramChatId !== undefined) set.telegramChatId = body.telegramChatId.trim();
     if (body.freeChatId !== undefined) set.freeChatId = body.freeChatId.trim();
@@ -91,6 +97,8 @@ export class AlertsService {
 
   async create(ownerId: string, body: CreateAlertSettingDto) {
     await this.access.assertAllowed(ownerId);
+    await this.rules?.assertStrategy(ownerId, 'INDIA', body.strategyId);
+    await this.rules?.assertChat(ownerId, body.telegramChatId);
     const strategy = findStrategy(body.strategyId)!;
     if (strategy.timeframes && !strategy.timeframes.some((tf) => tf === body.timeframe)) {
       throw new BadRequestException(`${strategy.name} works on ${strategy.timeframes.join(', ')} minute candles only.`);
@@ -116,7 +124,11 @@ export class AlertsService {
 
   async update(ownerId: string, id: string, body: UpdateAlertSettingDto) {
     const row = await this.find(ownerId, id);
-    if (body.enabled === true && !row.enabled) await this.access.assertAllowed(ownerId);
+    if (body.enabled === true && !row.enabled) {
+      await this.access.assertAllowed(ownerId);
+      await this.rules?.assertStrategy(ownerId, 'INDIA', row.strategyId);
+    }
+    await this.rules?.assertChat(ownerId, body.telegramChatId, row.telegramChatId);
     const set: Partial<AlertSetting> = {};
     if (body.enabled !== undefined) set.enabled = body.enabled;
     if (body.slBufferPoints !== undefined) set.slBufferPoints = body.slBufferPoints;
@@ -148,6 +160,7 @@ export class AlertsService {
   }
 
   async test(ownerId: string, body: TestAlertDto) {
+    await this.rules?.assertTelegram(ownerId);
     if (!this.sender.configured()) throw new BadRequestException('Telegram is not set up on the server yet.');
     const channel = await this.channels.findOne({ ownerId }).lean().exec();
     const chat = body.telegramChatId?.trim() || channel?.telegramChatId || '';

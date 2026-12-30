@@ -5,7 +5,7 @@ import {
   applyGlobalMaxStopLoss,
   capStopLossPointsDistance,
 } from '../strategies/stop-loss-cap.util';
-import { isGoldScalpStrategyId } from '../strategies/gold-scalp-family.util';
+import type { SharedExitMode, SharedTrailRule } from '../strategies/shared-exit';
 import { StrategyParams } from '../strategies/strategy.types';
 import { priceDigits, roundPrice } from './auto-trade-risk.util';
 
@@ -38,17 +38,35 @@ export type ManagedTradePlan = {
   lossGuardCycles?: number;
   /** An AI re-entry: its own SL protects it, so no early exit at X; the cycle ends when that SL is hit. */
   lossGuardAi?: boolean;
-  /** PDH/PDL 50% Sweep: half already closed at TP1 (the SL then moves to the entry). */
+  /** Shared exit rules (shared-exit.ts): how this trade ends, and where its trailing SL has got to. */
+  exitMode?: SharedExitMode;
+  /** The target that closes the trade; missing when only the SL does. */
+  exitTarget?: 'TP1' | 'TP2' | 'TP3';
+  trailRule?: SharedTrailRule;
+  trailLockPct?: number;
+  /** Real UTC: from when the trailing SL counts the price, and when the order was filled. */
+  trailFromSec?: number;
+  filledAtSec?: number;
+  /** Best price so far at which the trade could have been closed. */
+  trailBest?: number;
+  /** Candle length of the signal in seconds. */
+  signalSec?: number;
+  /** SL trail (sl-trail.ts): at this price half is closed and the SL moves to the entry. */
+  stepTarget?: number;
+  /** Lot size at the fill. */
+  lots?: number;
+  /** Half already closed at the step or TP1 (nothing is closed when the lot cannot be split); the SL then moves to the entry. */
   tp1Booked?: boolean;
+  /** Price and part of the lot of that half close. */
+  bookedPrice?: number;
+  bookedShare?: number;
+  /** Refused half closes: only a pass that knows the lot still open may try again, and after 3 the lot is held whole. */
+  stepTries?: number;
 };
 
 /** Live bot exits use `simulateHalfProfitTrail` for every strategy when target trailing is on. */
 export function strategyUsesBacktestLadderTrail(_strategyId?: string): boolean {
   return true;
-}
-
-export function goldScalpAllowsConcurrentEntries(strategyId?: string): boolean {
-  return isGoldScalpStrategyId(strategyId);
 }
 
 function readRiskPoint(

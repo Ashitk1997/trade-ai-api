@@ -1,5 +1,3 @@
-import { priceDifferenceToPips } from '../../candlestick-strategies/core/pip-calculation.util';
-
 /** IST calendar day bounds for Mongo queries (UTC instants). */
 export function istDayRange(forDate: Date): { start: Date; end: Date; label: string } {
   const label = istDateKey(forDate);
@@ -12,38 +10,8 @@ export function istDayRange(forDate: Date): { start: Date; end: Date; label: str
   return { start: startUtc, end: endUtc, label };
 }
 
-/** Previous completed IST day relative to `now` (at 00:05 IST, yesterday is the day that ended at midnight). */
-export function istYesterdayRange(now = new Date()): { start: Date; end: Date; label: string } {
-  const today = istDateKey(now);
-  const parts = today.split('-').map(Number);
-  const y = parts[0];
-  const m = parts[1];
-  const d = parts[2];
-  const ref = new Date(Date.UTC(y, m - 1, d - 1, 12, 0, 0));
-  return istDayRange(ref);
-}
-
 export function istDateKey(d: Date): string {
   return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-}
-
-export function formatIstTime(d: Date): string {
-  return d.toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: true,
-  });
-}
-
-export function formatUtcTime(d: Date): string {
-  return d.toLocaleString('en-GB', {
-    timeZone: 'UTC',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
 }
 
 export type AlertLike = {
@@ -130,19 +98,6 @@ export function detectHits(
   return out;
 }
 
-export function statusLabel(alert: {
-  telegramSlAt?: Date;
-  telegramTp3At?: Date;
-  telegramTp2At?: Date;
-  telegramTp1At?: Date;
-}): string {
-  if (alert.telegramSlAt) return 'SL Hit';
-  if (alert.telegramTp3At) return 'TP③ Hit';
-  if (alert.telegramTp2At) return 'TP② Hit';
-  if (alert.telegramTp1At) return 'TP① Hit';
-  return 'Pending';
-}
-
 export function exitForReport(alert: {
   decision: string;
   entry?: number;
@@ -162,24 +117,4 @@ export function exitForReport(alert: {
   if (alert.telegramTp2At && alert.tp2 != null) return alert.tp2;
   if (alert.telegramTp1At && alert.tp1 != null) return alert.tp1;
   return undefined;
-}
-
-export function pnlForScalp(
-  symbol: string,
-  side: string,
-  entry?: number,
-  exit?: number,
-  lots = 0.01,
-  usdPerPoint = 1,
-  inrRate = 84,
-): { points: number; pips: number; usd: number; inr: number } {
-  if (entry == null || exit == null) return { points: 0, pips: 0, usd: 0, inr: 0 };
-  const buy = side.toUpperCase() === 'BUY';
-  const raw = buy ? exit - entry : entry - exit;
-  const points = raw;
-  const pips = priceDifferenceToPips(symbol, points);
-  const lotMul = lots / 0.01;
-  const usd = points * usdPerPoint * lotMul;
-  const inr = usd * inrRate;
-  return { points, pips, usd, inr };
 }

@@ -44,11 +44,10 @@ export class FusionAgentAlertsScheduler extends FusionAgentIntervalJob implement
     setInterval(() => {
       void this.outcomes.checkOpenAlerts().catch((e) => this.logger.error((e as Error).message));
     }, outcomeMs).unref();
-    if (this.config.get('FUSION_AGENT_DAILY_REPORT') === 'true') {
-      const dayMs = 86_400_000;
+    if (this.config.get('FUSION_AGENT_DAILY_REPORT') !== 'false') {
       setInterval(() => {
-        void this.dailyReport.sendYesterdayReport().catch((e) => this.logger.error((e as Error).message));
-      }, dayMs).unref();
+        void this.dailyReport.tick().catch((e) => this.logger.error((e as Error).message));
+      }, 60_000).unref();
     }
   }
 

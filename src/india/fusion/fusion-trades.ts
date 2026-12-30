@@ -40,7 +40,7 @@ export interface FusionTradeStats {
 }
 
 /** Totals of closed paper trades; a win is a positive net result. */
-export function fusionStats(trades: Array<Pick<IndiaFusionTrade, 'points' | 'pnl' | 'netPnl' | 'exitReason'>>): FusionTradeStats {
+export function fusionStats(trades: Array<Pick<IndiaFusionTrade, 'points' | 'pnl' | 'netPnl'> & { exitReason?: string }>): FusionTradeStats {
   const sum = (pick: (trade: (typeof trades)[number]) => number | undefined) =>
     Math.round(trades.reduce((total, trade) => total + (pick(trade) ?? 0), 0) * 100) / 100;
   const wins = trades.filter((trade) => (trade.netPnl ?? 0) > 0).length;

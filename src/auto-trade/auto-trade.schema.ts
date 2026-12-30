@@ -2,6 +2,7 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, SchemaTypes, Types } from 'mongoose';
 
 import { StrategyId, STRATEGY_IDS } from '../strategies/strategy.types';
+import { SHARED_EXIT_MODES, type SharedExitMode } from '../strategies/shared-exit';
 import { ManagedTradePlan } from './auto-trade-trailing.util';
 import type { PyramidSetup } from './auto-trade-pyramid.util';
 import { TelegramWatchEntry } from './telegram-watch.types';
@@ -184,7 +185,11 @@ export class AutoTradeSession {
   @Prop({ type: SchemaTypes.Mixed })
   pyramidSetup?: PyramidSetup;
 
-  /** FVG + IFVG: the last setup entered (LiveSignalEvaluation.alertKey). */
+  /** How a trade ends (shared-exit.ts), the same choice as in the backtest. */
+  @Prop({ type: String, enum: SHARED_EXIT_MODES })
+  exitMode?: SharedExitMode;
+
+  /** FVG + IFVG and Gold Scalp: the last setup entered (LiveSignalEvaluation.alertKey). */
   @Prop()
   lastSetupKey?: string;
 
@@ -223,7 +228,7 @@ export class AutoTradeSession {
   @Prop({ min: 0, max: 1_000_000, default: 0 })
   takeProfitMoney!: number;
 
-  /** Multi-entry growth plan: min $/trade book, equity-based lot, parallel slots (default ON for MRPC Scalp). */
+  /** Multi-entry growth plan: min $/trade book, equity-based lot, parallel slots (off by default). */
   @Prop({ default: false })
   enableCapitalGrowthMode!: boolean;
 
@@ -257,10 +262,6 @@ export class AutoTradeSession {
     _id: false,
   })
   capitalGrowthFlipWatch?: { fromSide: 'BUY' | 'SELL'; toSide: 'BUY' | 'SELL'; since: Date };
-
-  /** Stop new entries after this many price points closed profit today (IST). 0 = disabled. Default 10. */
-  @Prop({ min: 0, max: 5000, default: 10 })
-  dailyProfitPointsTarget!: number;
 
   /** Retrace partial close after min MFE (profitProtectMinPoints). Off when false. */
   @Prop({ default: false })
@@ -382,6 +383,10 @@ export class AutoTradeSession {
   /** ICHIMOKU_CLOUD: the last candle checked, today's entries and the open trade (ichimoku-auto-trade.ts). */
   @Prop({ type: SchemaTypes.Mixed })
   ichimoku?: IchimokuState;
+
+  /** GOLD_EMA_40_75: the same record for its own trades (gold-ema-auto-trade.ts). */
+  @Prop({ type: SchemaTypes.Mixed })
+  goldEma?: IchimokuState;
 }
 
 export const AutoTradeSessionSchema = SchemaFactory.createForClass(AutoTradeSession);

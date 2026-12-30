@@ -122,6 +122,8 @@ export interface PdFvgFibVpSetup {
   ambiguous: boolean;
   /** Closed by the break-even stop (SL moved to entry after +1R). */
   breakEven: boolean;
+  /** SL trail: points of the half closed at the step and of the rest. */
+  parts?: { step: number; rest: number };
   /** Best price reached before the exit (also for stopped trades) and its distance from entry. */
   maxFavorablePrice?: number;
   maxFavorablePoints?: number;
@@ -177,6 +179,7 @@ export function setupsFromEngine(result: LsfEngineResult): PdFvgFibVpSetup[] {
       exitPrice: signal.trade?.exitPrice,
       ambiguous: signal.trade?.ambiguous ?? false,
       breakEven: signal.trade?.breakEven ?? false,
+      ...(signal.trade?.parts ? { parts: signal.trade.parts } : {}),
       maxFavorablePrice: signal.trade?.maxFavorablePrice,
       maxFavorablePoints: signal.trade?.maxFavorablePoints,
       targetsHit: signal.trade?.targetsHit ?? signal.takeProfits.map(() => false),

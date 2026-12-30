@@ -17,13 +17,17 @@ import { AlertOutcomeService } from './alert-outcome.service';
 import { PushNotificationService } from '../../notifications/push-notification.service';
 import { FusionDirectionService } from '../direction/fusion-direction.service';
 
+/** After a day another account's alert is sent again, even when the first signal is still on. */
+const SHARED_ALERT_MS = 86_400_000;
+
 @Injectable()
 export class AlertsService implements OnModuleInit {
   private readonly logger = new Logger(AlertsService.name);
   private lastPipelineRun: Date | null = null;
   private lastPipelineCreated = 0;
   private readonly lastMarketBiasByOwner = new Map<string, MarketBiasSummary>();
-  private readonly lastBiasTelegramAtByOwner = new Map<string, number>();
+  /** By Telegram group: accounts that share one get the market bias once. */
+  private readonly lastBiasTelegramAt = new Map<string, number>();
 
   constructor(
     @InjectModel(AlertEvent.name) private readonly alertModel: Model<AlertEvent>,
@@ -249,19 +253,56 @@ export class AlertsService implements OnModuleInit {
     return true;
   }
 
+  /**
+   * Sends an alert once to each group. Accounts without a group of their own share the server's default one: there the
+   * first account's alert counts for all, as long as its signal is on.
+   */
+  private async sendToTelegram(
+    ownerId: string, alertId: unknown, result: SymbolFusionResult, marketPulse: string, bias: MarketBiasSummary, chatId?: string,
+  ): Promise<void> {
+    const chat = this.telegram.resolveChatId(chatId);
+    const now = Date.now();
+    const first = chat ? await this.alertModel
+      .findOne({
+        ownerId: { $ne: ownerId },
+        symbol: result.symbol,
+        dedupeKey: this.dedupeKey(result),
+        telegramChatId: chat,
+        telegramRepeat: { $ne: true },
+        telegramSentAt: { $gte: new Date(now - SHARED_ALERT_MS) },
+        $or: [{ signalEndedAt: null }, { signalEndedAt: { $gt: new Date(now - tfMs(result.timeframe, 1)) } }],
+      })
+      .select('telegramSentAt telegramMessageId')
+      .lean() : null;
+    if (first) {
+      await this.alertModel.updateOne({ _id: alertId }, {
+        $set: {
+          telegramSentAt: first.telegramSentAt, telegramMessageId: first.telegramMessageId, telegramChatId: chat, telegramRepeat: true,
+        },
+      });
+      return;
+    }
+    const messageId = await this.telegram.sendAlert(result, marketPulse, bias, chatId);
+    if (messageId == null) return;
+    await this.alertModel.updateOne(
+      { _id: alertId }, { $set: { telegramSentAt: new Date(), telegramMessageId: messageId, telegramChatId: chat } },
+    );
+  }
+
   getLastMarketBias(ownerId: string): MarketBiasSummary | null {
     return this.lastMarketBiasByOwner.get(ownerId) ?? null;
   }
 
   private async maybeSendMarketBiasTelegram(ownerId: string, bias: MarketBiasSummary, created: number): Promise<void> {
     const settings = await this.settings.getOrCreate(ownerId);
-    if (!settings.telegramEnabled) return;
+    if (!settings.telegramEnabled || !(await this.settings.telegramOpen(ownerId))) return;
     const chatId = settings.telegramChatId;
     if (created > 0) return;
     const now = Date.now();
-    const last = this.lastBiasTelegramAtByOwner.get(ownerId) ?? 0;
+    const group = this.telegram.resolveChatId(chatId);
+    const last = this.lastBiasTelegramAt.get(group) ?? 0;
     if (now - last < 15 * 60_000) return;
-    this.lastBiasTelegramAtByOwner.set(ownerId, now);
+    this.lastBiasTelegramAt.set(group, now);
     await this.telegram.sendMarketBias(bias, chatId);
   }
 
@@ -274,6 +315,7 @@ export class AlertsService implements OnModuleInit {
     const bias = pulse.bias!;
     this.lastMarketBiasByOwner.set(ownerId, bias);
     const settings = await this.settings.getOrCreate(ownerId);
+    const toTelegram = settings.telegramEnabled && await this.settings.telegramOpen(ownerId);
     let created = 0;
     const now = new Date();
     await this.endLeftSignals(ownerId, pulse.symbols, now);
@@ -287,21 +329,15 @@ export class AlertsService implements OnModuleInit {
 
       const existing = await this.alertModel
         .findOne({ ownerId, dedupeKey: key })
-        .select('_id telegramSentAt telegramMessageId signalEndedAt')
+        .select('_id telegramSentAt signalEndedAt')
         .lean();
       if (existing && !(await this.archiveIfReturned(existing, key, result.timeframe, now))) {
         await this.alertModel.updateOne(
           { _id: existing._id },
           { $set: this.buildMutableFields(ownerId, result, pulse.marketPulse, key) },
         );
-        if (settings.telegramEnabled && !existing.telegramSentAt) {
-          const messageId = await this.telegram.sendAlert(result, pulse.marketPulse, bias, settings.telegramChatId);
-          if (messageId != null) {
-            await this.alertModel.updateOne(
-              { _id: existing._id },
-              { $set: { telegramSentAt: new Date(), telegramMessageId: messageId } },
-            );
-          }
+        if (toTelegram && !existing.telegramSentAt) {
+          await this.sendToTelegram(ownerId, existing._id, result, pulse.marketPulse, bias, settings.telegramChatId);
         }
         continue;
       }
@@ -313,13 +349,8 @@ export class AlertsService implements OnModuleInit {
           this.notifyNewAlert(ownerId, String(doc._id), result, bias);
         }
 
-        if (settings.telegramEnabled) {
-          const messageId = await this.telegram.sendAlert(result, pulse.marketPulse, bias, settings.telegramChatId);
-          if (messageId != null) {
-            doc.telegramSentAt = new Date();
-            doc.telegramMessageId = messageId;
-            await doc.save();
-          }
+        if (toTelegram) {
+          await this.sendToTelegram(ownerId, doc._id, result, pulse.marketPulse, bias, settings.telegramChatId);
         }
 
         await this.runFusionMt5(ownerId, String(doc._id), result, settings);

@@ -78,10 +78,9 @@ describe('9/15 EMA Pullback', () => {
     expect(found[0]).toMatchObject({ setup: { barTime: PIN.time }, result: { entry: { spot: 999.8 }, exit: { spot: 1014.2 }, reason: 'TARGET' } });
   });
 
-  it('is in the list, on 5 minutes only and for paper trading', () => {
+  it('is in the list, on 5 minutes only', () => {
     expect(findStrategy('EMA_PULLBACK')).toBe(strategy);
     expect(strategyCode(strategy.id)).toBe('EMA');
-    expect(strategy.paperOnly).toBe(true);
     expect(settingsProblem(strategy.id, 5, 1)).toBeNull();
     expect(settingsProblem(strategy.id, 15, 1)).toMatch(/5 min/);
   });

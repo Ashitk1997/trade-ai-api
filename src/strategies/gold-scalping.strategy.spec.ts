@@ -86,7 +86,9 @@ describe('gold scalping strategy', () => {
       ask: 2644,
       bid: 2643,
     });
-    expect(after.signal).toBe('HOLD');
+    // The entry candle has closed green: that is the next setup, and it has no price yet (auto trade waits).
+    expect(after).toMatchObject({ signal: 'BUY', alertKey: `GOLD_SCALP:${entryTime}`, entryPrice: 2643 });
+    expect(after.setupAgeSec).toBeUndefined();
     jest.restoreAllMocks();
   });
 

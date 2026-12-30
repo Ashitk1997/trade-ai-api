@@ -106,3 +106,53 @@ describe('chosen target', () => {
     it('opened beyond the target: sold at once', () => expect(run((i) => (i >= 45 ? 25030 : 25000), 1)).toEqual(['TARGET', 25030, at('10:00:00')]));
   });
 });
+
+describe('SL trail', () => {
+  it('gives every setup a first target: its own, halfway to the target, or 1:1 without a target', () => {
+    expect(withLevels(buy, { slTrail: false })).toBe(buy);
+    expect(withLevels(buy, { slTrail: true })).toEqual({ ...buy, target1: 110 });
+    expect(withLevels({ ...buy, target1: 105 }, { slTrail: true }).target1).toBe(105);
+    expect(withLevels({ ...buy, target1: 110 }, { slTrail: true, targetR: 1 })).toMatchObject({ target: 110, target1: 105 });
+    expect(withLevels({ ...buy, side: 'SELL', stopLoss: 110, target: 80 }, { slTrail: true, stopPoints: 20 })).toMatchObject({ stopLoss: 120, target: 60, target1: 80 });
+    const { target: _, ...ownExits } = buy;
+    expect(withLevels(ownExits, { slTrail: true })).toEqual({ ...ownExits, target1: 110 });
+    expect(withLevels({ ...ownExits, side: 'SELL', stopLoss: 110 }, { slTrail: true }).target1).toBe(90);
+  });
+
+  it('can be switched on for every strategy, and is named in the backtest', () => {
+    for (const { id, timeframes } of tradingStrategies()) expect(settingsProblem(id, timeframes?.[0] ?? 5, 2, { slTrail: true })).toBeNull();
+    expect(changedOptions({ slTrail: true })).toBe('SL trail on');
+    expect(changedOptions({ slTrail: false })).toBe('');
+  });
+
+  const minute = (clock: string, open: number, high: number, low: number, close: number): Bar => ({ time: at(clock), open, high, low, close });
+  /** A setup on the 09:15 candle, bought at 09:16. */
+  const follow = (minutes: Bar[], lots: number, cloudAt?: string) => {
+    const strategy: Strategy = {
+      id: 'X', name: 'X', side: 'BOTH', oneAtATime: true,
+      evaluate: (bars) => (bars.length === 1 ? { side: 'BUY', entryType: 'MARKET', entry: 100, stopLoss: 90, ...(cloudAt ? {} : { target: 120 }), barTime: bars[0].time } : null),
+      ...(cloudAt ? { partExits: (candles: Bar[], i: number) => (candles[i].time >= at(cloudAt) ? [{ part: 'CLOUD', all: true }] : []) } : {}),
+    };
+    const day = [minute('09:15:00', 100, 100, 100, 100), ...minutes];
+    return runDay(strategy, { slBufferPoints: 0, slTrail: true }, day, day, 1, '2026-12-16', 10, {}, lots)[0].result;
+  };
+  const up = [minute('09:16:00', 100, 104, 99, 103), minute('09:17:00', 103, 111, 102, 108)];
+
+  it('backtest: half in whole lots at TP1, then the target or the entry', () => {
+    const target = [...up, minute('09:18:00', 108, 121, 107, 119)];
+    expect(follow(target, 2)).toMatchObject({ partial: { spot: 110 }, partialShare: 0.5, exit: { spot: 120 }, reason: 'TARGET' });
+    expect(follow(target, 3)).toMatchObject({ partialShare: 1 / 3 });
+    expect(follow(target, 1)).toMatchObject({ partial: { spot: 110 }, partialShare: 0, reason: 'TARGET' });
+    expect(follow([...up, minute('09:18:00', 108, 109, 98, 99)], 2)).toMatchObject({ exit: { spot: 100 }, reason: 'BREAKEVEN' });
+    expect(follow([minute('09:16:00', 100, 104, 89, 95)], 2)).toMatchObject({ exit: { spot: 90 }, reason: 'STOP_LOSS' });
+  });
+
+  it('backtest: a strategy with its own exit sells half at 1:1, the rest at its exit or the entry', () => {
+    const cloud = [...up, minute('09:18:00', 108, 116, 107, 115), minute('09:19:00', 115, 116, 114, 115)];
+    expect(follow(cloud, 2, '09:18:00')).toMatchObject({
+      partial: { spot: 110 }, reason: 'CLOUD', parts: [{ reason: 'TARGET_1', lots: 1, fill: { spot: 110 } }, { reason: 'CLOUD', lots: 1, fill: { spot: 115 } }],
+    });
+    expect(follow(cloud, 1, '09:18:00')).toMatchObject({ partial: { spot: 110 }, parts: [{ reason: 'CLOUD', lots: 1 }] });
+    expect(follow([...up, minute('09:18:00', 108, 109, 98, 99)], 1, '09:30:00')).toMatchObject({ reason: 'BREAKEVEN', parts: [{ lots: 1, fill: { spot: 100 } }] });
+  });
+});

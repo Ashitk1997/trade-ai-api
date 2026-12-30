@@ -11,6 +11,8 @@ import { BillingPlanService } from '../billing/billing-plan.service';
 import { BillingService } from '../billing/billing.service';
 import { validateEnvironment } from '../config/env.validation';
 import { TradingAuditModule } from '../modules/audit/trading-audit.module';
+import { StrategyAccessModule } from '../access/strategy-access.module';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { PlatformModule } from '../modules/platform/platform.module';
 import { BacktestDispatcher } from './backtest/backtest-dispatcher.service';
 import { BacktestRunner } from './backtest/backtest-runner.service';
@@ -29,7 +31,7 @@ import { TradeAlertService } from './engine/trade-alert.service';
 import { INDIA_CONNECTION } from './india-database.module';
 import { IndiaWorkerService } from './india-worker.service';
 import { IndiaModule } from './india.module';
-import { findStrategy } from './strategy/strategy.registry';
+import { findStrategy, tradingStrategies } from './strategy/strategy.registry';
 
 /** The API module and the worker as two separate apps on one real database. Only Dhan's servers are faked. */
 function testApiModule() {
@@ -42,6 +44,7 @@ function testApiModule() {
       }),
       ThrottlerModule.forRoot([{ ttl: 60_000, limit: 1_000 }]),
       PlatformModule,
+      StrategyAccessModule,
       TradingAuditModule,
       IndiaModule,
     ],
@@ -335,16 +338,21 @@ describe('India paper trading', () => {
     expect(await running()).toBe(false);
   });
 
-  it('keeps a paper-only strategy off live trading, also where live is open', async () => {
-    const created = await call('POST', '/india/deployments', { strategyId: 'EMA_PULLBACK', underlying: 'NIFTY', timeframe: 5, lots: 1, slBufferPoints: 0 });
-    expect(created.status).toBe(201);
+  it('lets every strategy go live, once the user confirms it', async () => {
     app.get(ConfigService).set('INDIA_LIVE', 'owner');
     try {
-      const path = `/india/deployments/${created.body._id}`;
-      const refused = await call('PATCH', path, { mode: 'LIVE', confirmLive: true });
-      expect(refused.status).toBe(400);
-      expect(refused.body.message).toMatch(/paper trading only/);
-      expect((await call('PATCH', path, { lots: 2 })).body).toMatchObject({ mode: 'PAPER', lots: 2 });
+      const { options } = (await call('GET', '/india/overview')).body;
+      for (const { id, timeframes } of options.strategies as Array<{ id: string; timeframes?: number[] }>) {
+        await deployments.deleteMany({});
+        const created = await call('POST', '/india/deployments', {
+          strategyId: id, underlying: 'NIFTY', timeframe: timeframes?.[0] ?? 5, lots: 2, slBufferPoints: 0,
+        });
+        expect([id, created.status]).toEqual([id, 201]);
+        const path = `/india/deployments/${created.body._id}`;
+        expect([id, (await call('PATCH', path, { mode: 'LIVE' })).body.message]).toEqual([id, expect.stringMatching(/Confirm/)]);
+        expect([id, (await call('PATCH', path, { mode: 'LIVE', confirmLive: true })).body.mode]).toEqual([id, 'LIVE']);
+      }
+      expect(options.strategies).toHaveLength(tradingStrategies().length);
     } finally {
       app.get(ConfigService).set('INDIA_LIVE', 'off');
     }
@@ -791,6 +799,26 @@ describe('India paper trading', () => {
         expect(await only()).toMatchObject({ status: 'OPEN', openQuantity: 130, target1Quantity: 65 });
         expect(book.positions['102']).toBe(130);
       });
+    });
+
+    it.each([[1, 0], [2, 65]])('SL trail with %i lots: sells whole lots at TP1, the rest at the entry', async (lots, sold) => {
+      const id = String((await deployments.findOne().lean())!._id);
+      expect((await call('PATCH', `/india/deployments/${id}`, { lots, slTrail: true })).status).toBe(200);
+      expect((await goLive()).status).toBe(200);
+      await run(ist('10:30:03'));
+      dhan.prices.IDX_I[13] = 25031;
+      await passes('10:32:00', 3);
+      dhan.prices.IDX_I[13] = 25086;
+      dhan.prices.NSE_FNO[102] = 130;
+      await passes('10:40:00', 6);
+      const step = await only();
+      expect(step).toMatchObject({ status: 'OPEN', liveStep: 'HOLDING', target1Done: true, openQuantity: lots * 65 - sold });
+      expect(step.target1Quantity ?? 0).toBe(sold);
+      dhan.prices.IDX_I[13] = 25029;
+      dhan.prices.NSE_FNO[102] = 99;
+      await passes('10:50:00', 6);
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'BREAKEVEN', openQuantity: 0, pnl: sold * 30 - (lots * 65 - sold) });
+      expect(book.positions['102']).toBe(0);
     });
 
     it('closes the trade when the broker stop sells, without selling again', async () => {
@@ -1330,6 +1358,50 @@ describe('India paper trading', () => {
     expect((await only()).status).toBe('OPEN');
   };
 
+  it('owner switch: a strategy that goes off buys nothing more; its open trade is followed to the target', async () => {
+    const rules = worker.get(StrategyAccessService);
+    const off = jest.spyOn(rules, 'of').mockResolvedValue({ owner: false, telegram: false, allows: () => false });
+    try {
+      await run(ist('10:30:03'));
+      expect(await trades.countDocuments()).toBe(0);
+      expect((await deployments.findOne().lean())!.lastError).toMatch(/switched off by the platform owner/);
+
+      off.mockRestore();
+      await deployments.updateOne({}, { $set: { lastBarTime: ist('10:00:00') } });
+      await open();
+      jest.spyOn(rules, 'of').mockResolvedValue({ owner: false, telegram: false, allows: () => false });
+      dhan.prices.IDX_I[13] = 25141;
+      dhan.prices.NSE_FNO[102] = 155.5;
+      await run(ist('11:00:05'));
+      expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET' });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('owner switch: a customer without the strategy does not see it and cannot add it', async () => {
+    const rules = app.get(StrategyAccessService);
+    const users = app.get<Connection>(getConnectionToken()).collection('users');
+    const config = app.get(ConfigService);
+    config.set('INDIA_ACCESS', 'all');
+    await rules.setCustomer(OWNER, CUSTOMER, { overrides: [{ key: 'INDIA:BULLISH_ENGULFING', enabled: false }] });
+    try {
+      const { body } = await call('GET', '/india/overview', undefined, CUSTOMER, 'user');
+      const seen = body.options.strategies.map((one: { id: string }) => one.id);
+      expect(seen).not.toContain('BULLISH_ENGULFING');
+      expect(seen).toContain('BEARISH_ENGULFING');
+      const add = await call('POST', '/india/deployments', {
+        strategyId: 'BULLISH_ENGULFING', underlying: 'NIFTY', timeframe: 15, lots: 2, slBufferPoints: 5,
+      }, CUSTOMER, 'user');
+      expect(add).toMatchObject({ status: 403, body: { code: 'STRATEGY_OFF' } });
+      const mine = (await call('GET', '/india/overview')).body.options.strategies.map((one: { id: string }) => one.id);
+      expect(mine).toContain('BULLISH_ENGULFING');
+    } finally {
+      config.set('INDIA_ACCESS', 'admin');
+      await users.updateOne({ _id: new Types.ObjectId(CUSTOMER) }, { $unset: { strategyOverrides: 1 } });
+    }
+  });
+
   it('sells when the index reaches the stop loss', async () => {
     await open();
     dhan.prices.IDX_I[13] = 24975;
@@ -1361,6 +1433,32 @@ describe('India paper trading', () => {
     expect((await call('POST', '/india/deployments', {
       strategyId: 'HAMMER', underlying: 'NIFTY', timeframe: 15, lots: 1, slBufferPoints: 5, trailStartR: 1,
     })).status).toBe(400);
+  });
+
+  it.each([[1, undefined, 65], [2, 65, 130], [3, 65, 195]])('SL trail with %i lots: TP1 is halfway, whole lots are sold there and the stop goes to the entry', async (lots, sold, quantity) => {
+    const id = String((await deployments.findOne().lean())!._id);
+    expect((await call('PATCH', `/india/deployments/${id}`, { lots, slTrail: true })).body).toMatchObject({ slTrail: true });
+    await open();
+    expect(await only()).toMatchObject({ spotEntry: 25030, spotTarget1: 25085, spotTarget: 25140, quantity });
+    dhan.prices.IDX_I[13] = 25086;
+    dhan.prices.NSE_FNO[102] = 130;
+    await run(ist('10:40:00'));
+    const step = await only();
+    expect(step).toMatchObject({ status: 'OPEN', target1Done: true });
+    expect([step.target1Quantity, step.target1Price]).toEqual([sold, sold && 130]);
+    const view = await call('GET', '/india/overview');
+    expect(view.status).toBe(200);
+    dhan.prices.IDX_I[13] = 25029;
+    dhan.prices.NSE_FNO[102] = 99;
+    await run(ist('10:50:00'));
+    expect(await only()).toMatchObject({ status: 'CLOSED', exitReason: 'BREAKEVEN', pnl: (sold ?? 0) * 30 - (quantity - (sold ?? 0)) });
+    // Off again: as before.
+    expect((await call('PATCH', `/india/deployments/${id}`, { slTrail: false })).body).toMatchObject({ slTrail: false });
+    await trades.deleteMany({});
+    await deployments.updateOne({}, { $set: { lastBarTime: ist('10:00:00') } });
+    dhan.prices.IDX_I[13] = 25000;
+    await run(ist('10:30:03'));
+    expect((await only()).spotTarget1).toBeUndefined();
   });
 
   it('squares off at 15:15, and on the next day when the app was down', async () => {
@@ -1709,6 +1807,9 @@ describe('India paper trading', () => {
       ['OPENING_RANGE_RETEST', { targetR: 4 }, ['TARGET', 'BREAKEVEN']],
       ['OPENING_RANGE_RETEST', { stopPoints: 20 }, ['TARGET', 'STOP_LOSS']],
       ['OPENING_RANGE_MIDPOINT', { stopPoints: 40, targetR: 2 }, ['TARGET', 'STOP_LOSS']],
+      ['OPENING_RANGE_MIDPOINT', { slTrail: true }, ['TARGET', 'BREAKEVEN']],
+      ['OPENING_RANGE_PREVIOUS_DAY', { slTrail: true, targetR: 2 }, ['TARGET', 'BREAKEVEN']],
+      ['OPENING_RANGE_RETEST', { slTrail: true, targetR: 1 }, ['TARGET', 'BREAKEVEN']],
     ] as const)('make the same trades on the same day: %s %o', async (strategyId, settings, wanted) => {
       // The day before is quiet, so that breakouts are beyond it.
       const before = walk('2026-12-15', 7, 25000).map((bar) => ({ ...bar, open: 25000, high: 25005, low: 24995, close: 25000 }));

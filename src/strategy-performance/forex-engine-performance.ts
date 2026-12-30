@@ -2,6 +2,7 @@ import { PipCalculationService } from '../candlestick-strategies/core/pip-calcul
 import { backtestTimeframeLabel, resolveBacktestRunPreset, type BacktestReport } from '../strategies/backtest-report';
 import { getStrategyDefinition, VISIBLE_STRATEGY_IDS } from '../strategies/strategy-catalog';
 import type { StrategyId } from '../strategies/strategy.types';
+import { closedTrade } from './performance-period';
 import type { ForexPerformanceRow } from './strategy-performance.schema';
 
 /** The backtest strategies (not candlestick) run on gold, which they were built for. */
@@ -9,9 +10,9 @@ export const ENGINE_SYMBOL = 'XAUUSD';
 /** Days back from yesterday: three months. M5 and M1 history for a full year is not there on most MT5 servers. */
 export const ENGINE_DAYS = 91;
 /** Raise when the calculation changes, so the stored results are rebuilt. */
-export const ENGINE_VERSION = 1;
+export const ENGINE_VERSION = 3;
 /** Shown on the dashboard only: strategies not yet approved, and the challenge, whose lot size changes each day. */
-export const DASHBOARD_ONLY: ReadonlySet<string> = new Set(['PDH_PDL_BREAKOUT_FVG', 'SMC_GOLD_CHALLENGE', 'ICHIMOKU_CLOUD']);
+export const DASHBOARD_ONLY: ReadonlySet<string> = new Set(['PDH_PDL_BREAKOUT_FVG', 'SMC_GOLD_CHALLENGE', 'ICHIMOKU_CLOUD', 'GOLD_EMA_40_75']);
 
 export const ENGINE_STRATEGY_IDS: readonly StrategyId[] = VISIBLE_STRATEGY_IDS;
 
@@ -51,5 +52,6 @@ export function engineRow(strategyId: StrategyId, report: Pick<BacktestReport, '
     netPips: round(s.netPoints / pipSize),
     maxDrawdownPips: round(drawdown / pipSize),
     ...(DASHBOARD_ONLY.has(strategyId) ? { dashboardOnly: true } : {}),
+    closed: closed.map((trade) => closedTrade(trade.time, trade.netPoints / pipSize)),
   };
 }

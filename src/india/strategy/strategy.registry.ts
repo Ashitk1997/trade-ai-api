@@ -50,7 +50,7 @@ export function settingsProblem(
   if (strategy?.fvgEntries && FVG_ENTRY_OPTIONS.every((entry) => trail[entry] === false)) return 'Keep at least one entry on.';
   if (strategy?.fixedTarget && (trail.targetR || trail.stopPoints)) return `${strategy.name} has its own SL and target.`;
   if (trail.stopPoints && trail.stopPoints < 1) return 'The SL must be at least 1 index point.';
-  if (!strategy?.configurable && options.some((key) => key !== 'targetR' && key !== 'stopPoints' && !isEntry(key))) {
+  if (!strategy?.configurable && options.some((key) => !['targetR', 'stopPoints', 'slTrail'].includes(key) && !isEntry(key))) {
     return `${strategy?.name ?? 'This strategy'} has no side, max SL or trades-per-day settings.`;
   }
   if (strategy?.evenLots && lots % 2 !== 0) {

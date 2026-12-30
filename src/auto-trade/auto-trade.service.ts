@@ -10,6 +10,8 @@ import {
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model, Types } from 'mongoose';
+import { StrategyAccessService } from '../access/strategy-access.service';
+import { STRATEGY_OFF } from '../access/strategy-access.util';
 import { BrokerAccount, BrokerAccountDocument } from '../brokers/broker-account.schema';
 import { BrokerAccountService } from '../brokers/broker-account.service';
 import {
@@ -39,7 +41,9 @@ import { ICHIMOKU_ID } from '../strategies/ichimoku-cloud.strategy';
 import { isPdFvgStrategyId, isStrategyId, LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, utcDayKey } from '../strategies/strategy.types';
 import { PD_MID_SWEEP_ID } from '../strategies/pd-mid-sweep.strategy';
 import { FVG_IFVG_ID } from '../strategies/fvg/fvg-ifvg.strategy';
-import { runIchimokuCycle, type IchimokuState } from './ichimoku-auto-trade';
+import { GOLD_EMA_ID, GOLD_EMA_TIMEFRAME, goldEmaStopPoints, goldEmaStopProblem } from '../strategies/gold-ema.strategy';
+import { GOLD_EMA_ENGINE } from './gold-ema-auto-trade';
+import { ICHIMOKU_ENGINE, runIchimokuCycle, STEP_TRIES, type IchimokuState } from './ichimoku-auto-trade';
 import { AutoTradeBrokerSyncService } from './auto-trade-broker-sync.service';
 import { BillingService } from '../billing/billing.service';
 import { PushNotificationService } from '../notifications/push-notification.service';
@@ -47,7 +51,13 @@ import { SymbolAccessService } from '../symbols/symbol-access.service';
 import { AutoTradeSession, AutoTradeDocument, AutoTradeLogKind, AutoTradeSignal } from './auto-trade.schema';
 import { UpdateAutoTradeDto } from './dto/update-auto-trade.dto';
 import { mergeTelegramChatIdForSave } from '../telegram-group-signals/telegram-chat-id.util';
-import { dailyProfitPointsBlocked } from './daily-profit-points.util';
+import { nowOnBarClock } from '../strategies/bar-time.util';
+import { MT5_TF, MT5_TF_SECONDS } from '../strategies/mt5-timeframes';
+import { sharedExitMode, stopTooClose, usesSharedExit } from '../strategies/shared-exit';
+import { SHARED_LIVE_BARS } from '../strategies/shared-live';
+import { SL_TRAIL_PARAM, slTrailOn } from '../strategies/sl-trail';
+import { completedBars } from '../strategies/smc/smc-detect';
+import { entryWindowSeconds, followAtrTrail, followPeakTrail, planAtFill, planTarget, sharedEntry, stepReached } from './shared-exit-auto-trade';
 import {
   challengeBlocksNewEntry,
   challengeStartBalance,
@@ -69,7 +79,6 @@ import {
   capitalGrowthContinuousEntryEnabled,
   capitalGrowthMaxOpen,
   CAPITAL_GROWTH_AUTO_FLIP_CONFIRM_MS,
-  defaultCapitalGrowthEnabled,
   mergeCapitalGrowthDefaultsForSave,
   resolveCapitalGrowthEquityUsd,
   resolveCapitalGrowthOrderLot,
@@ -124,7 +133,6 @@ import {
   createManagedTradePlan,
   createStructuralManagedTradePlan,
   findManagedTradePlan,
-  goldScalpAllowsConcurrentEntries,
   mergeLiveStrategyParams,
   mergeSessionTradeLevels,
   reanchorStopsToMarket,
@@ -240,6 +248,8 @@ export class AutoTradeService {
     private readonly pushNotify: PushNotificationService,
     private readonly symbolAccess?: SymbolAccessService,
     @Optional() private readonly fusionDirections?: FusionDirectionService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   private async resolveXauusdScalpNewsStatus(
@@ -447,6 +457,7 @@ export class AutoTradeService {
     // A disabled symbol cannot be started (MT5 or Telegram alerts); a save that turns both off is still allowed.
     if (input.enabled !== false || input.telegramAlertsEnabled === true) {
       await this.symbolAccess?.assertTradeAllowed(ownerId, input.symbol);
+      await this.rules?.assertStrategy(ownerId, 'FOREX', input.strategyId);
     }
     const previous = await this.sessions.findOne({
       ownerId: new Types.ObjectId(ownerId),
@@ -461,8 +472,10 @@ export class AutoTradeService {
     }
 
     const params = mergeStrategyParams(tradeStrategyId, {
-      // Quick start/stop and older apps send no parameters: the user's Ichimoku and FVG settings must not go back to the defaults.
-      ...(input.params ?? ((tradeStrategyId === ICHIMOKU_ID || tradeStrategyId === FVG_IFVG_ID) && previous?.strategyId === tradeStrategyId ? previous.strategyParams : {})),
+      // Quick start/stop and older apps send no parameters: the user's Ichimoku, Gold EMA, FVG and Gold Scalp settings must not go back to the defaults.
+      ...(input.params ?? ((tradeStrategyId === ICHIMOKU_ID || tradeStrategyId === GOLD_EMA_ID || tradeStrategyId === FVG_IFVG_ID || usesSharedExit(tradeStrategyId)) && previous?.strategyId === tradeStrategyId ? previous.strategyParams : {})),
+      // The SL trail switch stays as the user left it, for every strategy.
+      ...(!input.params && previous?.strategyId === tradeStrategyId && slTrailOn(previous?.strategyParams) ? { [SL_TRAIL_PARAM]: 1 } : {}),
       ...(input.movePercent !== undefined ? { movePercent: input.movePercent } : {}),
       ...(input.stopLossPoints !== undefined ? { stopLossPoints: input.stopLossPoints } : {}),
       ...(input.takeProfitPoints !== undefined ? { takeProfitPoints: input.takeProfitPoints } : {}),
@@ -470,6 +483,8 @@ export class AutoTradeService {
       ...(input.takeProfit3Points !== undefined ? { takeProfit3Points: input.takeProfit3Points } : {}),
       ...(input.trailBufferPoints !== undefined ? { trailBufferPoints: input.trailBufferPoints } : {}),
     }) as StrategyParams;
+    const stopProblem = goldEmaStopProblem(tradeStrategyId, params);
+    if (stopProblem) throw new BadRequestException(stopProblem);
 
     if (input.activateTelegramOnly && !autoTradeTelegramAlerts()) {
       throw new BadRequestException('Telegram alerts are on the Forex Strategies page now.');
@@ -543,12 +558,12 @@ export class AutoTradeService {
         throw new BadRequestException('That strategy is not in your Telegram add-on list.');
       }
     }
-    // Changing a running account to Ichimoku: its own settings and timeframe, not those of the strategy before it.
-    const switchedToIchimoku = tradeStrategyId === ICHIMOKU_ID && previous?.strategyId !== ICHIMOKU_ID;
-    const tradeParams = formIsTelegramDraft && previous && !switchedToIchimoku
+    // Changing a running account to Ichimoku, Gold EMA or Gold Scalp: its own settings and timeframe, not those of the strategy before it.
+    const switchedToCross = (tradeStrategyId === ICHIMOKU_ID || tradeStrategyId === GOLD_EMA_ID || usesSharedExit(tradeStrategyId)) && previous?.strategyId !== tradeStrategyId;
+    const tradeParams = formIsTelegramDraft && previous && !switchedToCross
       ? (previous.strategyParams ?? params)
       : params;
-    const tradeTimeframe = formIsTelegramDraft && previous && !switchedToIchimoku
+    const tradeTimeframe = tradeStrategyId === GOLD_EMA_ID ? GOLD_EMA_TIMEFRAME : formIsTelegramDraft && previous && !switchedToCross
       ? (previous.timeframe ?? 5)
       : (input.timeframe ?? previous?.timeframe ?? 5);
     const movePercent = tradeParams.movePercent ?? previous?.movePercent ?? 0.05;
@@ -594,7 +609,7 @@ export class AutoTradeService {
       const active = await this.billing.countActiveStrategySlots(ownerId);
       await this.billing.assertCanEnableStrategy(ownerId, active);
     }
-    const capitalGrowth = mergeCapitalGrowthDefaultsForSave(tradeStrategyId, {
+    const capitalGrowth = mergeCapitalGrowthDefaultsForSave({
       enableCapitalGrowthMode: input.enableCapitalGrowthMode,
       capitalGrowthMinProfitUsd: input.capitalGrowthMinProfitUsd,
       capitalGrowthMaxOpen: input.capitalGrowthMaxOpen,
@@ -625,7 +640,8 @@ export class AutoTradeService {
       : input.volume;
     const defaultTgChat = this.telegram.defaultChatId();
     const telegramChatMerge = mergeTelegramChatIdForSave(
-      input.telegramChatId,
+      // Without the owner's permission the group stays as it was; the rest of the form is saved.
+      ((await this.rules?.telegram(ownerId)) ?? true) ? input.telegramChatId : undefined,
       previous?.telegramChatId,
       defaultTgChat,
     );
@@ -678,8 +694,7 @@ export class AutoTradeService {
             input.capitalGrowthAutoFlip
             ?? previous?.capitalGrowthAutoFlip
             ?? true,
-          dailyProfitPointsTarget:
-            input.dailyProfitPointsTarget ?? previous?.dailyProfitPointsTarget ?? 10,
+          exitMode: sharedExitMode(input.exitMode ?? previous?.exitMode),
           enableProfitProtect: capitalGrowth.enableCapitalGrowthMode
             ? false
             : input.enableProfitProtect ?? previous?.enableProfitProtect ?? false,
@@ -745,10 +760,11 @@ export class AutoTradeService {
     if (telegramChatMerge.unset) {
       sessionUpdate.$unset = { telegramChatId: '' };
     }
-    if (enabled && !previous?.enabled && previous?.ichimoku) {
+    for (const key of ['ichimoku', 'goldEma'] as const) {
       // Start from the next candle; an open trade is kept.
-      sessionUpdate.$unset = { ...sessionUpdate.$unset, 'ichimoku.seenBar': '' };
+      if (enabled && !previous?.enabled && previous?.[key]) sessionUpdate.$unset = { ...sessionUpdate.$unset, [`${key}.seenBar`]: '' };
     }
+    const openCross = previous?.ichimoku?.trade ?? previous?.goldEma?.trade;
     const session = await this.sessions.findOneAndUpdate(
       { ownerId: new Types.ObjectId(ownerId), accountId: new Types.ObjectId(input.accountId) },
       sessionUpdate,
@@ -775,10 +791,14 @@ export class AutoTradeService {
         enabled ? 'START' : 'STOP',
         enabled && tradeStrategyId === ICHIMOKU_ID
           ? `Started · Ichimoku Cloud · ${input.symbol.trim()} · ${input.volume} lots · SL at the candle before, exit when the cloud crosses back`
+          : enabled && tradeStrategyId === GOLD_EMA_ID
+          ? `Started · Gold 40/75 EMA · ${input.symbol.trim()} · ${input.volume} lots · M15 · emergency SL ${goldEmaStopPoints(tradeParams)} points, exit when the EMAs cross back`
+          : enabled && usesSharedExit(tradeStrategyId)
+          ? `Started · ${tradeStrategyId} · ${input.symbol.trim()} · ${input.volume} lots · SL at most ${risk.stopLossPoints} points · exit ${sharedExitMode(input.exitMode ?? previous?.exitMode)} · takes the trades of the backtest`
           : enabled
           ? `Started · ${tradeStrategyId} · ${input.symbol.trim()} · ${input.volume} lots · SL ${risk.stopLossPoints} / TP1 ${risk.takeProfitPoints} / TP2 ${risk.takeProfit2Points} pts${enableTargetTrailing ? ' · trailing ON' : ''}${enablePyramidLayers ? ' · pyramid layers ON' : ''}`
-          : session.ichimoku?.trade
-            ? `Stopped from the app. No new trade; ticket ${session.ichimoku.trade.ticket ?? '(being looked up)'} is still closed by its own rules.`
+          : openCross
+            ? `Stopped from the app. No new trade; ticket ${openCross.ticket ?? '(being looked up)'} is still closed by its own rules.`
             : 'Stopped from the app.',
       );
     }
@@ -947,6 +967,7 @@ export class AutoTradeService {
             { telegramAlertsEnabled: true },
             { 'telegramWatchStrategies.0': { $exists: true } },
             { 'ichimoku.trade.comment': { $exists: true } },
+            { 'goldEma.trade.comment': { $exists: true } },
           ],
         })
         .limit(80)
@@ -955,7 +976,7 @@ export class AutoTradeService {
       for (const session of candidates) {
         const id = String(session.id);
         if (seen.has(id)) continue;
-        if (!session.enabled && !this.sessionHasTelegramLanes(session) && !session.ichimoku?.trade) continue;
+        if (!session.enabled && !this.sessionHasTelegramLanes(session) && !session.ichimoku?.trade && !session.goldEma?.trade) continue;
         seen.add(id);
         await this.runSession(id);
       }
@@ -983,11 +1004,11 @@ export class AutoTradeService {
       })
       .limit(80)
       .exec();
-    return candidates.filter(
+    return this.withTelegramOpen(candidates.filter(
       (row) =>
         this.sessionHasTelegramLanes(row)
         && this.telegram.resolveChatId(row.telegramChatId) === resolved,
-    );
+    ));
   }
 
   private collectTelegramReportTrades(
@@ -1068,9 +1089,9 @@ export class AutoTradeService {
       })
       .limit(50)
       .exec();
-    const pending = rows.filter(
+    const pending = await this.withTelegramOpen(rows.filter(
       (row) => this.sessionHasTelegramLanes(row) && row.lastTelegramDailyReportDay !== reportDay,
-    );
+    ));
     if (pending.length === 0) return;
 
     const byChat = new Map<string, AutoTradeDocument[]>();
@@ -1145,6 +1166,14 @@ export class AutoTradeService {
     return this.normalizedWatches(session).filter((row) => this.watchAlertsOn(row));
   }
 
+  /** Only the sessions of accounts the platform owner lets send to Telegram. */
+  private async withTelegramOpen(rows: AutoTradeDocument[]): Promise<AutoTradeDocument[]> {
+    if (!this.rules) return rows;
+    const open: AutoTradeDocument[] = [];
+    for (const row of rows) if (await this.rules.telegram(String(row.ownerId))) open.push(row);
+    return open;
+  }
+
   private sessionHasTelegramLanes(session: AutoTradeDocument): boolean {
     // Signal alerts moved to Forex Strategies: auto trade only trades now (and sends no daily report).
     if (!autoTradeTelegramAlerts() || !this.telegram.isConfigured()) return false;
@@ -1173,6 +1202,7 @@ export class AutoTradeService {
       params,
       tick,
       referenceAsk: config.referenceAsk,
+      capitalGrowth: strategyId === session.strategyId && capitalGrowthActive(session),
       load: (barTf, maxBars) => this.connections.priceHistory(account.platform, account.terminalId!, {
         symbol: session.symbol,
         timeframe: barTf,
@@ -1267,6 +1297,7 @@ export class AutoTradeService {
     session: AutoTradeDocument,
     account: BrokerAccountDocument,
     tick: { bid: number; ask: number },
+    allowEntries: boolean,
   ): Promise<void> {
     const params = mergeLiveStrategyParams(session.strategyId ?? 'PDH_PDL_FVG_FIB', session, session.strategyParams ?? {}) as Record<string, number>;
     const result = await runPdLimitCycle(
@@ -1280,8 +1311,7 @@ export class AutoTradeService {
         records: (session.pdLimitOrders ?? []) as never,
         account,
         tick,
-        // On trial: no orders on real-money accounts.
-        demoOnly: session.strategyId === 'PDH_PDL_BREAKOUT_FVG',
+        allowEntries,
         persist: async (records) => {
           session.pdLimitOrders = records;
           session.markModified('pdLimitOrders');
@@ -1305,25 +1335,27 @@ export class AutoTradeService {
     this.appendLogOnce(session, result.note);
   }
 
-  /** Ichimoku Cloud: its own entries, SL at the broker, and exit when the cloud crosses back. */
-  private async runIchimokuSession(
+  /** Ichimoku Cloud and Gold 40/75 EMA: own entries, SL at the broker, and exit when the lines cross back. */
+  private async runCrossSession(
+    key: 'ichimoku' | 'goldEma',
     session: AutoTradeDocument,
     account: BrokerAccountDocument,
     tick: { bid: number; ask: number },
     allowEntries: boolean,
   ): Promise<void> {
     const keep = (state: IchimokuState) => {
-      const before = session.ichimoku?.trade?.ticket;
+      const before = session[key]?.trade?.ticket;
       const ticket = state.trade?.ticket;
-      session.ichimoku = state;
-      session.markModified('ichimoku');
+      session[key] = state;
+      session.markModified(key);
       // Another strategy running now must not manage this position as its own.
       session.managedTickets = [
         ...(session.managedTickets ?? []).filter((row) => row !== before && row !== ticket),
         ...(allowEntries && ticket ? [ticket] : []),
       ];
     };
-    const opened = session.ichimoku?.entriesToday;
+    const engine = key === 'goldEma' ? GOLD_EMA_ENGINE : ICHIMOKU_ENGINE;
+    const opened = session[key]?.entriesToday;
     const { state, note } = await runIchimokuCycle(
       { brokerAccounts: this.brokerAccounts, connections: this.connections, journal: this.journal },
       {
@@ -1331,11 +1363,12 @@ export class AutoTradeService {
         accountId: String(session.accountId),
         account,
         symbol: session.symbol,
-        timeframe: session.timeframe ?? 15,
+        timeframe: key === 'goldEma' ? GOLD_EMA_TIMEFRAME : session.timeframe ?? 15,
         volume: session.volume,
         slippage: session.closeSlippage ?? 30,
-        params: mergeStrategyParams(ICHIMOKU_ID, session.strategyId === ICHIMOKU_ID ? session.strategyParams : {}),
-        state: session.ichimoku ?? {},
+        engine,
+        params: mergeStrategyParams(engine.strategyId, session.strategyId === engine.strategyId ? session.strategyParams : {}),
+        state: session[key] ?? {},
         allowEntries,
         tick: async (symbol) => (symbol === session.symbol ? tick
           : this.connections.symbolInfoTick(account.platform, account.terminalId!, symbol)),
@@ -1361,6 +1394,12 @@ export class AutoTradeService {
     session.lastSignal = state.trade?.side ?? 'HOLD';
     session.lastSignalAt = new Date();
     if (note) this.appendLogOnce(session, note);
+  }
+
+  private noteStrategyOff(session: AutoTradeDocument) {
+    session.lastError = STRATEGY_OFF;
+    session.reentryWatch = undefined;
+    this.appendLogOnce(session, `${STRATEGY_OFF} No new trades; open trades are managed to their end.`);
   }
 
   private appendLogOnce(session: AutoTradeDocument, message: string) {
@@ -1396,24 +1435,15 @@ export class AutoTradeService {
     const session = await this.sessions.findById(sessionId).exec();
     if (!session) return;
     const tradeStrategyId = session.strategyId ?? 'AI_MOMENTUM';
-    const telegramActive = this.sessionHasTelegramLanes(session);
+    const open = await this.rules?.of(String(session.ownerId));
+    /** False: the platform owner switched the strategy off. Open trades are managed to their end, nothing new is opened. */
+    const strategyOn = open?.allows('FOREX', tradeStrategyId) ?? true;
+    const telegramActive = this.sessionHasTelegramLanes(session) && (open?.telegram ?? true);
     const storedWatches = this.normalizedWatches(session);
-    if (!session.enabled && !telegramActive && !session.ichimoku?.trade) return;
+    if (!session.enabled && !telegramActive && !session.ichimoku?.trade && !session.goldEma?.trade) return;
 
     session.lastRunAt = new Date();
     session.lastError = undefined;
-    if (
-      defaultCapitalGrowthEnabled(session.strategyId)
-      && !Object.prototype.hasOwnProperty.call(session.toObject(), 'enableCapitalGrowthMode')
-    ) {
-      session.enableCapitalGrowthMode = true;
-      session.capitalGrowthMinProfitUsd = session.capitalGrowthMinProfitUsd ?? 1;
-      session.capitalGrowthMaxOpen = session.capitalGrowthMaxOpen ?? 5;
-      session.capitalGrowthBaseLot = session.capitalGrowthBaseLot ?? 0.01;
-      session.capitalGrowthContinuousEntry = session.capitalGrowthContinuousEntry ?? true;
-      session.capitalGrowthAutoFlip = session.capitalGrowthAutoFlip ?? true;
-      if ((session.takeProfitMoney ?? 0) <= 0) session.takeProfitMoney = session.capitalGrowthMinProfitUsd;
-    }
     const dayKey = utcDayKey();
     if (session.tradesDayKey !== dayKey) {
       session.tradesDayKey = dayKey;
@@ -1467,16 +1497,21 @@ export class AutoTradeService {
       session.lastAsk = tick.ask;
 
       if (session.enabled && isPdFvgStrategyId(tradeStrategyId)) {
-        await this.runPdSweepFvgSession(session, account, tick);
+        await this.runPdSweepFvgSession(session, account, tick, strategyOn);
+        if (!strategyOn) this.noteStrategyOff(session);
         await this.saveSession(session);
         return;
       }
 
-      const ichimokuOn = session.enabled && tradeStrategyId === ICHIMOKU_ID;
-      if (ichimokuOn || session.ichimoku?.trade) {
-        // An open Ichimoku trade is followed to its end also after a stop or a change of strategy.
-        await this.runIchimokuSession(session, account, tick, ichimokuOn);
-        if (ichimokuOn || (!session.enabled && !telegramActive)) {
+      const crossOn = session.enabled && (tradeStrategyId === ICHIMOKU_ID || tradeStrategyId === GOLD_EMA_ID);
+      if (crossOn || session.ichimoku?.trade || session.goldEma?.trade) {
+        for (const [key, id] of [['ichimoku', ICHIMOKU_ID], ['goldEma', GOLD_EMA_ID]] as const) {
+          const on = crossOn && strategyOn && tradeStrategyId === id;
+          // An open trade is followed to its end also after a stop or a change of strategy.
+          if (on || session[key]?.trade) await this.runCrossSession(key, session, account, tick, on);
+        }
+        if (crossOn && !strategyOn) this.noteStrategyOff(session);
+        if (crossOn || (!session.enabled && !telegramActive)) {
           await this.saveSession(session);
           return;
         }
@@ -1486,7 +1521,7 @@ export class AutoTradeService {
 
       if (session.enabled) {
         evaluation = await this.buildLiveEvaluation(session, account, tick);
-        if (tradeStrategyId === 'AI_MOMENTUM' && session.referenceAsk === undefined) {
+        if (tradeStrategyId === 'AI_MOMENTUM' && session.referenceAsk === undefined && capitalGrowthActive(session)) {
           session.referenceAsk = evaluation.referenceAsk ?? tick.ask;
           session.lastSignal = 'HOLD';
           session.lastSignalAt = new Date();
@@ -1646,13 +1681,14 @@ export class AutoTradeService {
       const managedPositions = symbolPositions.filter((row) => this.isManagedBySession(session, row));
       const botOpenPositions = managedPositions.filter((row) => isBotOpenedAutoTradePosition(row));
 
-      if (await this.tryCapitalGrowthLiveM5Flip(session, account, tick, botOpenPositions)) {
+      if (strategyOn && await this.tryCapitalGrowthLiveM5Flip(session, account, tick, botOpenPositions)) {
         await this.saveSession(session);
         return;
       }
 
       if (
-        capitalGrowthContinuousEntryEnabled(session)
+        strategyOn
+        && capitalGrowthContinuousEntryEnabled(session)
         && session.strategyId === 'XAUUSD_MRPC_SCALP'
         && botOpenPositions.length < capitalGrowthMaxOpen(session)
       ) {
@@ -1695,7 +1731,7 @@ export class AutoTradeService {
         trailBufferPoints: session.trailBufferPoints,
       });
       const openTicketList = managedPositions.map((row) => row.ticket);
-      await this.settleClosedPlans(session, openTicketList, tick.bid, tick.ask);
+      await this.settleClosedPlans(session, openTicketList, tick.bid, tick.ask, account);
       if (session.strategyId === 'RANGE_TRADING') {
         void this.rangeTrading
           .reconcileOpenTrades(
@@ -1740,14 +1776,33 @@ export class AutoTradeService {
         }
       }
 
+      const sharedPlans = new Map(
+        ((session.managedTradePlans ?? []) as ManagedTradePlan[]).filter((plan) => plan.exitMode).map((plan) => [plan.ticket, plan] as const),
+      );
+      // Trades under the shared rules end by them, also after a change of strategy.
+      const ownRulePositions = managedPositions.filter((row) => !sharedPlans.has(row.ticket));
+      for (const position of managedPositions) {
+        const plan = sharedPlans.get(position.ticket);
+        if (plan?.trailRule === 'STEP') await this.followStepTrade(session, account, plan, tick, position);
+        else if (plan) await this.followSharedTrade(session, account, position, plan, tick);
+      }
+      if (usesSharedExit(session.strategyId) && !capitalGrowthActive(session)) {
+        // Manual trades, and trades opened before the shared rules, keep the trailing they had.
+        for (const position of ownRulePositions) {
+          await this.applyTargetTrailing(session, account, position, positionCloseMarkPrice(position.side, tick), risk);
+        }
+        if (strategyOn) await this.enterSharedSetup(session, account, evaluation, tick);
+        else this.noteStrategyOff(session);
+        await this.saveSession(session);
+        return;
+      }
+
       if (managedPositions.length > 0) {
-        const parallelGoldScalp = goldScalpAllowsConcurrentEntries(session.strategyId);
         const parallelCapitalGrowth = capitalGrowthAllowsConcurrentEntries(session);
         if (
           (signal === 'BUY' || signal === 'SELL')
           && botOpenPositions.length > 0
           && !isBasketMultiEntryStrategy(session.strategyId)
-          && !parallelGoldScalp
           && !parallelCapitalGrowth
         ) {
           const openNote = `Skip new entry — ${botOpenPositions.length} open bot position(s) on ${session.symbol}. Close them to take the next signal.`;
@@ -1787,7 +1842,8 @@ export class AutoTradeService {
             }
           }
         }
-        for (const position of managedPositions) {
+        const ownExits = this.usesOwnExits(session);
+        for (const position of ownRulePositions) {
           const markPrice = positionCloseMarkPrice(position.side, tick);
           session.managedTradePlans = ((session.managedTradePlans ?? []) as ManagedTradePlan[]).map((plan) =>
             plan.ticket === position.ticket ? noteFavorablePrice(plan, markPrice) : plan,
@@ -1795,8 +1851,10 @@ export class AutoTradeService {
           if (session.strategyId === PD_MID_SWEEP_ID) {
             await this.pdMidSweepTarget1(session, account, position, markPrice);
           }
-          // FVG + IFVG ends only at its SL or TP2, like its backtest: the SL is never moved.
-          if (!capitalGrowthActive(session) && session.strategyId !== FVG_IFVG_ID) {
+          if (session.strategyId === FVG_IFVG_ID && ownExits && !isManualTradeOrderComment(position.comment)) {
+            await this.followFvgStep(session, account, position, tick);
+          }
+          if (!capitalGrowthActive(session) && (!ownExits || isManualTradeOrderComment(position.comment))) {
             await this.applyTargetTrailing(session, account, position, markPrice, risk);
           }
         }
@@ -1805,8 +1863,8 @@ export class AutoTradeService {
         }
 
         let closedAny = false;
-        for (const position of managedPositions) {
-          if (isManualTradeOrderComment(position.comment)) continue;
+        for (const position of ownRulePositions) {
+          if (ownExits || isManualTradeOrderComment(position.comment)) continue;
           const markPrice = positionCloseMarkPrice(position.side, tick);
           const plan = findManagedTradePlan((session.managedTradePlans ?? []) as ManagedTradePlan[], position.ticket);
           // An AI re-entry is protected by its own SL: no early exit at X.
@@ -1973,8 +2031,13 @@ export class AutoTradeService {
         }
         if (managedPositions.length === 0) {
           session.pyramidSetup = undefined;
-        } else {
+        } else if (!ownExits && strategyOn) {
           await this.tryPyramidAdds(session, account, botOpenPositions, tick.ask, tick.bid);
+        }
+        if (!strategyOn) {
+          this.noteStrategyOff(session);
+          await this.saveSession(session);
+          return;
         }
         const zoneBasketParams = isBasketMultiEntryStrategy(session.strategyId)
           ? resolveZoneBasketParams(mergeLiveStrategyParams(session.strategyId ?? 'ZONE_BASKET', session, session.strategyParams ?? {}))
@@ -1986,13 +2049,13 @@ export class AutoTradeService {
           && botOpenPositions.filter((row) => row.side === signal).length < zoneBasketParams.maxPositionsOverride,
         );
         const capitalGrowthCanAdd = capitalGrowthCanAddEntry(session, signal, botOpenPositions);
-        if (!zoneBasketCanAdd && !parallelGoldScalp && !capitalGrowthCanAdd && botOpenPositions.length > 0) {
+        if (!zoneBasketCanAdd && !capitalGrowthCanAdd && botOpenPositions.length > 0) {
           if (session.reentryWatch?.source === 'loss_guard') {
             // A bot position is open again (the strategy took a new trade): the loss-guard wait is over.
             session.reentryWatch = undefined;
             this.appendLog(session, 'INFO', 'Loss guard: new bot position open, re-entry watch cleared.');
           }
-          if (await this.tryReentry(session, account, tick.ask, tick.bid, risk)) {
+          if (!ownExits && await this.tryReentry(session, account, tick.ask, tick.bid, risk)) {
             await this.saveSession(session);
             return;
           }
@@ -2012,6 +2075,11 @@ export class AutoTradeService {
       }
 
       session.pyramidSetup = undefined;
+      if (!strategyOn) {
+        this.noteStrategyOff(session);
+        await this.saveSession(session);
+        return;
+      }
 
       if (signal === 'BUY' || signal === 'SELL') {
         if (session.lastPaperSignal === signal && session.lastPaperExecutionId) {
@@ -2024,7 +2092,7 @@ export class AutoTradeService {
         }
       }
 
-      if (await this.tryReentry(session, account, tick.ask, tick.bid, risk)) {
+      if (!this.usesOwnExits(session) && await this.tryReentry(session, account, tick.ask, tick.bid, risk)) {
         await this.saveSession(session);
         return;
       }
@@ -2037,16 +2105,12 @@ export class AutoTradeService {
         && botOpenPositions.length < capitalGrowthMaxOpen(session);
       if (
         (signal === 'BUY' || signal === 'SELL')
-        && (isGoldScalpStrategyId(session.strategyId) || isXauusdMrpcStrategyId(session.strategyId))
+        && isXauusdMrpcStrategyId(session.strategyId)
         && evaluation.alertKey
         && !skipSetupDedupe
         && this.goldScalpMt5SetupAlreadyTaken(session, evaluation.alertKey)
       ) {
-        const signalTimeframe = session.strategyId === 'GOLD_SCALP_M5'
-          ? 'M5'
-          : session.strategyId === 'GOLD_SCALP_H1'
-            ? 'H1'
-            : session.strategyId === 'XAUUSD_MRPC_SCALP'
+        const signalTimeframe = session.strategyId === 'XAUUSD_MRPC_SCALP'
               ? 'M5'
               : session.strategyId === 'XAUUSD_MRPC_SWING'
                 ? 'H1'
@@ -2089,13 +2153,22 @@ export class AutoTradeService {
         return;
       }
 
-      // Its signal stays on for the whole next candle: one setup is never entered twice, also after a quick exit.
-      if (session.strategyId === FVG_IFVG_ID && evaluation.alertKey && session.lastSetupKey === evaluation.alertKey) {
-        await this.saveSession(session);
-        return;
+      // Their signal stays on for the whole next candle: one setup is entered once, and only near the close of its
+      // candle, because that close is the entry of the backtest.
+      const ownExits = this.usesOwnExits(session);
+      if (ownExits && evaluation.alertKey) {
+        const late = (evaluation.setupAgeSec ?? 0) > entryWindowSeconds(evaluation.signalSec ?? 900);
+        if (late || session.lastSetupKey === evaluation.alertKey) {
+          if (late && session.lastSetupKey !== evaluation.alertKey) {
+            const note = `Setup ${evaluation.alertKey} not taken: its candle closed too long ago, and the backtest enters only at that close.`;
+            if (!session.activityLog?.some((entry) => entry.message === note)) this.appendLog(session, 'INFO', note);
+          }
+          await this.saveSession(session);
+          return;
+        }
       }
 
-      const entryCooldownMs = resolveEntryCooldownMs(session);
+      const entryCooldownMs = ownExits ? 0 : resolveEntryCooldownMs(session);
       const lastEntryMs = (session.lastEntryAt ?? session.lastTradeAt)?.getTime();
       if (
         entryCooldownMs > 0
@@ -2123,26 +2196,6 @@ export class AutoTradeService {
         }
       }
 
-      if (!usesGold1000Challenge(session.strategyId) && !capitalGrowthActive(session)) {
-        const pointsTarget = session.dailyProfitPointsTarget ?? 10;
-        const pointsToday = await this.journal.sumClosedPoints({
-          ownerId: String(session.ownerId),
-          accountId: String(session.accountId),
-          strategyId: session.strategyId,
-          closedSince: istPeriodStart('day'),
-        });
-        const dailyPts = dailyProfitPointsBlocked(pointsToday, pointsTarget);
-        if (dailyPts.blocked) {
-          const note = dailyPts.reason ?? 'Daily point target reached.';
-          if (session.lastError !== note) {
-            session.lastError = note.slice(0, 240);
-            this.appendLog(session, 'INFO', note);
-          }
-          await this.saveSession(session);
-          return;
-        }
-      }
-
       const usesSignalLevels = isSmcGoldStrategy(session.strategyId ?? '')
         || session.strategyId === 'EMA_200_CROSS'
         || session.strategyId === 'LIQUIDITY_SWEEP'
@@ -2155,7 +2208,6 @@ export class AutoTradeService {
         || isPdFvgStrategyId(session.strategyId)
         || session.strategyId === PD_MID_SWEEP_ID
         || session.strategyId === FVG_IFVG_ID
-        || isGoldScalpStrategyId(session.strategyId)
         || isXauusdMrpcStrategyId(session.strategyId)
         || session.strategyId === 'RANGE_TRADING'
         || session.strategyId === 'ZONE_BASKET'
@@ -2183,30 +2235,13 @@ export class AutoTradeService {
       let structuralSeed:
         | { side: 'BUY' | 'SELL'; entryPrice: number; stopLoss: number; takeProfit1: number; takeProfit2: number; takeProfit3: number }
         | undefined;
-      const goldStructural = isGoldScalpStrategyId(session.strategyId) && structural;
-      const riskForLevels = goldStructural
-        ? {
-          ...risk,
-          takeProfitPoints: 0,
-          takeProfit2Points: 0,
-          takeProfit3Points: 0,
-        }
-        : risk;
-      const catalogForLevels = goldStructural
-        ? {
-          ...(session.strategyParams ?? {}),
-          takeProfitPoints: 0,
-          takeProfit2Points: 0,
-          takeProfit3Points: 0,
-        }
-        : session.strategyParams;
       if (structural) {
         const merged = mergeSessionTradeLevels({
           symbol: session.symbol,
           side: signal,
           entryPrice: levelEntry,
-          risk: riskForLevels,
-          catalogFallback: catalogForLevels,
+          risk: ownExits ? { ...risk, takeProfitPoints: 0, takeProfit2Points: 0, takeProfit3Points: 0 } : risk,
+          catalogFallback: session.strategyParams,
           strategyLevels: {
             stopLoss: evaluation.stopLoss,
             takeProfit1: evaluation.takeProfit1,
@@ -2325,7 +2360,7 @@ export class AutoTradeService {
         await this.saveSession(session);
         return;
       }
-      const pyramidOn = Boolean(session.enablePyramidLayers) && !usesGold1000Challenge(session.strategyId);
+      const pyramidOn = Boolean(session.enablePyramidLayers) && !ownExits && !usesGold1000Challenge(session.strategyId);
       const firstLayerVol = pyramidOn ? session.volume : undefined;
       const order = usesSignalLevels
         ? await this.placeSmcOrder(session, signal, levelEntry, exits.stopLoss, exits.takeProfit, dbOnlyTakeProfits, {
@@ -2351,7 +2386,7 @@ export class AutoTradeService {
           signalAlertKey: evaluation.alertKey,
         });
       }
-      if (order.ok && session.strategyId === FVG_IFVG_ID) session.lastSetupKey = evaluation.alertKey;
+      if (order.ok && ownExits) session.lastSetupKey = evaluation.alertKey;
       if (order.ok && session.strategyId === 'RANGE_TRADING') {
         const liveMode = account.liveTradingEnabled === true && account.tradingMode === 'LIVE';
         const alertKey = evaluation.alertKey;
@@ -2592,17 +2627,263 @@ export class AutoTradeService {
     return true;
   }
 
+  private async brokerClosePrice(account: BrokerAccountDocument, ticket: number): Promise<number | undefined> {
+    try {
+      const rows = await this.connections.tradeHistory(account.platform, account.terminalId!, { pageSize: 120 });
+      const price = rows.find((row) => row.ticket === ticket && (row.closedAt ?? 0) > 0)?.priceClose;
+      return price && price > 0 ? price : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Trades of the backtest's rules: SL and target are at the broker, and the SL is moved here. `quick` is the pass
+   * between two full cycles: it only looks at the price, without loading candles.
+   */
+  private async followSharedTrade(
+    session: AutoTradeDocument,
+    account: BrokerAccountDocument,
+    position: { ticket: number; side: 'BUY' | 'SELL' },
+    plan: ManagedTradePlan,
+    tick: { bid: number; ask: number },
+    quick = false,
+  ) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const spread = Math.max(0, tick.ask - tick.bid);
+    const load = (timeframe: number, maxBars: number) => this.connections.priceHistory(account.platform, account.terminalId!, {
+      symbol: session.symbol, timeframe, maxBars,
+    });
+    let stopLoss = plan.stopLoss;
+    let best = plan.trailBest;
+    if (plan.trailRule === 'PEAK' && nowSec >= (plan.trailFromSec ?? 0)) {
+      const step = followPeakTrail(plan, { nowSec, ...tick, symbol: session.symbol, bars: quick ? undefined : await load(1, 5) });
+      if (step) ({ best, stopLoss } = step);
+    } else if (plan.trailRule === 'ATR' && !quick) {
+      const signalSec = plan.signalSec ?? 300;
+      const timeframe = Number(Object.keys(MT5_TF_SECONDS).find((code) => MT5_TF_SECONDS[Number(code)] === signalSec) ?? signalSec / 60);
+      const bars = await load(timeframe, SHARED_LIVE_BARS);
+      const params = mergeStrategyParams('VOLATILITY_BREAKOUT', session.strategyId === 'VOLATILITY_BREAKOUT' ? session.strategyParams : {});
+      stopLoss = followAtrTrail(plan, completedBars(bars, signalSec, nowOnBarClock(bars, nowSec)), params, spread);
+    } else return;
+    const save = (level: number) => {
+      const next: ManagedTradePlan = { ...plan, trailBest: best, stopLoss: level };
+      session.managedTradePlans = ((session.managedTradePlans ?? []) as ManagedTradePlan[]).map((row) => (row.ticket === plan.ticket ? next : row));
+      this.syncTelegramThreadStops(session, next);
+    };
+    if (stopLoss === plan.stopLoss) {
+      if (best !== plan.trailBest) save(plan.stopLoss);
+      return;
+    }
+    const markPrice = positionCloseMarkPrice(position.side, tick);
+    if ((markPrice - stopLoss) * (position.side === 'BUY' ? 1 : -1) <= 0) {
+      await this.brokerAccounts.closePosition(String(session.ownerId), String(session.accountId), {
+        ticket: position.ticket, volume: 0, slippage: session.closeSlippage ?? 30,
+      });
+      save(stopLoss);
+      this.appendLog(session, 'CLOSE', `Ticket ${position.ticket} · price is back at the trailing SL ${stopLoss}, closed at market.`);
+      return;
+    }
+    // Too close for the broker, or refused: only the best price is kept, so the next pass tries again.
+    if (stopTooClose(position.side, markPrice, stopLoss) || !(await this.syncBrokerStops(account, position.ticket, { stopLoss, takeProfit: planTarget(plan) }))) {
+      save(plan.stopLoss);
+      return;
+    }
+    save(stopLoss);
+    // The quick pass moves the SL often: its steps would push everything else out of the log.
+    if (!quick) this.appendLog(session, 'INFO', `Ticket ${position.ticket} · trailing SL ${stopLoss}`);
+  }
+
+  /**
+   * SL trail (sl-trail.ts): when the price reaches the step, half is closed (when the lot can be split) and the SL of the
+   * rest moves to the entry; the target stays at the broker. Without `position` this is the quick pass between two full
+   * cycles: it only looks at the price. Every part is tried again until the broker accepts it.
+   */
+  private async followStepTrade(
+    session: AutoTradeDocument,
+    account: BrokerAccountDocument,
+    plan: ManagedTradePlan,
+    tick: { bid: number; ask: number },
+    position?: { volume: number },
+  ) {
+    const buy = plan.side === 'BUY';
+    const markPrice = positionCloseMarkPrice(plan.side, tick);
+    let next = plan;
+    const save = (change: Partial<ManagedTradePlan>) => {
+      next = { ...next, ...change };
+      session.managedTradePlans = ((session.managedTradePlans ?? []) as ManagedTradePlan[]).map((row) => (row.ticket === plan.ticket ? next : row));
+    };
+    if (!plan.tp1Booked && (position || (!plan.stepTries && plan.lots))) {
+      const bars = position
+        ? await this.connections.priceHistory(account.platform, account.terminalId!, { symbol: session.symbol, timeframe: 1, maxBars: 5 })
+        : undefined;
+      if (!plan.stepTries && !stepReached(plan, { nowSec: Math.floor(Date.now() / 1000), ...tick, bars })) return;
+      const volume = position?.volume ?? plan.lots!;
+      // Smaller than at the fill: the half was closed by an order whose answer was lost, or the user closed a part.
+      const closedBefore = plan.lots !== undefined && volume < plan.lots - 0.0005;
+      const half = closedBefore ? 0 : partialCloseVolume(volume, 50);
+      let failed = false;
+      if (half > 0) {
+        try {
+          await this.brokerAccounts.closePosition(String(session.ownerId), String(session.accountId), {
+            ticket: plan.ticket, volume: half, slippage: session.closeSlippage ?? 30,
+          });
+        } catch (error) {
+          failed = true;
+          const stepTries = (plan.stepTries ?? 0) + 1;
+          save({ stepTries, ...(stepTries >= STEP_TRIES ? { tp1Booked: true } : {}) });
+          this.appendLog(session, 'ERROR', `SL trail: half close failed, ticket ${plan.ticket}: ${this.readError(error).slice(0, 160)}`);
+        }
+      }
+      const share = failed ? 0 : closedBefore ? 1 - volume / plan.lots! : half / volume;
+      if (!failed) save({ tp1Booked: true, ...(share > 0 ? { bookedPrice: markPrice, bookedShare: share } : {}) });
+      const did = failed ? 'half not closed yet' : closedBefore ? 'half already closed' : half > 0 ? `closed ${half} of ${volume} lots` : `${volume} lots cannot be split, kept open`;
+      this.appendLog(session, 'INFO', `Ticket ${plan.ticket} · SL trail: ${plan.stepTarget} reached · ${did} · SL to entry ${plan.entryPrice}.`);
+    }
+    if (!next.tp1Booked && !next.stepTries) return;
+    const dir = buy ? 1 : -1;
+    if ((plan.stopLoss - plan.entryPrice) * dir >= -1e-9) return;
+    if ((markPrice - plan.entryPrice) * dir <= 0) {
+      await this.brokerAccounts.closePosition(String(session.ownerId), String(session.accountId), {
+        ticket: plan.ticket, volume: 0, slippage: session.closeSlippage ?? 30,
+      });
+      save({ stopLoss: plan.entryPrice });
+      this.appendLog(session, 'CLOSE', `Ticket ${plan.ticket} · SL trail: price is back at the entry ${plan.entryPrice}, closed at market.`);
+      return;
+    }
+    // Too close for the broker, or refused: tried again on the next pass.
+    if (stopTooClose(plan.side, markPrice, plan.entryPrice)) return;
+    if (!(await this.syncBrokerStops(account, plan.ticket, { stopLoss: plan.entryPrice, takeProfit: planTarget(plan) }))) return;
+    save({ stopLoss: plan.entryPrice });
+    this.syncTelegramThreadStops(session, next);
+  }
+
+  /** FVG + IFVG: the switch as it is when the trade is first seen holds for the whole trade. */
+  private async followFvgStep(
+    session: AutoTradeDocument, account: BrokerAccountDocument, position: { ticket: number; volume: number }, tick: { bid: number; ask: number },
+  ) {
+    const plans = (session.managedTradePlans ?? []) as ManagedTradePlan[];
+    let plan = plans.find((row) => row.ticket === position.ticket);
+    if (!plan || !(plan.takeProfit1 > 0) || !(plan.entryPrice > 0)) return;
+    if (!plan.trailRule) {
+      plan = {
+        ...plan, lots: position.volume, filledAtSec: Math.floor((session.lastTradeAt?.getTime() ?? Date.now()) / 1000),
+        ...(slTrailOn(session.strategyParams) ? { trailRule: 'STEP' as const, exitTarget: 'TP2' as const, stepTarget: plan.takeProfit1 } : { trailRule: 'NONE' as const }),
+      };
+      const known = plan;
+      session.managedTradePlans = plans.map((row) => (row.ticket === known.ticket ? known : row));
+    }
+    if (plan.trailRule === 'STEP') await this.followStepTrade(session, account, plan, tick, position);
+  }
+
+  private trailPassRunning = false;
+
+  /** Between two full cycles: keeps the trailing SL of open trades near the price, because the backtest does so too. */
+  async runSharedTrails() {
+    if (this.trailPassRunning) return;
+    this.trailPassRunning = true;
+    try {
+      const rows = await this.sessions.find({ 'managedTradePlans.trailRule': { $in: ['PEAK', 'STEP'] } }).select('_id').limit(80).exec();
+      await Promise.all(rows.map((row) => this.withSessionRunLock(String(row.id), () => this.followSharedTrails(String(row.id)))
+        .catch((error) => this.logger.debug(`Trailing pass: ${error instanceof Error ? error.message : error}`))));
+    } catch (error) {
+      this.logger.warn(`Trailing pass failed: ${error instanceof Error ? error.message : error}`);
+    } finally {
+      this.trailPassRunning = false;
+    }
+  }
+
+  private async followSharedTrails(sessionId: string) {
+    const session = await this.sessions.findById(sessionId).exec();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const plans = ((session?.managedTradePlans ?? []) as ManagedTradePlan[])
+      .filter((plan) => (plan.trailRule === 'PEAK' || plan.trailRule === 'STEP') && nowSec >= (plan.trailFromSec ?? 0));
+    if (!session || !plans.length) return;
+    const account = await this.accounts.findOne({ _id: session.accountId, ownerId: session.ownerId }).exec();
+    if (!account?.terminalId || account.platform !== 'MT5' || account.connectionStatus !== 'CONNECTED') return;
+    const tick = await this.connections.symbolInfoTick(account.platform, account.terminalId, session.symbol);
+    const before = session.managedTradePlans;
+    for (const plan of plans) {
+      if (plan.trailRule === 'STEP') await this.followStepTrade(session, account, plan, tick);
+      else await this.followSharedTrade(session, account, plan, plan, tick, true);
+    }
+    if (session.managedTradePlans !== before) await this.saveSession(session);
+  }
+
+  /** Shared exit rules: enters each setup once, at the open of its candle, with the exit chosen by the user. */
+  private async enterSharedSetup(
+    session: AutoTradeDocument,
+    account: BrokerAccountDocument,
+    evaluation: LiveSignalEvaluation,
+    tick: { bid: number; ask: number },
+  ) {
+    const plans = (session.managedTradePlans ?? []) as ManagedTradePlan[];
+    const entry = sharedEntry({
+      symbol: session.symbol, evaluation, exitMode: session.exitMode,
+      lastSetupKey: session.lastSetupKey, openSetupKeys: plans.map((row) => row.setupKey), tick,
+      strategyId: session.strategyId, params: session.strategyParams,
+    });
+    if (!entry.take) {
+      if (!entry.note) return;
+      // Said once: the setup is over for auto trade.
+      session.lastSetupKey = evaluation.alertKey;
+      this.appendLog(session, 'INFO', entry.note);
+      return;
+    }
+    const challenge = usesGold1000Challenge(session.strategyId) ? await this.loadChallengeSnapshot(session) : null;
+    if (challenge && challengeBlocksNewEntry(challenge)) {
+      session.lastSetupKey = entry.key;
+      this.appendLog(session, 'INFO', challenge.blockReason ?? 'Challenge plan: no new trade slot.');
+      return;
+    }
+    if (challenge) session.volume = challenge.row.lotSize;
+    if (evaluation.note) this.appendLog(session, 'SIGNAL', evaluation.note.slice(0, 240));
+    const order = await this.placeSmcOrder(
+      session, entry.side, entry.plan.entryPrice, entry.plan.stopLoss, entry.target, entry.target === undefined,
+    );
+    if (!order.ok) return;
+    session.lastSetupKey = entry.key;
+    if (!order.ticket) return;
+    const filledAtSec = Math.floor(Date.now() / 1000);
+    let plan: ManagedTradePlan = { ...entry.plan, ticket: order.ticket, filledAtSec, lots: session.volume };
+    const atFill: ManagedTradePlan = { ...planAtFill(session.symbol, entry.plan, order.fill ?? entry.plan.entryPrice), ticket: order.ticket, filledAtSec, lots: session.volume };
+    if (atFill.entryPrice !== plan.entryPrice) {
+      const synced = await this.syncBrokerStops(account, order.ticket, { stopLoss: atFill.stopLoss, takeProfit: planTarget(atFill) });
+      plan = synced ? atFill : { ...plan, entryPrice: atFill.entryPrice };
+    }
+    session.managedTradePlans = [...plans.filter((row) => row.ticket !== plan.ticket), plan];
+    if (session.strategyId !== 'RANGE_TRADING') return;
+    void this.rangeTrading
+      .recordOpenTrade({
+        ownerId: String(session.ownerId),
+        accountId: String(session.accountId),
+        symbol: session.symbol,
+        signalId: entry.key,
+        side: entry.side,
+        volume: session.volume,
+        mode: account.liveTradingEnabled === true && account.tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+        ticket: plan.ticket,
+        entryPrice: plan.entryPrice,
+        plannedStopLoss: plan.stopLoss,
+        plannedTakeProfit: planTarget(plan),
+      })
+      .catch((error) => this.logger.warn(`Range trade log failed: ${error instanceof Error ? error.message : error}`));
+  }
+
   private async settleClosedPlans(
     session: AutoTradeDocument,
     openTickets: number[],
     bid: number,
     ask: number,
+    account: BrokerAccountDocument,
   ) {
     const open = new Set(openTickets);
     const plans = (session.managedTradePlans ?? []) as ManagedTradePlan[];
     for (const plan of plans) {
       if (open.has(plan.ticket)) continue;
-      const exitPrice = plan.side === 'BUY' ? bid : ask;
+      // Under the shared rules the report must show the real exit, not the price up to 45 seconds later.
+      const real = plan.exitMode ? await this.brokerClosePrice(account, plan.ticket) : undefined;
+      const exitPrice = real ?? (plan.side === 'BUY' ? bid : ask);
       const reason = classifyBrokerExit(plan, exitPrice);
       const hits = levelHits(plan);
       await this.journal.recordClose({
@@ -2621,6 +2902,7 @@ export class AutoTradeService {
         strategyId: session.strategyId,
         ...hits,
         highPrice: plan.highPrice ?? plan.maxFavorablePrice,
+        ...(plan.bookedPrice && plan.bookedShare ? { booked: { price: plan.bookedPrice, share: plan.bookedShare } } : {}),
       });
       this.syncRangeTradeClose(session, { ticket: plan.ticket, exitPrice, exitReason: reason });
       this.appendLog(session, 'CLOSE', `Ticket ${plan.ticket} closed on broker · ${reason} @ ${exitPrice}`);
@@ -3217,8 +3499,17 @@ export class AutoTradeService {
     return side === 'BUY' ? ask <= entryPrice : bid >= entryPrice;
   }
 
+  /**
+   * FVG + IFVG ends only at its SL or TP2, and the PDH/PDL 50% Sweep only at TP1 (half), TP2, its SL or the entry,
+   * like their backtests: no trailing, profit protection, loss guard, money target, opposite close, pyramid or
+   * re-entry, and their target is always at the broker.
+   */
+  private usesOwnExits(session: AutoTradeDocument): boolean {
+    return (session.strategyId === FVG_IFVG_ID || session.strategyId === PD_MID_SWEEP_ID) && !capitalGrowthActive(session);
+  }
+
   private usesDbOnlyTakeProfits(session: AutoTradeDocument): boolean {
-    return (session.enableTargetTrailing ?? true) === true;
+    return !this.usesOwnExits(session) && (session.enableTargetTrailing ?? true) === true;
   }
 
   private async tryPyramidAdds(
@@ -3333,6 +3624,11 @@ export class AutoTradeService {
       this.appendLog(session, 'ERROR', session.lastError);
       return { ok: false };
     }
+    // Every order of auto trade that is not a limit or a cross goes through here, also a second entry or a new layer.
+    if (this.rules && !(await this.rules.allows(String(session.ownerId), 'FOREX', session.strategyId ?? 'AI_MOMENTUM'))) {
+      this.noteStrategyOff(session);
+      return { ok: false };
+    }
     try {
       const lot = capitalGrowthActive(session)
         ? resolveCapitalGrowthOrderLot(session)
@@ -3422,6 +3718,7 @@ export class AutoTradeService {
     const plan = plans.find((row) => row.ticket === position.ticket);
     if (!plan || !(plan.takeProfit1 > 0) || !(plan.entryPrice > 0)) return;
     let booked = plan.tp1Booked === true;
+    let booking: Pick<ManagedTradePlan, 'bookedPrice' | 'bookedShare'> = {};
     if (!booked) {
       const reached = position.side === 'BUY' ? markPrice >= plan.takeProfit1 : markPrice <= plan.takeProfit1;
       if (!reached) return;
@@ -3439,6 +3736,7 @@ export class AutoTradeService {
         }
       }
       booked = true;
+      if (half > 0) booking = { bookedPrice: markPrice, bookedShare: half / position.volume };
       this.appendLog(
         session,
         'INFO',
@@ -3453,7 +3751,7 @@ export class AutoTradeService {
         stopLoss: plan.entryPrice,
         ...(position.takeProfit && position.takeProfit > 0 ? { takeProfit: position.takeProfit } : {}),
       });
-    const next: ManagedTradePlan = { ...plan, tp1Booked: booked, ...(synced ? { stopLoss: plan.entryPrice } : {}) };
+    const next: ManagedTradePlan = { ...plan, tp1Booked: booked, ...booking, ...(synced ? { stopLoss: plan.entryPrice } : {}) };
     session.managedTradePlans = plans.map((row) => (row.ticket === plan.ticket ? next : row));
     if (synced) this.syncTelegramThreadStops(session, next);
   }
@@ -4131,7 +4429,7 @@ export class AutoTradeService {
       });
       const h1 = await this.connections.priceHistory(account.platform, account.terminalId!, {
         symbol: session.symbol,
-        timeframe: 60,
+        timeframe: MT5_TF.H1,
         maxBars: 120,
       });
       const pad = (list: PriceBar[], n: number) => (list.length >= n ? list : [...list]);
@@ -4606,7 +4904,7 @@ export class AutoTradeService {
       capitalGrowthEquityLotTiers: session.capitalGrowthEquityLotTiers ?? false,
       capitalGrowthContinuousEntry: session.capitalGrowthContinuousEntry ?? true,
       capitalGrowthAutoFlip: session.capitalGrowthAutoFlip ?? true,
-      dailyProfitPointsTarget: session.dailyProfitPointsTarget ?? 10,
+      exitMode: sharedExitMode(session.exitMode),
       enableProfitProtect: session.enableProfitProtect ?? false,
       profitProtectMinPoints: session.profitProtectMinPoints ?? 0,
       profitProtectMinRiskPct: session.profitProtectMinRiskPct ?? 50,

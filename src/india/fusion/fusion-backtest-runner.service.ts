@@ -67,7 +67,7 @@ export class FusionBacktestRunner {
         lotSize = (await this.upstox.optionLotSize(underlying, Math.floor(Date.now() / 1000))) ?? lotSize;
       } catch { /* the usual lot size */ }
       lotSizes[underlying] = lotSize;
-      trades.push(...simulateFusion({ underlying, minutes, from: job.from, to: job.to, alertUntil: job.alertUntil, lotSize, vixAt: vix }));
+      trades.push(...simulateFusion({ underlying, minutes, from: job.from, to: job.to, alertUntil: job.alertUntil, lotSize, vixAt: vix, slTrail: job.slTrail }));
       await progress(1);
     }
     trades.sort((a, b) => a.entryAt - b.entryAt);

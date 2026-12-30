@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { AutoTradeSession } from '../../auto-trade/auto-trade.schema';
 import { telegramBotCanonicalChatId } from '../../telegram-group-signals/telegram-chat-id.util';
 import { AlertChannel, AlertSetting } from '../alerts/alert.schemas';
@@ -24,6 +25,8 @@ export class PositionReportService {
     @InjectModel(AlertChannel.name, INDIA_CONNECTION) private readonly channels: Model<AlertChannel>,
     @InjectModel(AlertSetting.name, INDIA_CONNECTION) private readonly settings: Model<AlertSetting>,
     @InjectModel(AutoTradeSession.name) private readonly sessions: Model<AutoTradeSession>,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   /** The file as base64 in JSON, so the web and the app download it the same way they call the API. */
@@ -37,6 +40,7 @@ export class PositionReportService {
   }
 
   async chats(ownerId: string): Promise<{ configured: boolean; chats: ReportChat[] }> {
+    if (this.rules && !(await this.rules.telegram(ownerId))) return { configured: false, chats: [] };
     const [channel, settings, sessions] = await Promise.all([
       this.channels.findOne({ ownerId }).lean().exec(),
       this.settings.find({ ownerId, telegramChatId: { $nin: [null, ''] } }, { telegramChatId: 1 }).lean().exec(),
@@ -56,6 +60,7 @@ export class PositionReportService {
   }
 
   async sendToTelegram(ownerId: string, body: PositionTelegramDto): Promise<{ ok: true; chatId: string; trades: number }> {
+    await this.rules?.assertTelegram(ownerId);
     if (!this.sender.configured()) throw new ServiceUnavailableException('Telegram is not set up on this server.');
     const target = telegramBotCanonicalChatId(body.chatId.trim());
     const { chats } = await this.chats(ownerId);

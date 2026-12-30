@@ -695,6 +695,7 @@ export function xauusdMrpcSwingSetupsToRaw(
     timeframe: 'H1',
     bars,
     entryAtBarOpen: true,
+    reason: s.reasons.join(' · '),
   }));
 }
 

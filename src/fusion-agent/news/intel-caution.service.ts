@@ -89,7 +89,8 @@ export class IntelCautionService {
     force: boolean,
   ): Promise<'sent' | 'skipped' | 'failed'> {
     const dedupe = this.telegramDedupeKey(result);
-    const key = `${recipient.ownerId}:${recipient.chatId}:${dedupe}`;
+    // By group, not account: accounts that share one get the guide once.
+    const key = `${recipient.chatId}:${dedupe}`;
     const cooldownMs = recipient.cooldownMin * 60_000;
     const last = this.telegramSentAt.get(key) ?? 0;
     if (!force && now - last < cooldownMs) return 'skipped';
@@ -123,6 +124,7 @@ export class IntelCautionService {
   async broadcastTelegramForOwner(ownerId: string, force = false): Promise<{ sent: number; skipped: number }> {
     if (!this.telegramGloballyAvailable()) return { sent: 0, skipped: 0 };
 
+    await this.settings.assertTelegram(ownerId);
     const doc = await this.settings.getOrCreate(ownerId);
     if (doc.telegramEnabled === false || doc.intelCautionTelegramEnabled === false) {
       return { sent: 0, skipped: 0 };

@@ -32,7 +32,8 @@ export interface FusionBacktestTrade {
   target1At?: number;
   exitAt: number;
   spotExit: number;
-  exitReason: FusionExitReason;
+  /** BREAKEVEN: only with the SL trail, sold at the entry after TP1. */
+  exitReason: FusionExitReason | 'BREAKEVEN';
   /** Index points in the direction of the trade, and the same in R (risk units). */
   spotPoints: number;
   r: number;
@@ -59,6 +60,8 @@ export interface FusionBacktestInput {
   lotSize: number;
   /** India VIX at a time. */
   vixAt: (time: number) => number;
+  /** SL trail: at TP1 the stop loss moves to the entry. Every trade is 1 lot, which cannot be halved, so nothing is sold there. */
+  slTrail?: boolean;
 }
 
 const at = (hour: number, minute: number) => (hour * 60 + minute) * 60;
@@ -106,7 +109,7 @@ export function simulateFusion(input: FusionBacktestInput): FusionBacktestTrade[
     { type: open.optionType, strike: open.strike, expiry: open.expiry, time }, spot, volatilityFromVix(underlying, vixAt(time)),
   )));
 
-  const close = (open: Open, spot: number, time: number, reason: FusionExitReason) => {
+  const close = (open: Open, spot: number, time: number, reason: FusionBacktestTrade['exitReason']) => {
     const sign = open.trade.optionType === 'CE' ? 1 : -1;
     const premiumExit = premium(open.trade, spot, time);
     const spotPoints = round2(sign * (spot - open.trade.spotEntry));
@@ -173,13 +176,22 @@ export function simulateFusion(input: FusionBacktestInput): FusionBacktestTrade[
         open.best = favourable;
         open.bestAt = bar.time;
       }
-      if (call ? bar.low <= open.trade.spotStop : bar.high >= open.trade.spotStop) {
-        close(open, open.trade.spotStop, bar.time, 'STOP_LOSS');
+      const moved = Boolean(input.slTrail) && open.trade.target1At !== undefined;
+      const stop = moved ? open.trade.spotEntry : open.trade.spotStop;
+      if (call ? bar.low <= stop : bar.high >= stop) {
+        close(open, stop, bar.time, moved ? 'BREAKEVEN' : 'STOP_LOSS');
         open = undefined;
         continue;
       }
       if (open.trade.target1At === undefined && (call ? bar.high >= open.trade.spotTarget1 : bar.low <= open.trade.spotTarget1)) {
         open.trade.target1At = bar.time;
+        // Back at the entry in the same minute counts too, but not in the minute of the entry: the index was there anyway.
+        const { spotEntry } = open.trade;
+        if (input.slTrail && bar.time > open.trade.entryAt && (call ? bar.low <= spotEntry : bar.high >= spotEntry)) {
+          close(open, spotEntry, bar.time, 'BREAKEVEN');
+          open = undefined;
+          continue;
+        }
       }
       if (call ? bar.high >= open.trade.spotTarget2 : bar.low <= open.trade.spotTarget2) {
         close(open, open.trade.spotTarget2, bar.time, 'TARGET');

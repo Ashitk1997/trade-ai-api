@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { telegramChatIdsMatch } from '../../telegram-group-signals/telegram-chat-id.util';
 import { istClock, SESSION_CLOSE } from '../market/session';
@@ -37,6 +38,8 @@ export class AlertReportService {
     @InjectModel(AlertSignal.name, INDIA_CONNECTION) private readonly signals: Model<AlertSignal>,
     @InjectModel(AlertSetting.name, INDIA_CONNECTION) private readonly settings: Model<AlertSetting>,
     private readonly sender: AlertSender,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   /** `chatId`: only the alerts sent to that group. */
@@ -76,7 +79,7 @@ export class AlertReportService {
    */
   async sendToChat(chatId: string, day: string): Promise<'SENT' | 'NOT_LINKED' | 'EMPTY' | 'FAILED'> {
     const owner = await this.ownerOfChat(chatId);
-    if (!owner) return 'NOT_LINKED';
+    if (!owner || (this.rules && !(await this.rules.telegram(owner.ownerId)))) return 'NOT_LINKED';
     const own = await this.report(owner.ownerId, day, chatId);
     const report = own.trades || own.cancelled || !owner.isDefault ? own : await this.report(owner.ownerId, day);
     if (!report.trades && !report.cancelled) return 'EMPTY';
@@ -110,6 +113,7 @@ export class AlertReportService {
   }
 
   private async sendOwner(ownerId: string, day: string, seconds: number): Promise<void> {
+    if (this.rules && !(await this.rules.telegram(ownerId))) return;
     const channel = await this.channels.findOne({ ownerId }).lean().exec();
     if (channel?.reportDay === day) return;
     // Every trade of the day closed, or the session is over (a stuck one shows as Open).

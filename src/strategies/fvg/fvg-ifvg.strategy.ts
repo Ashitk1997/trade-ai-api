@@ -1,12 +1,14 @@
 /**
  * FVG_IFVG — "FVG + IFVG" (XAUUSD). Entries: see fvg-entries.ts.
  * SL: the strategy's own (beyond the zone, or beyond the three breakaway candles), at most 10 points from the entry.
- * TP1 / TP2 / TP3 = 1:1 / 1:2 / 1:3 of that SL. The whole trade closes at TP2; TP1 and TP3 are only shown. One trade
- * at a time. Backtest, chart, forward test, alerts and auto trade all use this scan.
+ * TP1 / TP2 / TP3 = 1:1 / 1:2 / 1:3 of that SL. The whole trade closes at TP2; TP1 and TP3 are only shown. With SL trail
+ * (sl-trail.ts) half closes at TP1 and the SL of the rest moves to the entry. One trade at a time. Backtest, chart, forward test, alerts and auto trade all use this scan.
  */
+import { nowOnBarClock } from '../bar-time.util';
 import { priceDigits } from '../chart-trade-levels.util';
 import { closedIchimokuBars as closedBars } from '../ichimoku-cloud.live';
 import { inferBarPeriodSeconds } from '../strategy-bar-timeframe.util';
+import { slTrailOn, slTrailReached, slTrailStep, slTrailStepBar } from '../sl-trail';
 import type { LiveSignalEvaluation, PriceBar, StrategyParams } from '../strategy.types';
 import { findFvgSignals, FvgEntryKind, FvgSignal, FvgZone } from './fvg-entries';
 
@@ -35,6 +37,7 @@ export function resolveFvgSettings(params: StrategyParams | Record<string, numbe
     slBufferPoints: read('slBufferPoints', 0.5, 0),
     expiryCandles: Math.floor(read('pendingExpiryCandles', 30, 1)),
     exitTarget: Math.min(3, Math.floor(read('exitTarget', 2, 1))) as FvgExitTarget,
+    slTrail: slTrailOn(params),
   };
 }
 
@@ -52,12 +55,14 @@ export interface FvgTrade extends FvgLevels {
   /** Candle of the entry: a market entry is at its close, a breakaway inside it. */
   time: number;
   zone: FvgZone;
-  exit: 'STOP_LOSS' | 'TARGET' | 'OPEN';
+  exit: 'STOP_LOSS' | 'BREAKEVEN' | 'TARGET' | 'OPEN';
   exitPrice: number;
   exitTime: number;
   /** TP1–TP3 reached before the exit. */
   targetsHit: [boolean, boolean, boolean];
   points: number;
+  /** SL trail: points of the half closed at the step and of the rest. */
+  parts?: { step: number; rest: number };
   maxFavorablePrice: number;
   maxFavorablePoints: number;
   reason: string;
@@ -136,7 +141,7 @@ export function scanFvg(
       entered = i;
     }
     const start = signal.entryType === 'STOP' ? entered : entered + 1;
-    const { exitIndex, ...outcome } = follow(bars, start, buy, levels, settings.exitTarget);
+    const { exitIndex, ...outcome } = follow(bars, start, buy, levels, settings.exitTarget, settings.slTrail ? symbol : undefined);
     trades.push({
       kind: signal.kind, side: signal.side, time: bars[entered].time, zone: signal.zone, ...levels, ...outcome, reason: reasonOf(signal, levels),
     });
@@ -145,24 +150,35 @@ export function scanFvg(
   return { trades };
 }
 
-/** A candle that touches both the stop and a target counts as the stop (the safer reading). */
-function follow(bars: PriceBar[], start: number, buy: boolean, levels: FvgLevels, exitTarget: FvgExitTarget) {
+/** A candle that touches both the stop and a target counts as the stop (the safer reading). `slTrail`: the symbol, when SL trail is on. */
+function follow(bars: PriceBar[], start: number, buy: boolean, levels: FvgLevels, exitTarget: FvgExitTarget, slTrail?: string) {
   const gain = (price: number) => (buy ? price - levels.entry : levels.entry - price);
   const targets = [levels.tp1, levels.tp2, levels.tp3];
   const targetsHit: [boolean, boolean, boolean] = [false, false, false];
+  const side = buy ? 'BUY' : 'SELL';
+  const final = targets[exitTarget - 1];
+  const step = slTrail === undefined ? undefined : slTrailStep(slTrail, levels.entry, levels.tp1, final);
+  let stepped = false;
   let best = levels.entry;
   const end = (exit: FvgTrade['exit'], exitPrice: number, exitTime: number, exitIndex: number) => ({
-    exit, exitPrice, exitTime, exitIndex, targetsHit, points: round2(gain(exitPrice)), maxFavorablePrice: best, maxFavorablePoints: round2(gain(best)),
+    exit, exitPrice, exitTime, exitIndex, targetsHit,
+    points: round2(stepped ? (gain(step!) + gain(exitPrice)) / 2 : gain(exitPrice)),
+    ...(stepped ? { parts: { step: round2(gain(step!)), rest: round2(gain(exitPrice)) } } : {}),
+    maxFavorablePrice: best, maxFavorablePoints: round2(gain(best)),
   });
   for (let i = start; i < bars.length; i += 1) {
     const bar = bars[i];
-    if (buy ? bar.low <= levels.stopLoss : bar.high >= levels.stopLoss) return end('STOP_LOSS', levels.stopLoss, bar.time, i);
+    const stop = stepped ? levels.entry : levels.stopLoss;
+    if (buy ? bar.low <= stop : bar.high >= stop) return end(stepped ? 'BREAKEVEN' : 'STOP_LOSS', stop, bar.time, i);
     const top = buy ? bar.high : bar.low;
     if (gain(top) > gain(best)) best = top;
     targets.forEach((target, n) => {
       if (n < exitTarget && gain(best) >= gain(target)) targetsHit[n] = true;
     });
-    if (targetsHit[exitTarget - 1]) return end('TARGET', targets[exitTarget - 1], bar.time, i);
+    const steps = step !== undefined && !stepped && slTrailReached(side, top, step);
+    if (steps) stepped = true;
+    if (targetsHit[exitTarget - 1]) return end('TARGET', final, bar.time, i);
+    if (steps && slTrailStepBar(side, bar, levels.entry) === 'ENTRY') return end('BREAKEVEN', levels.entry, bar.time, i);
   }
   const last = bars[bars.length - 1];
   return end('OPEN', last.close, last.time, bars.length);
@@ -213,5 +229,8 @@ export function evaluateFvgLive(input: {
       messageTarget3: pending.tp3,
     };
   }
-  return { signal: side, alertKey: key, note, ...levels, messageTarget3: found.tp3 };
+  // The backtest enters at the close of the setup candle; a breakaway enters whenever its level breaks.
+  const signalSec = inferBarPeriodSeconds(closed) ?? 900;
+  const age = pending ? {} : { setupAgeSec: Math.max(0, nowOnBarClock(input.bars, input.nowSec ?? Math.floor(Date.now() / 1000)) - last.time - signalSec), signalSec };
+  return { signal: side, alertKey: key, note, ...levels, ...age, messageTarget3: found.tp3 };
 }

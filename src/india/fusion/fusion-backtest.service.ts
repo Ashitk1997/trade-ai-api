@@ -38,6 +38,7 @@ export class FusionBacktestService {
     try {
       const { _id, status } = await this.backtests.create({
         ownerId, from: input.from, to: input.to, underlyings: input.underlyings, alertUntil: input.alertUntil ?? DEFAULT_ALERT_UNTIL,
+        ...(input.slTrail ? { slTrail: true } : {}),
       });
       const old = await this.backtests.find({ ownerId }).sort({ createdAt: -1 }).skip(KEEP).select('_id').lean().exec();
       if (old.length) await this.backtests.deleteMany({ _id: { $in: old.map((row) => row._id) } }).exec();

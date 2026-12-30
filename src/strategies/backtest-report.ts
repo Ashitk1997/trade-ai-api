@@ -82,9 +82,11 @@ import {
 import { isPdFvgStrategyId, PriceBar, StrategyId, StrategyParams, usesPdDayBars } from './strategy.types';
 import { PD_MID_SWEEP_ID, scanPdMidSweep } from './pd-mid-sweep.strategy';
 import { closedFvgBars, FVG_IFVG_ID, scanFvg } from './fvg/fvg-ifvg.strategy';
+import { GOLD_EMA_ID, scanGoldEma, type GoldEmaTrade } from './gold-ema.strategy';
 import { closedIchimokuBars, roundIchimokuPrice } from './ichimoku-cloud.live';
-import { ICHIMOKU_ID, scanIchimoku } from './ichimoku-cloud.strategy';
+import { ICHIMOKU_ID, scanIchimoku, type IchimokuTrade } from './ichimoku-cloud.strategy';
 import { pointsToUsd } from './points-to-usd.util';
+import { simulateSlTrail, slTrailOn, slTrailPoints, type SlTrailTarget } from './sl-trail';
 import { BacktestProfitProtection, simulateProfitProtection } from './profit-protection-backtest';
 
 export { istCalendarDate, istWeekdayShort, tradeOnSelectedDays } from './strategy-ist-calendar.util';
@@ -93,7 +95,7 @@ export { isIstMarketWeekend } from './strategy-ist-calendar.util';
 export type BacktestExitMode = 'TP1' | 'TP2' | 'TP3';
 /** TP4: PDH/PDL sweep only (Fib TP1–TP4); other strategies score it as TP3. */
 export type BacktestExitChoice = BacktestExitMode | 'TP4' | 'ALL' | 'LADDER';
-export type BacktestExit = 'TARGET_1' | 'TARGET_2' | 'TARGET_3' | 'STOP_LOSS' | 'PROFIT_PROTECT' | 'LINE_EXIT' | 'OPEN';
+export type BacktestExit = 'TARGET_1' | 'TARGET_2' | 'TARGET_3' | 'STOP_LOSS' | 'PROFIT_PROTECT' | 'LINE_EXIT' | 'BREAKEVEN' | 'OPEN';
 
 export interface BacktestPreset {
   id: string;
@@ -221,6 +223,8 @@ const BACKTEST_DEFAULT_EXIT: Partial<Record<StrategyId, BacktestExitMode>> = {
   SMC_GOLD_CHALLENGE: 'TP2',
   PDH_PDL_FVG_FIB: 'TP2',
   PDH_PDL_BREAKOUT_FVG: 'TP2',
+  // Auto trade closes the whole trade at TP2.
+  FVG_IFVG: 'TP2',
 };
 
 /** Build a virtual preset from catalog (strategy + timeframe chosen in the UI). */
@@ -238,7 +242,7 @@ export function resolveBacktestRunPreset(strategyId: StrategyId): BacktestPreset
       : entry.description,
     timeframe: isSmcGoldStrategy(strategyId)
       ? 15
-      : strategyId === 'BREAKOUT_RETEST_FIB' || usesPdDayBars(strategyId) || strategyId === 'SMART_SR_BREAKOUT' || strategyId === ICHIMOKU_ID || strategyId === FVG_IFVG_ID
+      : strategyId === 'BREAKOUT_RETEST_FIB' || usesPdDayBars(strategyId) || strategyId === 'SMART_SR_BREAKOUT' || strategyId === ICHIMOKU_ID || strategyId === GOLD_EMA_ID || strategyId === FVG_IFVG_ID
         ? 15
         : strategyId === 'MSM_SCALP'
           ? 1
@@ -294,6 +298,8 @@ function emaScanSlot(timeframe: number): 'M5' | 'M15' {
 }
 
 export interface StrategyTradeSetup {
+  /** Why the strategy enters, for the auto trade log and alerts. */
+  reason?: string;
   time: number;
   side: 'BUY' | 'SELL';
   entry: number;
@@ -301,6 +307,8 @@ export interface StrategyTradeSetup {
   tp1: number;
   tp2: number;
   tp3: number;
+  /** SL before the global limit: the scans end their pause with this one. */
+  scanStopLoss?: number;
   /** Optional fourth target (PDH/PDL sweep Fib TP4). */
   tp4?: number;
   timeframe: string;
@@ -319,11 +327,17 @@ export interface StrategyTradeSetup {
     maxFavorablePoints?: number;
     /** Points of the whole trade when part of it closed earlier (PDH/PDL 50% Sweep: half at TP1). */
     grossPoints?: number;
+    /** SL trail: points of the half closed at the step and of the rest; the lot size decides how they add up. */
+    parts?: { step: number; rest: number };
   };
 }
 
 function engineOutcome(setup: RawSetup) {
   const engine = setup.engineExit!;
+  const touched = engine.targetsHit ?? [false, false, false];
+  if (engine.exit === 'BREAKEVEN') {
+    return { exit: engine.exit, exitPrice: engine.exitPrice, exitTime: engine.exitTime, tp1Hit: touched[0], tp2Hit: touched[1], tp3Hit: touched[2] };
+  }
   // "Hit" = closed in profit through that target; targets only touched before a stop are reported separately.
   const closedAtTarget = engine.exit === 'LINE_EXIT' || engine.exit === 'TARGET_1' || engine.exit === 'TARGET_2' || engine.exit === 'TARGET_3';
   const hits = closedAtTarget
@@ -345,6 +359,7 @@ function finalizeSetups(symbol: string, setups: RawSetup[], params: StrategyPara
   const maxSlPts = capStopLossPointsDistance(params.stopLossPoints ?? 10);
   return setups.map((setup) => ({
     ...setup,
+    scanStopLoss: setup.stopLoss,
     stopLoss: applyGlobalMaxStopLoss(symbol, setup.side, setup.entry, setup.stopLoss, maxSlPts),
   }));
 }
@@ -886,6 +901,7 @@ function sweepSetups(
   return scanLiquiditySweepSetups(sweepBars, params, symbol, mode, { bars, periodSec: barPeriodSeconds(chartTimeframe) }).map((signal) => {
     const targets = stretchTargets(symbol, signal.side, signal.entryPrice, signal.stopLoss, signal.takeProfit1, signal.takeProfit2);
     return {
+      reason: signal.reason,
       time: signal.time,
       side: signal.side,
       entry: signal.entryPrice,
@@ -899,6 +915,7 @@ function sweepSetups(
 
 function msmSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
   return scanMsmSetups(bars, params, symbol).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -914,6 +931,7 @@ function msmSetups(bars: PriceBar[], params: StrategyParams, symbol: string, tim
 
 function silverBulletSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
   return scanSilverBulletSetups(bars, params, symbol).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -933,6 +951,7 @@ function xauusdSessionBreakoutSetups(
   timeframe: string,
 ): RawSetup[] {
   return scanXauusdSessionBreakoutSetups(bars, params, symbol).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -955,6 +974,7 @@ function volatilitySetups(
   return scanVolatilityBreakoutSetups(bars, params, symbol, maxStopLossPoints).map((setup) => {
     const points = setup.side === 'BUY' ? setup.trailExitPrice - setup.entryPrice : setup.entryPrice - setup.trailExitPrice;
     return {
+      reason: setup.reason,
       time: setup.entryTime,
       side: setup.side,
       entry: setup.entryPrice,
@@ -974,6 +994,7 @@ function volatilitySetups(
 
 function rangeTradingSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
   return scanRangeTradingSetups(bars, params, symbol, 0.35).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -994,6 +1015,7 @@ function breakoutRetestFibSetups(
   timeframe: string,
 ): RawSetup[] {
   return scanBreakoutRetestFibSetups(bars, params, symbol).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1018,6 +1040,7 @@ function pdFvgFibVpSetups(
 ): RawSetup[] {
   const last = bars.at(-1);
   return scanPdFvgFibVpSetups(bars, params, symbol, d1Bars, { maxStopLossPoints, periodSec }).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1033,11 +1056,12 @@ function pdFvgFibVpSetups(
       ...(setup.exit === 'OPEN'
         ? { exit: 'OPEN' as const, exitPrice: last?.close ?? setup.entryPrice, exitTime: last?.time ?? setup.entryTime }
         : {
-          exit: setup.exit === 'TP' ? (`TARGET_${Math.min(setup.exitTarget, 3)}` as BacktestExit) : 'STOP_LOSS' as const,
+          exit: setup.exit === 'TP' ? (`TARGET_${Math.min(setup.exitTarget, 3)}` as BacktestExit) : setup.parts ? 'BREAKEVEN' as const : 'STOP_LOSS' as const,
           exitPrice: setup.exitPrice ?? setup.entryPrice,
           exitTime: setup.exitTime ?? setup.entryTime,
         }),
       targetsHit: setup.targetsHit,
+      ...(setup.parts ? { parts: setup.parts } : {}),
       maxFavorablePrice: setup.maxFavorablePrice,
       maxFavorablePoints: setup.maxFavorablePoints,
     },
@@ -1090,18 +1114,18 @@ function fvgSetups(bars: PriceBar[], params: StrategyParams, symbol: string, tim
       maxFavorablePrice: trade.maxFavorablePrice,
       maxFavorablePoints: trade.maxFavorablePoints,
       grossPoints: trade.points,
+      ...(trade.parts ? { parts: trade.parts } : {}),
     },
   }));
 }
 
 /**
- * Ichimoku Cloud: the strategy's own exits. It has no fixed target, so TP1 / TP2 / TP3 all are the price where
+ * Ichimoku Cloud and Gold 40/75 EMA: the strategy's own exits. It has no fixed target, so TP1 / TP2 / TP3 all are the price where
  * the trade ended; "hit" means that was in profit.
  */
-function ichimokuSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string, maxStopPoints?: number): RawSetup[] {
-  const closed = closedIchimokuBars(bars);
+function crossSetups(trades: Array<IchimokuTrade | GoldEmaTrade>, closed: PriceBar[], symbol: string, timeframe: string): RawSetup[] {
   const px = (value: number) => roundIchimokuPrice(symbol, value);
-  return scanIchimoku(closed, maxStopPoints ? { ...params, maxStopPoints } : params).trades.map((trade) => {
+  return trades.map((trade) => {
     const end = px(trade.exitPrice);
     const won = !trade.open && trade.points > 0;
     return {
@@ -1116,12 +1140,13 @@ function ichimokuSetups(bars: PriceBar[], params: StrategyParams, symbol: string
       bars: closed,
       entryAtBarOpen: false,
       engineExit: {
-        exit: trade.open ? 'OPEN' : trade.exitReason === 'STOP_LOSS' ? 'STOP_LOSS' : 'LINE_EXIT',
+        exit: trade.open ? 'OPEN' : trade.exitReason === 'STOP_LOSS' ? 'STOP_LOSS' : trade.exitReason === 'BREAK_EVEN' ? 'BREAKEVEN' : 'LINE_EXIT',
         exitPrice: trade.exitPrice,
         exitTime: trade.exitTime,
         targetsHit: [won, won, won],
         maxFavorablePrice: trade.maxFavorablePrice,
         maxFavorablePoints: px(trade.maxFavorablePoints),
+        ...(trade.parts ? { parts: trade.parts } : {}),
       },
     };
   });
@@ -1135,6 +1160,7 @@ function sidewaysSetups(
   mode: 'fixed' | 'zone' | 'atr' = 'fixed',
 ): RawSetup[] {
   return scanSidewaysBreakoutSetups(bars, params, symbol, mode).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1157,6 +1183,7 @@ function mtfTrendSetups(
   signalSec?: number,
 ): RawSetup[] {
   return scanMtfTrendFollowingSetups(bars, params, symbol, rangeFromSec, signalSec).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1180,6 +1207,7 @@ function smartSrSetups(
   rangeFromSec?: number,
 ): RawSetup[] {
   return scanSmartSrBreakoutSetups(bars, params, symbol, chartTf, rangeFromSec, { bars: chartBars, periodSec: barPeriodSeconds(chartTf) }).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1205,6 +1233,7 @@ function goldScalpSetups(
       ? scanGoldScalpSweepSetups
       : scanGoldScalpingSetups;
   return scan(bars.h4, bars.h1, params, symbol, frames).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1226,6 +1255,7 @@ function goldScalpH1Setups(
   frames?: ScalpFrames,
 ): RawSetup[] {
   return scanGoldScalpingH1Setups(bars.h1, bars.m15, params, symbol, frames).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1247,6 +1277,7 @@ function goldScalpM5Setups(
   frames?: ScalpFrames,
 ): RawSetup[] {
   return scanGoldScalpingM5Setups(bars.m5, bars.m1, params, symbol, frames).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1262,6 +1293,7 @@ function goldScalpM5Setups(
 
 function srrSetups(bars: PriceBar[], params: StrategyParams, symbol: string, timeframe: string): RawSetup[] {
   return scanSrrSetups(bars, params, symbol).map((setup) => ({
+    reason: setup.reason,
     time: setup.entryTime,
     side: setup.side,
     entry: setup.entryPrice,
@@ -1287,6 +1319,7 @@ function smcSetups(
   return scan.signals.map((signal) => {
     const targets = stretchTargets(symbol, signal.side, signal.entryPrice, signal.stopLoss, signal.takeProfit1, signal.takeProfit);
     return {
+      reason: signal.reason,
       time: signal.entryTime,
       side: signal.side,
       entry: roundPx(symbol, signal.entryPrice),
@@ -1304,6 +1337,8 @@ function indicatorSetups(
   params: StrategyParams,
   symbol: string,
   timeframe: string,
+  /** Live: the candles end now, so a trade that has not reached its SL or TP1 yet still blocks the next one. */
+  live = false,
 ): RawSetup[] {
   const reference = bars[0]?.close ?? 0;
   const setups: RawSetup[] = [];
@@ -1331,7 +1366,7 @@ function indicatorSetups(
     busyUntil = outcome.exit === 'OPEN' ? bars[bars.length - 1].time : bars.find((bar) => bar.time > setup.time && (
       (signal === 'BUY' && (bar.low <= setup.stopLoss || bar.high >= setup.tp1))
       || (signal === 'SELL' && (bar.high >= setup.stopLoss || bar.low <= setup.tp1))
-    ))?.time ?? setup.time;
+    ))?.time ?? (live ? bars[bars.length - 1].time : setup.time);
     setups.push(setup);
   }
   return setups;
@@ -1356,6 +1391,8 @@ export function collectSetups(input: {
   /** PDH/PDL sweep: "TP1/TP2/TP3 only" closes the trade at that Fib target. */
   exitMode?: BacktestExitChoice;
   maxStopLossPoints?: number;
+  /** Live: only signal candles that close from here on are needed (candle clock). */
+  signalFromSec?: number;
 }): RawSetup[] {
   const {
     preset,
@@ -1418,7 +1455,7 @@ export function collectSetups(input: {
   }
   if (preset.strategyId === 'XAUUSD_MRPC_SCALP' && xauusdMrpcScalpBars) {
     const spread = params.maxSpreadPoints ?? 0.35;
-    const setups = scanXauusdMrpcScalpSetups(xauusdMrpcScalpBars, params, symbol, spread, periodSec);
+    const setups = scanXauusdMrpcScalpSetups(xauusdMrpcScalpBars, params, symbol, spread, periodSec, input.signalFromSec);
     const timeframe = backtestTimeframeLabel(preset.timeframe);
     return finalizeSetups(symbol, xauusdMrpcScalpSetupsToRaw(symbol, setups, xauusdMrpcScalpBars.m5).map((setup) => ({ ...setup, timeframe })), params);
   }
@@ -1427,7 +1464,7 @@ export function collectSetups(input: {
     const entryTf = mrpcSwingEntryTf(preset.strategyId) ?? 'H1';
     const displayBars = mrpcSwingDisplayBars(xauusdMrpcScalpBars, preset.strategyId);
     const setups = scanXauusdMrpcSwingSetups(xauusdMrpcScalpBars, params, symbol, spread, {
-      fromSec: input.fromSec,
+      fromSec: input.signalFromSec ?? input.fromSec,
       toSec: input.toSec,
     }, entryTf, periodSec);
     const timeframe = backtestTimeframeLabel(preset.timeframe);
@@ -1459,7 +1496,15 @@ export function collectSetups(input: {
     return finalizeSetups(symbol, breakoutRetestFibSetups(bars, params, symbol, label), params);
   }
   if (preset.strategyId === ICHIMOKU_ID) {
-    return ichimokuSetups(bars, params, symbol, backtestTimeframeLabel(preset.timeframe), input.maxStopLossPoints);
+    const closed = closedIchimokuBars(bars);
+    const maxStopPoints = input.maxStopLossPoints;
+    return crossSetups(
+      scanIchimoku(closed, maxStopPoints ? { ...params, maxStopPoints } : params).trades, closed, symbol, backtestTimeframeLabel(preset.timeframe),
+    );
+  }
+  if (preset.strategyId === GOLD_EMA_ID) {
+    const closed = closedIchimokuBars(bars);
+    return crossSetups(scanGoldEma(closed, params).trades, closed, symbol, backtestTimeframeLabel(preset.timeframe));
   }
   if (preset.strategyId === PD_MID_SWEEP_ID) {
     return pdMidSweepSetups(bars, params, symbol, backtestTimeframeLabel(preset.timeframe), d1Bars, periodSec);
@@ -1493,7 +1538,7 @@ export function collectSetups(input: {
     );
   }
   const label = backtestTimeframeLabel(preset.timeframe);
-  return finalizeSetups(symbol, indicatorSetups(preset.strategyId, bars, params, symbol, label), params);
+  return finalizeSetups(symbol, indicatorSetups(preset.strategyId, bars, params, symbol, label, input.signalFromSec !== undefined), params);
 }
 
 function ladderTargetPoints(setup: RawSetup, targetPrice: number): number {
@@ -1542,6 +1587,7 @@ function buildOneBacktestTradeRow(
   extra?: Pick<BacktestTradeRow, 'challengeDay' | 'challengeLots'>,
 ): BacktestTradeRow {
   const cost = input.spread + input.slippage;
+  const signed = (price: number) => (setup.side === 'BUY' ? price - setup.entry : setup.entry - price);
   // The other strategies are scored as gold: 2 decimals and 100 oz per lot.
   const anySymbol = strategyId === ICHIMOKU_ID;
   const points = anySymbol ? (value: number) => roundIchimokuPrice(input.symbol, value) : round2;
@@ -1563,7 +1609,14 @@ function buildOneBacktestTradeRow(
       ladderExits ? 'LADDER' : exitMode,
     )
     : null;
-  const outcome = protection ?? (sessionExit
+  // SL trail takes the place of the strategy's own trailing SL. Strategies with their own exits have it in their scan.
+  const slTrail = slTrailOn(input.params) && !setup.engineExit && !protection
+    ? simulateSlTrail(setup, setup.bars, {
+      target: (ladderExits ? 'TP3' : exitMode) as SlTrailTarget, symbol: input.symbol,
+      fromEntryBarInclusive: setup.entryAtBarOpen === false || strategyId === 'XAUUSD_SESSION_BREAKOUT',
+    })
+    : undefined;
+  const outcome = protection ?? slTrail ?? (sessionExit
     ? {
       exit: sessionExit.exit as BacktestExit,
       exitPrice: sessionExit.exitPrice,
@@ -1576,11 +1629,16 @@ function buildOneBacktestTradeRow(
       ? runLadderSimulation(strategyId, setup, input.symbol, input.params)
       : simulate(setup, exitMode, resolveTrailPeakLockPct(input.params)));
   const peakLockPct = resolveTrailPeakLockPct(input.params);
-  const targets = ladderExits || protection || setup.engineExit
+  const ownResult = Boolean(ladderExits || protection || setup.engineExit || slTrail);
+  const targets = ownResult
     ? ladderTargetResults(setup, outcome)
     : targetSpecs(setup).map((spec) => targetResult(setup, spec, peakLockPct));
   const grossPoints = protection
     ? protection.exit === 'OPEN' ? 0 : round2(protection.grossPoints)
+    : slTrail
+    ? points(slTrail.stepPrice === undefined ? signed(slTrail.exitPrice) : slTrailPoints(signed(slTrail.stepPrice), signed(slTrail.exitPrice), input.lots))
+    : setup.engineExit?.parts
+    ? points(slTrailPoints(setup.engineExit.parts.step, setup.engineExit.parts.rest, input.lots))
     : setup.engineExit?.grossPoints !== undefined
     ? round2(setup.engineExit.grossPoints)
     : ladderExits && strategyId === 'XAUUSD_SESSION_BREAKOUT'
@@ -1638,9 +1696,9 @@ function buildOneBacktestTradeRow(
     netPoints,
     pnlUsd,
     pnlInr: round2(pnlUsd * input.usdInr),
-    tp1Hit: ladderExits || protection || setup.engineExit ? outcome.tp1Hit : hit('TP1'),
-    tp2Hit: ladderExits || protection || setup.engineExit ? outcome.tp2Hit : hit('TP2'),
-    tp3Hit: ladderExits || protection || setup.engineExit ? outcome.tp3Hit || outcome.exit === 'TARGET_3' : hit('TP3'),
+    tp1Hit: ownResult ? outcome.tp1Hit : hit('TP1'),
+    tp2Hit: ownResult ? outcome.tp2Hit : hit('TP2'),
+    tp3Hit: ownResult ? outcome.tp3Hit || outcome.exit === 'TARGET_3' : hit('TP3'),
     ...(setup.engineExit?.maxFavorablePrice !== undefined
       ? {
         maxFavorablePrice: roundPx(input.symbol, setup.engineExit.maxFavorablePrice),
@@ -1898,12 +1956,15 @@ export function buildBacktestReport(reportInput: {
 }): BacktestReport {
   // Candle times are broker server time: dates shown and filtered in IST need real UTC. Strategies still get raw bars.
   const toUtc = barTimeToUtc(reportInput.bars);
-  // The challenge plan has its own fixed SL.
-  const maxStop = reportInput.preset.strategyId === 'SMC_GOLD_CHALLENGE' ? undefined : reportInput.maxStopLossPoints;
+  // The challenge plan has its own fixed SL, and Gold 40/75 EMA its own setting for it.
+  const goldEma = reportInput.preset.strategyId === GOLD_EMA_ID;
+  const maxStop = goldEma || reportInput.preset.strategyId === 'SMC_GOLD_CHALLENGE' ? undefined : reportInput.maxStopLossPoints;
   const params = maxStop
     ? { ...reportInput.params, stopLossPoints: Math.min(capStopLossPointsDistance(reportInput.params.stopLossPoints ?? 10), maxStop) }
     : reportInput.params;
-  const input = { ...reportInput, params, toUtc };
+  // SL trail and profit protection both close a part early: with SL trail on, only that rule is used.
+  const slTrail = slTrailOn(params);
+  const input = { ...reportInput, params, toUtc, ...(slTrail ? { profitProtection: undefined } : {}) };
   const inRange = (setup: RawSetup) => {
     const time = toUtc(setup.time);
     return setupInBacktestRange(time, input.fromSec, input.toSec, input.fromDate, input.toDate)
@@ -1926,8 +1987,8 @@ export function buildBacktestReport(reportInput: {
     || input.preset.strategyId === 'SMART_SR_BREAKOUT'
     || input.preset.strategyId === 'XAUUSD_MRPC_SCALP'
     || isXauusdMrpcSwingStrategyId(input.preset.strategyId)
-    || (!ichimoku && (input.exitMode === 'ALL' || input.exitMode === 'LADDER'));
-  const exitMode: BacktestExitChoice = ladderExits ? 'LADDER' : ichimoku ? 'ALL' : input.exitMode;
+    || (!ichimoku && !goldEma && (input.exitMode === 'ALL' || input.exitMode === 'LADDER'));
+  const exitMode: BacktestExitChoice = ladderExits ? 'LADDER' : ichimoku || goldEma ? 'ALL' : input.exitMode;
   const targetLabels = ['TP1', 'TP2', 'TP3'];
   // TP4 is only a PDH/PDL sweep exit (set on its setups); everything else scores it as TP3.
   const singleMode: BacktestExitMode = input.exitMode === 'TP4' ? 'TP3' : (input.exitMode as BacktestExitMode);
@@ -1994,6 +2055,9 @@ export function buildBacktestReport(reportInput: {
   const protectionNote = protection
     ? ` ${protection.mode} protection: minimum ${protection.mode === 'AUTO' ? `${protection.minRiskPct}% of initial risk` : `${protection.minPeakPoints} points`}, first retrace ${protection.retracePct}%, close ${protection.bookPct}%${protection.mode === 'TELEGRAM' ? `, full close retrace ${protection.fullCloseRetracePct}%, re-entry ${protection.reEntryEnabled ? `on (SL ${protection.reEntrySlPoints} points, max cycles ${protection.maxCycles || 'unlimited'})` : 'off'}` : ''}. Strategy entries use adverse wick first, fixed TP3 and SL. The entry candle is used only when entry at its open is established; otherwise simulation starts on the next candle. Gaps through the SL are filled at the candle open and may exceed the stop distance. Partial closes and re-entries are combined: the table shows the original SL and final exit. XAUUSD P/L assumes 100 oz per lot; contract specifications can differ. Live polling, broker execution, auto-trade re-entry, opposite-signal exits, spread changes and commissions are not simulated. Telegram re-entry is limited to before TP3 and original SL. Open trades (including partial closes) are excluded from totals.`
     : '';
+  const slTrailNote = slTrail && input.preset.strategyId !== PD_MID_SWEEP_ID
+    ? ' SL trail: at the first level half of the lot is closed and the SL of the rest moves to the entry; a lot that cannot be halved (0.01) is held whole.'
+    : '';
   const mrpcSwing = isXauusdMrpcSwingStrategyId(input.preset.strategyId);
   const mrpcSwingBars = mrpcSwing ? input.xauusdMrpcScalpBars : undefined;
   const mrpcSwingTf = mrpcSwing ? mrpcSwingEntryTf(input.preset.strategyId) ?? 'H1' : null;
@@ -2031,7 +2095,7 @@ export function buildBacktestReport(reportInput: {
     tradingDays,
     exitResults,
     challengePlan,
-    historyNote: `${historyNote}${maxStop ? ichimoku ? ` Max SL: trades with an SL wider than ${maxStop} points were skipped.` : ` Max SL: the strategy SL is used, but never wider than ${maxStop} points from entry.` : ''}${ichimoku ? ichimokuNote(input.symbol) : ''}${protectionNote} Pips: XAUUSD 0.1 · JPY 0.01 · other 0.0001 per pip.`,
+    historyNote: `${historyNote}${maxStop ? ichimoku ? ` Max SL: trades with an SL wider than ${maxStop} points were skipped.` : ` Max SL: the strategy SL is used, but never wider than ${maxStop} points from entry.` : ''}${ichimoku ? ichimokuNote(input.symbol) : ''}${protectionNote}${slTrailNote} Pips: XAUUSD 0.1 · JPY 0.01 · other 0.0001 per pip.`,
     profitProtection: input.profitProtection,
     dataHealth: {
       status: input.bars.length ? 'ok' : 'empty',

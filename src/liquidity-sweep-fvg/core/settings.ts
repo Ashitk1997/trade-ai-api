@@ -1,3 +1,4 @@
+import { slTrailOn } from '../../strategies/sl-trail';
 import { LsfSettings } from './types';
 
 /** Hard ceiling agreed for this strategy: the stop may never be wider than 10 price points. */
@@ -24,6 +25,7 @@ export const LSF_DEFAULT_SETTINGS: LsfSettings = {
   fibAnchor: 'PD',
   exitTarget: 2,
   breakEvenAtR: 1,
+  slTrail: false,
 };
 
 /**
@@ -96,5 +98,6 @@ export function resolveLsfSettings(params: Partial<Record<string, number>> = {})
     fibAnchor: read('fibAnchorPd') >= 1 ? 'PD' : 'DAY',
     exitTarget: Math.round(clamp(read('exitTarget'), 1, 4)),
     breakEvenAtR: clamp(read('breakEvenAtR'), 0, 50),
+    slTrail: slTrailOn(params),
   };
 }

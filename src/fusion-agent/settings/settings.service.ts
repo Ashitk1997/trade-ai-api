@@ -1,6 +1,7 @@
 import { Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { ConfigService } from '@nestjs/config';
 import { User } from '../../users/user.schema';
 import { SymbolAccessService } from '../../symbols/symbol-access.service';
@@ -56,6 +57,8 @@ export class SettingsService {
     @InjectModel(User.name) private readonly users: Model<User>,
     private readonly config: ConfigService,
     @Optional() private readonly symbolAccess?: SymbolAccessService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   private validTfs(tfs: string[]): string[] {
@@ -76,6 +79,15 @@ export class SettingsService {
   async ownerDeliveryChatId(ownerId: string): Promise<string> {
     const doc = await this.getOrCreate(ownerId);
     return this.deliveryChatId(doc.telegramChatId);
+  }
+
+  /** May this account send to Telegram: allowed by the platform owner. */
+  async telegramOpen(ownerId: string): Promise<boolean> {
+    return (await this.rules?.telegram(ownerId)) ?? true;
+  }
+
+  async assertTelegram(ownerId: string): Promise<void> {
+    await this.rules?.assertTelegram(ownerId);
   }
 
   newsBroadcastChatId(row: { telegramChatId?: string | null; newsTelegramChatId?: string | null }): string {
@@ -108,7 +120,7 @@ export class SettingsService {
     let anyChat = false;
     for (const row of rows) {
       const chat = this.newsBroadcastChatId(row);
-      if (!chat) continue;
+      if (!chat || !(await this.telegramOpen(row.ownerId))) continue;
       anyChat = true;
       const symbols = symbolsFor(await this.symbolView(row.ownerId));
       if (!symbols) continue;
@@ -206,7 +218,7 @@ export class SettingsService {
     const out: IntelCautionTelegramRecipient[] = [];
     for (const row of rows) {
       const chat = this.newsBroadcastChatId(row);
-      if (!chat) continue;
+      if (!chat || !(await this.telegramOpen(row.ownerId))) continue;
       out.push({
         ownerId: row.ownerId,
         chatId: chat,
@@ -219,6 +231,8 @@ export class SettingsService {
 
   async update(ownerId: string, dto: UpdateAlertSettingsDto | UpdateFusionAlertSettingsDto): Promise<AlertSettingsDocument> {
     const doc = await this.getOrCreate(ownerId);
+    await this.rules?.assertChat(ownerId, dto.telegramChatId, doc.telegramChatId);
+    await this.rules?.assertChat(ownerId, dto.newsTelegramChatId, doc.newsTelegramChatId);
     if (dto.defaultAlertTimeframes?.length) {
       doc.defaultAlertTimeframes = this.validTfs(dto.defaultAlertTimeframes);
     }

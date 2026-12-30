@@ -1,3 +1,4 @@
+import type { StrategyAccessService } from '../../access/strategy-access.service';
 import 'reflect-metadata';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose, { Connection, Model } from 'mongoose';
@@ -44,6 +45,17 @@ const ONE_TARGET: Strategy = {
     return last && last.close > 100 ? { side: 'BUY', entry: 101, stopLoss: 95, target: 113, barTime: last.time } : null;
   },
 };
+
+/** The owner's switches as the services ask them. */
+const switches = { off: [] as string[], telegram: true };
+const rules = {
+  of: async () => ({ owner: false, telegram: switches.telegram, allows: (_market: string, id: string) => !switches.off.includes(id) }),
+  allows: async (_owner: string, _market: string, id: string) => !switches.off.includes(id),
+  telegram: async () => switches.telegram,
+  assertStrategy: async (_owner: string, _market: string, id: string) => { if (switches.off.includes(id)) throw new Error('STRATEGY_OFF'); },
+  assertTelegram: async () => { if (!switches.telegram) throw new Error('TELEGRAM_OFF'); },
+  assertChat: async (_owner: string, next?: string) => { if (next && !switches.telegram) throw new Error('TELEGRAM_OFF'); },
+} as unknown as StrategyAccessService;
 
 describe('India Index Strategies alerts', () => {
   let mongo: MongoMemoryServer;
@@ -106,7 +118,7 @@ describe('India Index Strategies alerts', () => {
     signals = connection.model(AlertSignal.name, AlertSignalSchema);
     service = new AlertsService(
       channels, settings, signals, access as unknown as AlertAccessService, sender as unknown as AlertSender,
-      upstox as unknown as UpstoxIndex,
+      upstox as unknown as UpstoxIndex, rules,
     );
     await Promise.all([channels.init(), settings.init(), signals.init()]);
   });
@@ -125,13 +137,40 @@ describe('India Index Strategies alerts', () => {
     upstox.liveCandles.mockClear();
     engine = new AlertEngineService(
       channels, settings, signals, upstox as unknown as UpstoxIndex, brokers as unknown as BrokerRegistry,
-      access as unknown as AlertAccessService, sender as unknown as AlertSender,
+      access as unknown as AlertAccessService, sender as unknown as AlertSender, rules,
     );
+    Object.assign(switches, { off: [], telegram: true });
   });
 
   const addSetting = (extra: Partial<AlertSetting> = {}) => settings.create({
     ownerId: 'u1', strategyId: TEST_STRATEGY.id, underlying: 'NIFTY', timeframe: 5, slBufferPoints: 0, enabled: true,
     telegramChatId: '', lastBarTime: 0, ...extra,
+  });
+
+  it('owner switch: a strategy that is off makes no setup and is not on the page; without Telegram settings nothing is sent', async () => {
+    await channels.create({ ownerId: 'u1', telegramChatId: '-100123' });
+    await addSetting();
+    market.bars = [bar('09:50', 99), bar('09:55', 102)];
+    switches.off = [TEST_STRATEGY.id];
+    await engine.tick(ist('10:00:05'));
+    expect(await signals.countDocuments()).toBe(0);
+    expect((await settings.findOne().lean())!.lastError).toMatch(/switched off by the platform owner/);
+    const page = await service.overview('u1');
+    expect(page.settings).toEqual([]);
+    expect(page.options.strategies.map(({ id }) => id)).not.toContain(TEST_STRATEGY.id);
+
+    Object.assign(switches, { off: [], telegram: false });
+    await settings.updateMany({}, { $set: { lastBarTime: 0 } });
+    await engine.tick(ist('10:00:06'));
+    expect((await signals.findOne().lean())!.status).toBe('WAITING');
+    expect(sent).toHaveLength(0);
+    await expect(service.setChannel('u1', { telegramChatId: '-1009' })).rejects.toThrow('TELEGRAM_OFF');
+
+    // Switched off while it waits for the entry: cancelled.
+    switches.off = [TEST_STRATEGY.id];
+    market.spot = 101.5;
+    await engine.tick(ist('10:00:20'));
+    expect((await signals.findOne().lean())!).toMatchObject({ status: 'CANCELLED', exitReason: 'STOPPED' });
   });
 
   it('sends setup, entry with the ATM option, TP1 and exit, each once', async () => {

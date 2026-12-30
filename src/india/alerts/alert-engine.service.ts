@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
+import { STRATEGY_OFF } from '../../access/strategy-access.util';
 import { UpstoxIndex } from '../backtest/upstox-index';
 import { BrokerRegistry } from '../broker/broker.registry';
 import { OptionContract, Underlying } from '../broker/broker.types';
@@ -42,6 +44,8 @@ export class AlertEngineService {
     private readonly brokers: BrokerRegistry,
     private readonly access: AlertAccessService,
     private readonly sender: AlertSender,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   async prepare(): Promise<void> {
@@ -110,9 +114,14 @@ export class AlertEngineService {
   }
 
   private async followWaiting(signal: AlertSignalDocument, spot: number | undefined, now: number) {
+    const waiting = { _id: signal._id, status: 'WAITING' as const };
+    if (this.rules && !(await this.rules.allows(signal.ownerId, 'INDIA', signal.strategyId))) {
+      // Switched off by the owner: a setup that has not entered yet ends without a message.
+      await this.signals.updateOne(waiting, { $set: { status: 'CANCELLED', exitReason: 'STOPPED', exitAt: new Date(now * 1000) } }).exec();
+      return;
+    }
     const decision = decideWaiting(signal, spot, now);
     if (decision === 'WAIT') return;
-    const waiting = { _id: signal._id, status: 'WAITING' as const };
     if (decision !== 'ENTER') {
       const done = await this.signals.findOneAndUpdate(
         waiting, { $set: { status: 'CANCELLED', exitReason: decision, exitAt: new Date(now * 1000) } }, { returnDocument: 'after' },
@@ -196,9 +205,15 @@ export class AlertEngineService {
 
   /** The free group of the signal's user, when its setting sends entries there. */
   private async freeChat(signal: AlertSignal): Promise<string> {
+    if (!(await this.telegramOpen(signal.ownerId))) return '';
     const row = await this.settings.findById(signal.settingId).lean().exec();
     if (row?.sendFree === false) return '';
     return (await this.channels.findOne({ ownerId: signal.ownerId }).lean().exec())?.freeChatId ?? '';
+  }
+
+  /** Without the owner's permission nothing goes to Telegram; the signals stay on the page. */
+  private async telegramOpen(ownerId: string): Promise<boolean> {
+    return (await this.rules?.telegram(ownerId)) ?? true;
   }
 
   private async premiumLink(ownerId: string): Promise<string> {
@@ -217,6 +232,7 @@ export class AlertEngineService {
     if (reached < 1 || reached <= signal.freeStep) {
       if (ltp < target || signal.freeMessageId === undefined) return;
     }
+    if (!(await this.telegramOpen(signal.ownerId))) return;
     let link: string | undefined;
     if (signal.freeMessageId === undefined) {
       const claimed = await this.signals.findOneAndUpdate(
@@ -240,6 +256,7 @@ export class AlertEngineService {
   }
 
   private async freeTarget(signal: AlertSignalDocument, price: number, link?: string): Promise<void> {
+    if (!(await this.telegramOpen(signal.ownerId))) return;
     const claimed = await this.signals.updateOne({ _id: signal._id, freeDone: false }, { $set: { freeDone: true } }).exec();
     if (!claimed.modifiedCount) return;
     await this.sender.post(
@@ -311,6 +328,10 @@ export class AlertEngineService {
         await this.settings.updateOne(
           { _id: row._id }, { $set: { lastBarTime: due, lastError: 'Your plan does not include India strategy alerts.' } },
         ).exec();
+        continue;
+      }
+      if (this.rules && !(await this.rules.allows(row.ownerId, 'INDIA', row.strategyId))) {
+        await this.settings.updateOne({ _id: row._id }, { $set: { lastBarTime: due, lastError: STRATEGY_OFF } }).exec();
         continue;
       }
       if (!fetched.has(key)) {
@@ -408,6 +429,10 @@ export class AlertEngineService {
    */
   private async notify(signal: AlertSignalDocument, text: string, known?: AlertSettingDocument | null): Promise<void> {
     const row = known ?? await this.settings.findById(signal.settingId).exec();
+    if (!(await this.telegramOpen(signal.ownerId))) {
+      if (row?.lastError) await this.settings.updateOne({ _id: row._id }, { $set: { lastError: '' } }).exec();
+      return;
+    }
     const chat = signal.paidChatId || row?.telegramChatId
       || (await this.channels.findOne({ ownerId: signal.ownerId }).lean().exec())?.telegramChatId || '';
     const id = chat ? await this.sender.post(chat, text, signal.paidChatId === chat ? signal.paidMessageId || undefined : undefined) : null;

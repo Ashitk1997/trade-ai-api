@@ -23,6 +23,8 @@ import {
   resolveBacktestRunPreset,
   scalpStopTimeframe,
 } from './backtest-report';
+import { GOLD_EMA_ID, GOLD_EMA_LIVE_BARS, goldEmaStopProblem } from './gold-ema.strategy';
+import { evaluateStrategyLive } from './live-strategy-evaluation';
 import { ICHIMOKU_LIVE_BARS } from './ichimoku-cloud.live';
 import { FVG_IFVG_ID, FVG_LIVE_BARS } from './fvg/fvg-ifvg.strategy';
 import { mergedStrategyCatalog, mergeStrategyParams, STRATEGY_CATALOG, visibleStrategyCatalog, VISIBLE_STRATEGY_IDS } from './strategy-catalog';
@@ -218,6 +220,9 @@ export class StrategiesService {
     if (input.profitProtection && basePreset.strategyId === 'ICHIMOKU_CLOUD') {
       throw new BadRequestException('Ichimoku Cloud has its own exit: turn profit protection off for this backtest.');
     }
+    if (input.profitProtection && basePreset.strategyId === GOLD_EMA_ID) {
+      throw new BadRequestException('Gold 40/75 EMA has its own exit: turn profit protection off for this backtest.');
+    }
     const preset = applyBacktestRunOptions(basePreset, {
       timeframe: input.timeframe,
       bothTimeframes: input.bothTimeframes,
@@ -230,6 +235,8 @@ export class StrategiesService {
     const account = await this.resolveChartMt5Account(ownerId, input.accountId);
     const historyTelemetry = { usedPublicFallback: false };
     const params = mergeStrategyParams(preset.strategyId, input.params);
+    const stopProblem = goldEmaStopProblem(preset.strategyId, params);
+    if (stopProblem) throw new BadRequestException(stopProblem);
     const runPreset = preset;
     const emaDepth = runPreset.strategyId === 'EMA_200_CROSS' ? EMA_200_BACKTEST_HISTORY_BARS : undefined;
     const load = (timeframe: number, requestedMax?: number) => {
@@ -546,147 +553,13 @@ export class StrategiesService {
     const account = await this.requireConnectedAccount(ownerId, input.accountId);
     const params = mergeStrategyParams(input.strategyId, input.params) as StrategyParams;
     const tick = await this.connections.symbolInfoTick(account.platform, account.terminalId!, input.symbol.trim());
-    let bars: PriceBar[] | undefined;
-    let smcBars;
-    if (isSmcGoldStrategy(input.strategyId)) {
-      smcBars = await this.loadSmc(account, input.symbol);
-    } else if (input.strategyId === 'LIQUIDITY_SWEEP') {
-      const tf = input.timeframe ?? 15;
-      const sweepBars = await loadSweepBarSet(
-        (timeframe, maxBars) => this.loadBars(account, input.symbol, timeframe, maxBars),
-      );
-      const evaluation = evaluateLiveSignal({
-        strategyId: input.strategyId,
-        params,
-        symbol: input.symbol.trim(),
-        ask: tick.ask,
-        bid: tick.bid,
-        sweepBars,
-        sweepTimeframe: tf,
-      });
-      return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (
-      input.strategyId === 'GOLD_SCALP'
-      || input.strategyId === 'GOLD_SCALP_2H4'
-      || input.strategyId === 'GOLD_SCALP_SWEEP'
-    ) {
-      const goldScalpBars = await loadGoldScalpBarSet((tf, max) => this.loadBars(account, input.symbol, tf, max));
-      bars = goldScalpBars.h4;
-      const evaluation = evaluateLiveSignal({
-        strategyId: input.strategyId,
-        params,
-        symbol: input.symbol.trim(),
-        ask: tick.ask,
-        bid: tick.bid,
-        bars,
-        goldScalpBars,
-      });
-      return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (input.strategyId === 'GOLD_SCALP_H1') {
-      const goldScalpH1Bars = await loadGoldScalpH1BarSet((tf, max) => this.loadBars(account, input.symbol, tf, max));
-      bars = goldScalpH1Bars.h1;
-      const evaluation = evaluateLiveSignal({
-        strategyId: input.strategyId,
-        params,
-        symbol: input.symbol.trim(),
-        ask: tick.ask,
-        bid: tick.bid,
-        bars,
-        goldScalpH1Bars,
-      });
-      return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (input.strategyId === 'GOLD_SCALP_M5') {
-      const goldScalpM5Bars = await loadGoldScalpM5BarSet((tf, max) => this.loadBars(account, input.symbol, tf, max));
-      bars = goldScalpM5Bars.m5;
-      const evaluation = evaluateLiveSignal({
-        strategyId: input.strategyId,
-        params,
-        symbol: input.symbol.trim(),
-        ask: tick.ask,
-        bid: tick.bid,
-        bars,
-        goldScalpM5Bars,
-      });
-      return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (isXauusdMrpcStrategyId(input.strategyId)) {
-      const xauusdMrpcScalpBars = await loadXauusdMrpcScalpBarSet(
-        (tf, max) => this.loadBars(account, input.symbol, tf, max),
-      );
-      bars = isXauusdMrpcSwingStrategyId(input.strategyId)
-        ? mrpcSwingDisplayBars(xauusdMrpcScalpBars, input.strategyId)
-        : xauusdMrpcScalpBars.m5;
-      const evaluation = evaluateLiveSignal({
-        strategyId: input.strategyId,
-        params,
-        symbol: input.symbol.trim(),
-        ask: tick.ask,
-        bid: tick.bid,
-        bars,
-        xauusdMrpcScalpBars,
-      });
-      return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (input.strategyId === 'SMART_SR_BREAKOUT') {
-      const mtfTrendBars = await loadSmartSrBarSet((tf, max) => this.loadBars(account, input.symbol, tf, max));
-      const chartTf = input.timeframe ?? 15;
-      const evaluation = evaluateLiveSignal({
-        strategyId: input.strategyId,
-        params,
-        symbol: input.symbol.trim(),
-        ask: tick.ask,
-        bid: tick.bid,
-        bars: chartBarsForSmartSr(mtfTrendBars, chartTf),
-        mtfTrendBars,
-        sweepTimeframe: chartTf,
-      });
-      return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (input.strategyId === 'EMA_200_CROSS') {
-      const [m5, m15] = await Promise.all([
-        this.loadBars(account, input.symbol, 5, 300),
-        this.loadBars(account, input.symbol, 15, 300),
-      ]);
-      bars = input.timeframe === 15 ? m15 : m5;
-      const evaluation = evaluateLiveSignal({
-        strategyId: input.strategyId,
-        params,
-        symbol: input.symbol.trim(),
-        ask: tick.ask,
-        bid: tick.bid,
-        bars,
-        emaBars: { m5, m15 },
-      });
-      return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (usesPdDayBars(input.strategyId)) {
-      const pdBars = await loadPdFvgFibVpBarSet(
-        (tf, max) => this.loadBars(account, input.symbol, tf, max),
-      );
-      bars = pdBars.m15;
-      const evaluation = evaluateLiveSignal({
-        strategyId: input.strategyId,
-        params,
-        symbol: input.symbol.trim(),
-        ask: tick.ask,
-        bid: tick.bid,
-        bars: pdBars.m15,
-        d1Bars: pdBars.d1,
-        smcBars,
-      });
-      return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
-    } else if (input.strategyId !== 'AI_MOMENTUM') {
-      const history = input.strategyId === 'ICHIMOKU_CLOUD' ? ICHIMOKU_LIVE_BARS : input.strategyId === FVG_IFVG_ID ? FVG_LIVE_BARS : input.maxBars ?? (input.strategyId === 'SILVER_BULLET' && (input.timeframe ?? 5) <= 1
-        ? 960
-        : input.strategyId === 'SIDEWAYS_BREAKOUT' || input.strategyId === 'SIDEWAYS_BREAKOUT_V2' || input.strategyId === 'SIDEWAYS_BREAKOUT_V3' || input.strategyId === 'VOLATILITY_BREAKOUT' || input.strategyId === 'BREAKOUT_RETEST_FIB' || input.strategyId === 'SILVER_BULLET' || input.strategyId === 'XAUUSD_SESSION_BREAKOUT' || input.strategyId === 'RANGE_TRADING'
-          ? 300
-          : 120);
-      bars = await this.loadBars(account, input.symbol, input.timeframe ?? 5, history);
-    }
-    const evaluation = evaluateLiveSignal({
+    const { evaluation } = await evaluateStrategyLive({
       strategyId: input.strategyId,
-      params,
       symbol: input.symbol.trim(),
-      ask: tick.ask,
-      bid: tick.bid,
-      bars,
-      smcBars,
+      timeframe: input.timeframe ?? resolveBacktestRunPreset(input.strategyId).timeframe,
+      params,
+      tick,
+      load: (timeframe, maxBars) => this.loadBars(account, input.symbol, timeframe, maxBars),
     });
     return toForwardTestResult(input.strategyId, input.symbol.trim(), evaluation, tick);
   }

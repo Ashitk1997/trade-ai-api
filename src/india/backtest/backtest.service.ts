@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { BrokerRegistry } from '../broker/broker.registry';
 import { IndiaAccessService } from '../common/india-access.service';
 import { AccountsService } from '../engine/accounts.service';
@@ -29,6 +30,8 @@ export class BacktestService {
     private readonly brokers: BrokerRegistry,
     private readonly access: IndiaAccessService,
     private readonly upstox: UpstoxIndex,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   /** What a new backtest would be measured in now, or null when there is no source of prices. */
@@ -81,6 +84,7 @@ export class BacktestService {
       }
     }
     for (const strategy of input.strategies) {
+      await this.rules?.assertStrategy(ownerId, 'INDIA', strategy.strategyId);
       const problem = settingsProblem(strategy.strategyId, strategy.timeframe, input.lots, strategy, true);
       if (problem) throw new BadRequestException(problem);
     }

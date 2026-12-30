@@ -1,6 +1,7 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { LlmService } from '../../fusion-agent/llm/llm.service';
 import { AlertChannel } from '../alerts/alert.schemas';
 import { DEFAULT_LOT_SIZE } from '../alerts/alert-report';
@@ -12,11 +13,12 @@ import { IndiaAccessService } from '../common/india-access.service';
 import { INDIA_CONNECTION } from '../india-database.module';
 import { isSessionOpen, istClock, lastClosedBarStart, SESSION_CLOSE } from '../market/session';
 import { fusionAlertText, fusionExitText, fusionReportText, fusionTarget1Text } from './fusion-messages';
+import { fusionReportCaption, fusionReportPng } from './fusion-report';
 import { fusionExit, fusionResult, fusionStats } from './fusion-trades';
 import {
   atr, combine, indexLevels, newsScore, NewsPart, optionScore, OptionPart, technicalScore,
 } from './fusion-scores';
-import {
+import { type FusionMessage,
   AlertUntil, DEFAULT_ALERT_UNTIL, DEFAULT_FUSION_INDICES, FusionExitReason, IndiaFusionSetting, IndiaFusionSnapshot, IndiaFusionTrade,
 } from './fusion.schema';
 import { shouldAlert, untilSeconds } from './fusion-rules';
@@ -68,6 +70,8 @@ export class FusionService {
     private readonly sender: AlertSender,
     @Optional() private readonly llm?: LlmService,
     @Optional() private readonly access?: IndiaAccessService,
+    /** Who may send to Telegram. Tests leave it out: everybody. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   /** Owners who may get alerts now: staff, and customers whose plan includes India Fusion AI. */
@@ -129,18 +133,29 @@ export class FusionService {
     const saved = await this.snapshots.create({ ...data, source: 'SCAN', alerted: false });
     if (!alert) return;
     if (open) await this.closeTrade(open, 'REVERSED', now);
-    const messages: Array<{ chatId: string; messageId: number }> = [];
+    const messages: FusionMessage[] = [];
+    /** Owners without Telegram settings see the alert on their page only. */
+    let onPageOnly = false;
     const text = fusionAlertText(data);
     for (const owner of targets) {
+      if (!(await this.telegramOpen(owner.ownerId))) {
+        onPageOnly = true;
+        await this.settings.updateOne({ ownerId: owner.ownerId }, { lastError: '' }).exec();
+        continue;
+      }
       const chat = await this.chatOf(owner);
       const messageId = chat ? await this.sender.post(chat, text) : null;
-      if (chat && messageId !== null) messages.push({ chatId: chat, messageId });
+      if (chat && messageId !== null) messages.push({ ownerId: owner.ownerId, chatId: chat, messageId });
       await this.settings.updateOne({ ownerId: owner.ownerId }, {
         lastError: messageId !== null ? '' : chat ? 'Telegram did not take the alert.' : 'No Telegram chat: set one here or in India alerts.',
       }).exec();
     }
-    if (messages.length) await this.snapshots.updateOne({ _id: saved._id }, { alerted: true }).exec();
+    if (messages.length || onPageOnly) await this.snapshots.updateOne({ _id: saved._id }, { alerted: true }).exec();
     await this.openTrade(data, String(saved._id), messages, now);
+  }
+
+  private async telegramOpen(ownerId: string): Promise<boolean> {
+    return (await this.rules?.telegram(ownerId)) ?? true;
   }
 
   private async chatOf(owner: Pick<IndiaFusionSetting, 'ownerId' | 'telegramChatId'>): Promise<string> {
@@ -149,7 +164,7 @@ export class FusionService {
 
   /** Paper-buys the alert's ATM option at its price now. Without an option or a price there is no trade. */
   private async openTrade(
-    data: FusionSnapshotData, snapshotId: string, messages: Array<{ chatId: string; messageId: number }>, now: number,
+    data: FusionSnapshotData, snapshotId: string, messages: FusionMessage[], now: number,
   ): Promise<void> {
     const plan = data.plan;
     if (!plan?.strike || !plan.optionType || !plan.optionKey || !data.expiry) {
@@ -238,8 +253,10 @@ export class FusionService {
     if (closed) await this.reply(closed.messages, fusionExitText(closed));
   }
 
-  private async reply(messages: Array<{ chatId: string; messageId: number }>, text: string): Promise<void> {
-    for (const { chatId, messageId } of messages) await this.sender.post(chatId, text, messageId);
+  private async reply(messages: FusionMessage[], text: string): Promise<void> {
+    for (const { ownerId, chatId, messageId } of messages) {
+      if (!ownerId || (await this.telegramOpen(ownerId))) await this.sender.post(chatId, text, messageId);
+    }
   }
 
   /** After 15:30, once a day per owner: that day's paper trades of the owner's indices. Nothing on a day without trades. */
@@ -254,13 +271,24 @@ export class FusionService {
       const trades = await this.trades.find({ tradingDay: clock.day, status: 'CLOSED' }).sort({ entryAt: 1 }).lean().exec();
       for (const owner of owners) {
         const mine = trades.filter((trade) => owner.underlyings.includes(trade.underlying));
-        const chat = mine.length ? await this.chatOf(owner) : '';
-        if (chat) await this.sender.send(chat, fusionReportText(clock.day, mine));
+        const chat = mine.length && (await this.telegramOpen(owner.ownerId)) ? await this.chatOf(owner) : '';
+        if (chat) await this.sendReport(chat, clock.day, mine);
         await this.settings.updateOne({ ownerId: owner.ownerId }, { reportDay: clock.day }).exec();
       }
     } finally {
       this.reporting = false;
     }
+  }
+
+  /** The day's report as a picture, like the India alerts report; as text when the picture could not be sent. */
+  private async sendReport(chat: string, day: string, trades: IndiaFusionTrade[]): Promise<void> {
+    const sent = await fusionReportPng(day, trades)
+      .then((png) => this.sender.sendPhoto(chat, png, fusionReportCaption(day, trades), `india-fusion-ai-${day}.png`))
+      .catch((error) => {
+        this.logger.warn(`Fusion report picture: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
+      });
+    if (!sent) await this.sender.send(chat, fusionReportText(day, trades));
   }
 
   /** Scores one index now. Fails only without candles; the option chain and the news are left out when missing. */
@@ -369,6 +397,7 @@ export class FusionService {
   }
 
   async saveSetting(ownerId: string, change: Partial<Omit<FusionSettingView, 'lastError'>>, staff?: boolean): Promise<FusionSettingView> {
+    if (change.telegramChatId?.trim()) await this.rules?.assertChat(ownerId, change.telegramChatId, (await this.setting(ownerId)).telegramChatId);
     const update: Record<string, unknown> = { ...change, ...(staff === undefined ? {} : { staff }) };
     if (change.underlyings) update.underlyings = UNDERLYINGS.filter((underlying) => change.underlyings!.includes(underlying));
     if (change.telegramChatId !== undefined) update.telegramChatId = change.telegramChatId.trim();

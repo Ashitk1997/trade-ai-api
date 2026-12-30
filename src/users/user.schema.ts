@@ -75,6 +75,14 @@ export class User {
   /** Symbols this user switched off (from the owner's enabled list). New trades on them are refused. */
   @Prop({ type: [String], default: undefined })
   disabledSymbols?: string[];
+
+  /** Owner's exceptions to the strategy list for everybody ("FOREX:GOLD_SCALP"). */
+  @Prop({ type: [{ _id: false, key: { type: String, required: true }, enabled: { type: Boolean, required: true } }], default: undefined })
+  strategyOverrides?: Array<{ key: string; enabled: boolean }>;
+
+  /** The owner opened the Telegram group settings for this customer. Missing = closed. */
+  @Prop()
+  telegramSettings?: boolean;
 }
 
 export const UserSchema = SchemaFactory.createForClass(User);

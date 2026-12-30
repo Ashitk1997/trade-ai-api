@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
 import { CANDLESTICK_AUTO_TRADE_COMMENT } from '../auto-trade/auto-trade-order.constants';
+import { partialCloseVolume } from '../auto-trade/profit-protect.util';
 import { mergeLiveStrategyParams } from '../auto-trade/auto-trade-trailing.util';
 import { BrokerAccountService } from '../brokers/broker-account.service';
 import { defaultCandlestickStrategyConfig } from '../candlestick-strategies/candlestick-strategy.catalog';
@@ -12,8 +13,11 @@ import { RiskRewardCalculationService } from '../candlestick-strategies/core/ris
 import { SwingDetectionService } from '../candlestick-strategies/core/swing-detection.service';
 import { TimeframeBasedSlService } from '../candlestick-strategies/core/timeframe-sl.service';
 import { SignalGenerationEngine } from '../candlestick-strategies/engines/signal-generation.engine';
+import { StrategyAccessService } from '../access/strategy-access.service';
+import { STRATEGY_OFF } from '../access/strategy-access.util';
 import { AlertSender } from '../india/alerts/alert-sender.service';
 import { evaluateStrategyLive } from '../strategies/live-strategy-evaluation';
+import { slTrailReached, slTrailStep } from '../strategies/sl-trail';
 import { StrategyId } from '../strategies/strategy.types';
 import { ForexAlertAccess } from './forex-alert-access.service';
 import { forexFreeText, forexText } from './forex-alert-messages';
@@ -32,6 +36,8 @@ const SCAN_EVERY_S = 20;
 /** A waiting setup ends after this many of its candles. */
 const WAIT_CANDLES = 10;
 const PLAN_CHECK_MS = 60_000;
+/** SL trail: after this many refusals the lot is held whole; its SL still moves. */
+const STEP_TRIES = 3;
 
 type NewSignal = Pick<ForexAlertSignal, 'side' | 'entry' | 'stop' | 'target1' | 'target1Own' | 'target' | 'target3' | 'entryType' | 'key'>
   & { expiresAt?: number };
@@ -63,6 +69,8 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
     private readonly access: ForexAlertAccess,
     private readonly sender: AlertSender,
     private readonly brokerAccounts: BrokerAccountService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {
     const pip = new PipCalculationService();
     const rr = new RiskRewardCalculationService(pip);
@@ -86,6 +94,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
     this.running = true;
     try {
       await this.follow(now);
+      await this.followMt5Steps(now);
       if (isMarketOpen(now) && now - this.lastScan >= SCAN_EVERY_S) {
         this.lastScan = now;
         await this.scan(now);
@@ -119,9 +128,14 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async followWaiting(signal: ForexAlertSignalDocument, tick: Tick, now: number) {
+    const waiting = { _id: signal._id, status: 'WAITING' as const };
+    if (this.rules && !(await this.rules.allows(signal.ownerId, 'FOREX', signal.strategyId))) {
+      // Switched off by the owner: a setup that has not entered yet ends without a message.
+      await this.signals.updateOne(waiting, { $set: { status: 'CANCELLED', exitReason: 'STOPPED', exitAt: new Date(now * 1000) } }).exec();
+      return;
+    }
     const decision = decideWaiting(signal, tick, now);
     if (decision === 'WAIT') return;
-    const waiting = { _id: signal._id, status: 'WAITING' as const };
     if (decision !== 'ENTER') {
       const done = await this.signals.findOneAndUpdate(
         waiting, { $set: { status: 'CANCELLED', exitReason: decision, exitAt: new Date(now * 1000) } }, { returnDocument: 'after' },
@@ -170,9 +184,15 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
 
   /** The free group of the signal's user, when its setting sends entries there. */
   private async freeChat(signal: ForexAlertSignal): Promise<string> {
+    if (!(await this.telegramOpen(signal.ownerId))) return '';
     const row = isValidObjectId(signal.settingId) ? await this.settings.findById(signal.settingId).lean().exec() : null;
     if (row?.sendFree === false) return '';
     return (await this.channels.findOne({ ownerId: signal.ownerId }).lean().exec())?.freeChatId ?? '';
+  }
+
+  /** Without the owner's permission nothing goes to Telegram; the signals stay on the page. */
+  private async telegramOpen(ownerId: string): Promise<boolean> {
+    return (await this.rules?.telegram(ownerId)) ?? true;
   }
 
   private async premiumLink(ownerId: string): Promise<string> {
@@ -186,7 +206,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
   private async followFree(signal: ForexAlertSignalDocument, tick: Tick): Promise<void> {
     const stepPips = freeStepPips(signal.symbol);
     const reached = Math.floor(pipsOf(signal, markOf(signal, tick)) / stepPips);
-    if (reached < 1 || reached <= signal.freeStep) return;
+    if (reached < 1 || reached <= signal.freeStep || !(await this.telegramOpen(signal.ownerId))) return;
     if (signal.freeMessageId === undefined) {
       const claimed = await this.signals.findOneAndUpdate(
         { _id: signal._id, freeMessageId: { $exists: false } }, { $set: { freeMessageId: 0 } }, { returnDocument: 'after' },
@@ -209,6 +229,7 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async freeTarget(signal: ForexAlertSignalDocument, level: number): Promise<void> {
+    if (!(await this.telegramOpen(signal.ownerId))) return;
     const claimed = await this.signals.updateOne({ _id: signal._id, freeDone: false }, { $set: { freeDone: true } }).exec();
     if (!claimed.modifiedCount) return;
     await this.sender.post(
@@ -231,13 +252,78 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
           symbol: row.symbol, side: signal.side, volume: Math.min(Math.max(row.lots ?? 0.01, 0.01), 100),
           stopLoss: signal.stop, takeProfit: signal.target, comment: CANDLESTICK_AUTO_TRADE_COMMENT,
         });
-        set = placed.execution.order ? { mt5Ticket: placed.execution.order } : { mt5Error: 'The broker returned no ticket.' };
+        set = placed.execution.order ? {
+          mt5Ticket: placed.execution.order,
+          ...(row.slTrail ? {
+            mt5AccountId: row.accountId, mt5Lots: Math.min(Math.max(row.lots ?? 0.01, 0.01), 100),
+            mt5StepTarget: slTrailStep(signal.symbol, signal.entry, signal.target, signal.target),
+          } : {}),
+        } : { mt5Error: 'The broker returned no ticket.' };
       } catch (error) {
         set = { mt5Error: error instanceof Error ? error.message : String(error) };
       }
     }
     await this.signals.updateOne({ _id: signal._id }, { $set: set }).exec();
     if (set.mt5Error) await this.settings.updateOne({ _id: row._id }, { $set: { lastError: `MT5 order: ${set.mt5Error}` } }).exec();
+  }
+
+  /**
+   * SL trail of candlestick MT5 orders (strategies/sl-trail.ts): halfway to the target half is closed and the SL of the
+   * rest moves to the entry. SL and target are at the broker, so the position may outlive the signal; it is followed until
+   * the SL has moved or the position is gone.
+   */
+  private async followMt5Steps(now: number): Promise<void> {
+    if (!isMarketOpen(now)) return;
+    const rows = await this.signals.find({ mt5StepTarget: { $exists: true }, mt5StepDone: { $ne: true } }).exec();
+    for (const signal of rows) {
+      try {
+        await this.followMt5Step(signal);
+      } catch (error) {
+        this.logger.warn(`SL trail of MT5 ticket ${signal.mt5Ticket}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  private async followMt5Step(signal: ForexAlertSignalDocument): Promise<void> {
+    const save = async (set: Partial<ForexAlertSignal>) => {
+      Object.assign(signal, set);
+      await this.signals.updateOne({ _id: signal._id }, { $set: set }).exec();
+    };
+    const mark = markOf(signal, await this.market.tick(signal.symbol));
+    const reached = signal.mt5HalfDone || signal.mt5StepTries || slTrailReached(signal.side, mark, signal.mt5StepTarget!);
+    if (!reached) {
+      // Ended at its SL or target: the position ended there too.
+      if (signal.status === 'CLOSED' && (signal.exitReason === 'STOP_LOSS' || signal.exitReason === 'TARGET')) await save({ mt5StepDone: true });
+      return;
+    }
+    const { ownerId, mt5AccountId: accountId } = signal;
+    const ticket = signal.mt5Ticket!;
+    const { positions } = await this.brokerAccounts.listOpenPositions(ownerId, accountId, { includeAccountSummary: false, fresh: true });
+    const position = positions.find((row) => row.ticket === ticket);
+    if (!position) {
+      // Asked again on the next pass while the account is not connected: then the list is empty too.
+      if (positions.length || signal.status === 'CLOSED') await save({ mt5StepDone: true });
+      return;
+    }
+    if (!signal.mt5HalfDone) {
+      const half = position.volume < signal.mt5Lots! - 0.0005 ? 0 : partialCloseVolume(position.volume, 50);
+      const tries = (signal.mt5StepTries ?? 0) + 1;
+      await save({ mt5StepTries: tries });
+      try {
+        if (half > 0) await this.brokerAccounts.closePosition(ownerId, accountId!, { ticket, volume: half });
+        await save({ mt5HalfDone: true });
+      } catch (error) {
+        this.logger.warn(`SL trail could not close half of MT5 ticket ${ticket}: ${error instanceof Error ? error.message : String(error)}`);
+        if (tries >= STEP_TRIES) await save({ mt5HalfDone: true });
+      }
+    }
+    const entry = position.priceOpen;
+    const dir = signal.side === 'BUY' ? 1 : -1;
+    if ((mark - entry) * dir <= 0) await this.brokerAccounts.closePosition(ownerId, accountId!, { ticket, volume: 0 });
+    else if (!((position.stopLoss ?? 0) > 0) || (position.stopLoss! - entry) * dir < 0) {
+      await this.brokerAccounts.modifyOrder(ownerId, accountId!, { ticket, stopLoss: entry });
+    }
+    if (signal.mt5HalfDone || (mark - entry) * dir <= 0) await save({ mt5StepDone: true });
   }
 
   // ── Finding new signals ─────────────────────────────────────────────────────────────────────────────────────
@@ -292,6 +378,10 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
     if (allowed === null) return;
     if (!allowed) {
       await this.settings.updateOne({ _id: row._id }, { $set: { lastBarTime: closed, lastError: 'Your plan does not include forex strategy alerts.' } }).exec();
+      return;
+    }
+    if (this.rules && !(await this.rules.allows(row.ownerId, 'FOREX', row.strategyId))) {
+      await this.settings.updateOne({ _id: row._id }, { $set: { lastBarTime: closed, lastError: STRATEGY_OFF } }).exec();
       return;
     }
     const strategy = findForexAlertStrategy(row.strategyId);
@@ -387,6 +477,10 @@ export class ForexAlertEngineService implements OnModuleInit, OnModuleDestroy {
    */
   private async notify(signal: ForexAlertSignalDocument, text: string, known?: ForexAlertSettingDocument | null): Promise<void> {
     const row = known ?? (isValidObjectId(signal.settingId) ? await this.settings.findById(signal.settingId).exec() : null);
+    if (!(await this.telegramOpen(signal.ownerId))) {
+      if (row?.lastError) await this.settings.updateOne({ _id: row._id }, { $set: { lastError: '' } }).exec();
+      return;
+    }
     const chat = signal.paidChatId || row?.telegramChatId
       || (await this.channels.findOne({ ownerId: signal.ownerId }).lean().exec())?.telegramChatId || '';
     const id = chat ? await this.sender.post(chat, text, signal.paidChatId === chat ? signal.paidMessageId || undefined : undefined) : null;

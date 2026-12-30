@@ -112,3 +112,34 @@ describe('India Fusion backtest', () => {
     expect(Buffer.from(pdf.data, 'base64').subarray(0, 5).toString('latin1')).toBe('%PDF-');
   });
 });
+
+describe('India Fusion backtest with the SL trail', () => {
+  /** The rising part goes a little beyond TP1 and falls back; every price is TP2 at most when `far`. */
+  const prices = (after: number): Bar[] => {
+    const plain = minutes();
+    const [first] = run();
+    return plain.map((bar) => {
+      if (first.target1At === undefined || bar.time <= first.target1At || istClock(bar.time).day !== TEST_DAY) return bar;
+      const price = first.spotEntry + after;
+      return { time: bar.time, open: price, high: price + 0.5, low: price - 0.5, close: price };
+    });
+  };
+  const test = (bars: Bar[], slTrail?: boolean) => simulateFusion({
+    underlying: 'NIFTY', minutes: bars, from: TEST_DAY, to: TEST_DAY, alertUntil: '15:15', lotSize: 65, vixAt: () => 14, slTrail,
+  });
+
+  it('after TP1 a fall below the entry is sold at the entry; without it the trade goes on to the SL', () => {
+    const bars = prices(-1);
+    const [on] = test(bars, true);
+    expect(on).toMatchObject({ exitReason: 'BREAKEVEN', spotPoints: 0, r: 0 });
+    expect(on.spotExit).toBe(on.spotEntry);
+    const [off] = test(bars);
+    expect(off.entryAt).toBe(on.entryAt);
+    expect(off.exitReason).not.toBe('BREAKEVEN');
+    expect(off.exitAt).toBeGreaterThan(on.exitAt);
+  });
+
+  it('a trade that goes to TP2 is the same', () => {
+    expect(test(minutes(), true)[0]).toEqual(run()[0]);
+  });
+});

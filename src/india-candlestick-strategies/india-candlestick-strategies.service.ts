@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import {
   CandlestickStrategyId,
   CandlestickStrategyConfig,
@@ -51,6 +52,8 @@ export class IndiaCandlestickStrategiesService {
     private readonly sl: TimeframeBasedSlService,
     private readonly tp: DynamicTakeProfitService,
     private readonly rr: RiskRewardCalculationService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {
     this.engine = new SignalGenerationEngine(this.pip, this.sl, this.tp, this.rr);
   }
@@ -106,6 +109,8 @@ export class IndiaCandlestickStrategiesService {
     const ownerOid = new Types.ObjectId(ownerId);
     const existing = await this.configs.findOne({ ownerId: ownerOid, strategyId }).lean().exec();
     const prev = existing ? this.mapConfigRow(existing) : base;
+    if (input.enabled && !prev.enabled) await this.rules?.assertStrategy(ownerId, 'INDIA', strategyId);
+    await this.rules?.assertChat(ownerId, input.telegramChatId, prev.telegramChatId);
     const instrumentKey = (input.instrumentKey ?? prev.instrumentKey ?? base.instrumentKey).trim();
     const symbol = (
       input.symbol
@@ -274,7 +279,16 @@ export class IndiaCandlestickStrategiesService {
     barCache?: Map<string, Awaited<ReturnType<UpstoxMarketDataService['getBars']>>>,
   ) {
     if (!row.instrumentKey?.trim()) return;
-    const engineConfig = indiaRowToEngineConfig(row);
+    const open = await this.rules?.of(ownerId);
+    const engineConfig = { ...indiaRowToEngineConfig(row), ...(open && !open.telegram ? { telegramChatId: undefined } : {}) };
+    if (open && !open.allows('INDIA', row.strategyId)) {
+      await this.signals.updateMany(
+        { ownerId: new Types.ObjectId(ownerId), strategyId: row.strategyId, status: { $in: ['WAITING_FOR_ENTRY', 'CONFIRMED'] } },
+        { $set: { status: 'CANCELLED' } },
+      ).exec();
+      await this.refreshOpenSignals(ownerId, engineConfig, row);
+      return;
+    }
     const cacheKey = `${row.instrumentKey}|${row.timeframe}`;
     let bars = barCache?.get(cacheKey);
     if (!bars) {

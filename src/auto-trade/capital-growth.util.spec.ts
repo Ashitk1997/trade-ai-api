@@ -2,7 +2,6 @@ import {
   capitalGrowthAutoFlipEnabled,
   capitalGrowthCanAddEntry,
   capitalGrowthMaxOpen,
-  defaultCapitalGrowthEnabled,
   mergeCapitalGrowthDefaultsForSave,
   resolveCapitalGrowthLot,
   resolveCapitalGrowthMoneyTarget,
@@ -10,9 +9,11 @@ import {
 } from './capital-growth.util';
 
 describe('capital-growth.util', () => {
-  it('defaults growth ON for XAUUSD_MRPC_SCALP only', () => {
-    expect(defaultCapitalGrowthEnabled('XAUUSD_MRPC_SCALP')).toBe(true);
-    expect(defaultCapitalGrowthEnabled('GOLD_SCALP')).toBe(false);
+  it('growth is off until the user turns it on, and then stays on', () => {
+    const fresh = mergeCapitalGrowthDefaultsForSave({}, null);
+    expect(fresh).toMatchObject({ enableCapitalGrowthMode: false, takeProfitMoney: 0 });
+    expect(mergeCapitalGrowthDefaultsForSave({}, { enableCapitalGrowthMode: true }).enableCapitalGrowthMode).toBe(true);
+    expect(mergeCapitalGrowthDefaultsForSave({ enableCapitalGrowthMode: false }, { enableCapitalGrowthMode: true }).enableCapitalGrowthMode).toBe(false);
   });
 
   it('scales lot with equity tiers', () => {
@@ -69,7 +70,7 @@ describe('capital-growth.util', () => {
   });
 
   it('sets takeProfitMoney on save when growth enabled', () => {
-    const merged = mergeCapitalGrowthDefaultsForSave('XAUUSD_MRPC_SCALP', {}, null);
+    const merged = mergeCapitalGrowthDefaultsForSave({ enableCapitalGrowthMode: true }, null);
     expect(merged.enableCapitalGrowthMode).toBe(true);
     expect(merged.takeProfitMoney).toBe(1);
   });

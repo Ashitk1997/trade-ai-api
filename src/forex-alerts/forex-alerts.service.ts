@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, Logger, NotFoundExc
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model, Types } from 'mongoose';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { AutoTradeSession } from '../auto-trade/auto-trade.schema';
 import type { TelegramWatchEntry } from '../auto-trade/telegram-watch.types';
 import { BrokerAccount } from '../brokers/broker-account.schema';
@@ -33,6 +34,8 @@ export class ForexAlertsService implements OnModuleInit {
     private readonly sender: AlertSender,
     private readonly market: ForexMarketService,
     private readonly config: ConfigService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   async onModuleInit() {
@@ -119,7 +122,7 @@ export class ForexAlertsService implements OnModuleInit {
   }
 
   async overview(ownerId: string) {
-    const [planAllowed, channel, rows, recent, closed, feedSource, mt5Accounts] = await Promise.all([
+    const [planAllowed, channel, rows, recent, closed, feedSource, mt5Accounts, open] = await Promise.all([
       this.access.check(ownerId),
       this.channels.findOne({ ownerId }).lean().exec(),
       this.settings.find({ ownerId }).sort({ createdAt: 1 }).lean().exec(),
@@ -129,6 +132,7 @@ export class ForexAlertsService implements OnModuleInit {
       isValidObjectId(ownerId)
         ? this.accounts.find({ ownerId: new Types.ObjectId(ownerId), platform: 'MT5' }).select('displayName brokerName accountLogin').lean().exec()
         : Promise.resolve([]),
+      this.rules?.of(ownerId),
     ]);
     const stats = new Map<string, { closed: number; wins: number; pips: number }>();
     for (const signal of closed) {
@@ -138,6 +142,7 @@ export class ForexAlertsService implements OnModuleInit {
       row.pips = Math.round((row.pips + (signal.pips ?? 0)) * 10) / 10;
       stats.set(signal.settingId, row);
     }
+    const shown = (id: string) => open?.allows('FOREX', id) ?? true;
     const nameOf = (id: string) => findForexAlertStrategy(id)?.name ?? id;
     return {
       planAllowed: planAllowed !== false,
@@ -148,14 +153,14 @@ export class ForexAlertsService implements OnModuleInit {
         telegramChatId: channel?.telegramChatId ?? '', freeChatId: channel?.freeChatId ?? '', premiumLink: channel?.premiumLink ?? '',
         reportDay: channel?.reportDay ?? '', reportError: channel?.reportError ?? '',
       },
-      options: { strategies: forexAlertStrategies(), symbols: [...FOREX_SYMBOLS] },
+      options: { strategies: forexAlertStrategies().filter(({ id }) => shown(id)), symbols: [...FOREX_SYMBOLS] },
       accounts: mt5Accounts.map((row) => ({
         id: String(row._id), label: row.displayName || `${row.brokerName ?? 'MT5'} ${row.accountLogin ?? ''}`.trim(),
       })),
-      settings: rows.map((row) => ({
+      settings: rows.filter((row) => shown(row.strategyId)).map((row) => ({
         id: String(row._id), strategyId: row.strategyId, strategyName: nameOf(row.strategyId), symbol: row.symbol, timeframe: row.timeframe,
         enabled: row.enabled, sendFree: row.sendFree !== false, telegramChatId: row.telegramChatId ?? '',
-        mt5AutoTrade: Boolean(row.mt5AutoTrade), accountId: row.accountId ?? '', lots: row.lots ?? 0.01, lastError: row.lastError ?? '',
+        mt5AutoTrade: Boolean(row.mt5AutoTrade), accountId: row.accountId ?? '', lots: row.lots ?? 0.01, slTrail: Boolean(row.slTrail), lastError: row.lastError ?? '',
         stats: stats.get(String(row._id)) ?? { closed: 0, wins: 0, pips: 0 },
       })),
       signals: recent.map((signal) => ({
@@ -171,6 +176,7 @@ export class ForexAlertsService implements OnModuleInit {
 
   /** Only the fields sent change. */
   async setChannel(ownerId: string, body: UpdateForexChannelDto) {
+    await this.rules?.assertTelegram(ownerId);
     const set: Partial<ForexAlertChannel> = {};
     if (body.telegramChatId !== undefined) set.telegramChatId = body.telegramChatId.trim();
     if (body.freeChatId !== undefined) set.freeChatId = body.freeChatId.trim();
@@ -181,6 +187,8 @@ export class ForexAlertsService implements OnModuleInit {
 
   async create(ownerId: string, body: CreateForexAlertDto) {
     await this.access.assertAllowed(ownerId);
+    await this.rules?.assertStrategy(ownerId, 'FOREX', body.strategyId);
+    await this.rules?.assertChat(ownerId, body.telegramChatId);
     const strategy = findForexAlertStrategy(body.strategyId)!;
     if (!strategy.timeframes.includes(body.timeframe)) {
       throw new BadRequestException(`${strategy.name} runs on ${strategy.timeframes.map((tf) => `${tf}m`).join(', ')} candles only.`);
@@ -192,7 +200,7 @@ export class ForexAlertsService implements OnModuleInit {
       const row = await this.settings.create({
         ownerId, strategyId: body.strategyId, symbol: body.symbol, timeframe: body.timeframe, enabled: true,
         sendFree: body.sendFree ?? true, telegramChatId: body.telegramChatId?.trim() ?? '',
-        mt5AutoTrade, accountId: mt5AutoTrade ? body.accountId : '', lots: body.lots ?? 0.01,
+        mt5AutoTrade, accountId: mt5AutoTrade ? body.accountId : '', lots: body.lots ?? 0.01, slTrail: mt5AutoTrade && Boolean(body.slTrail),
         // 0: the engine records the candle that is closed now and starts with the next one.
         lastBarTime: 0,
       });
@@ -207,12 +215,17 @@ export class ForexAlertsService implements OnModuleInit {
 
   async update(ownerId: string, id: string, body: UpdateForexAlertDto) {
     const row = await this.find(ownerId, id);
-    if (body.enabled === true && !row.enabled) await this.access.assertAllowed(ownerId);
+    if (body.enabled === true && !row.enabled) {
+      await this.access.assertAllowed(ownerId);
+      await this.rules?.assertStrategy(ownerId, 'FOREX', row.strategyId);
+    }
+    await this.rules?.assertChat(ownerId, body.telegramChatId, row.telegramChatId);
     const set: Partial<ForexAlertSetting> = {};
     if (body.enabled !== undefined) set.enabled = body.enabled;
     if (body.sendFree !== undefined) set.sendFree = body.sendFree;
     if (body.telegramChatId !== undefined) set.telegramChatId = body.telegramChatId.trim();
     if (body.lots !== undefined) set.lots = body.lots;
+    if (body.slTrail !== undefined) set.slTrail = body.slTrail;
     if (body.accountId !== undefined) set.accountId = body.accountId;
     if (body.mt5AutoTrade !== undefined) {
       if (body.mt5AutoTrade && findForexAlertStrategy(row.strategyId)?.kind !== 'candlestick') {
@@ -240,6 +253,7 @@ export class ForexAlertsService implements OnModuleInit {
   }
 
   async test(ownerId: string, body: TestForexAlertDto) {
+    await this.rules?.assertTelegram(ownerId);
     if (!this.sender.configured()) throw new BadRequestException('Telegram is not set up on the server yet.');
     const channel = await this.channels.findOne({ ownerId }).lean().exec();
     const chat = body.telegramChatId?.trim() || channel?.telegramChatId || '';

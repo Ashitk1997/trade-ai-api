@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { isAutomatedOrderComment, isGoldSymbol } from './news-order.util';
 import { NewsConfigService } from './news-config.service';
 import { NewsSyncService } from './news-sync.service';
@@ -33,6 +34,8 @@ export class NewsRiskFilterService {
     private readonly notify: NewsNotificationService,
     private readonly volatility: NewsVolatilityService,
     private readonly dynamic: NewsDynamicConfigService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   async settingsForOwner(ownerId: string) {
@@ -73,6 +76,7 @@ export class NewsRiskFilterService {
     const unset: Record<string, 1> = {};
     if ('telegramChatId' in set) {
       const trimmed = String(set.telegramChatId ?? '').trim();
+      if (trimmed) await this.rules?.assertChat(ownerId, trimmed, (await this.settings.findOne({ ownerId: oid }).lean().exec())?.telegramChatId);
       if (trimmed) set.telegramChatId = trimmed;
       else {
         delete set.telegramChatId;

@@ -1,6 +1,7 @@
 import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { INDIA_ADDON_ID, INDIA_PLAN_ID } from '../../billing/billing-plans.defaults';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { BillingService } from '../../billing/billing.service';
 import { isIndiaOpen } from './india-open';
 
@@ -17,7 +18,11 @@ export class IndiaAccessService {
 
   private readonly fusionCache = new Map<string, { at: number; allowed: boolean }>();
 
-  constructor(private readonly billing: BillingService, private readonly config: ConfigService) {}
+  constructor(
+    private readonly billing: BillingService, private readonly config: ConfigService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
+  ) {}
 
   /**
    * INDIA_LIVE: off (default) = paper only; owner = live orders only for the owner (super_admin); all = also for
@@ -43,10 +48,11 @@ export class IndiaAccessService {
   }
 
   /**
-   * May this user use India Fusion AI? Platform staff always; customers once India is open to them (INDIA_ACCESS=all) and
+   * May this user use India Fusion AI? Never while the owner has it switched off for them. Else platform staff always; customers once India is open to them (INDIA_ACCESS=all) and
    * their paid plan or add-on includes it (never a free trial). The answer is cached for `maxAgeMs`.
    */
   async fusionAllowed(ownerId: string, staff: boolean, maxAgeMs = 0): Promise<boolean> {
+    if (this.rules && !(await this.rules.allows(ownerId, 'INDIA', 'FUSION_AI'))) return false;
     if (staff) return true;
     if (!isIndiaOpen(this.config)) return false;
     const known = this.fusionCache.get(ownerId);

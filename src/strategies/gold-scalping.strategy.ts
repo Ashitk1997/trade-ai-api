@@ -1,9 +1,8 @@
 import { priceDigits } from './chart-trade-levels.util';
 import { capStopLossPointsDistance, GLOBAL_MAX_STOP_LOSS_POINTS } from './stop-loss-cap.util';
-import { completedBars } from './smc/smc-detect';
+import { evaluateGoldScalpLive } from './gold-scalp-live';
 import { SMC_PERIOD_SEC } from './smc/smc.types';
-import { isFxSpotSessionOpen, tradeOnSelectedDays } from './strategy-ist-calendar.util';
-import { LiveSignalEvaluation, PriceBar, StrategyParams, TradeSignal } from './strategy.types';
+import { LiveSignalEvaluation, PriceBar, StrategyParams } from './strategy.types';
 
 export const GOLD_SCALP_H4 = 16388;
 export const GOLD_SCALP_H1 = 16385;
@@ -221,18 +220,6 @@ export function scanGoldScalpingSetups(
   return setups;
 }
 
-/** Active while the entry H4 candle is open (backtest entry time = entryBar.open). */
-export function isGoldScalpEntryH4Active(entryTime: number, nowSec = Math.floor(Date.now() / 1000)): boolean {
-  return nowSec >= entryTime && nowSec < entryTime + SMC_PERIOD_SEC.H4;
-}
-
-function h4BarsForLiveScan(rawH4: PriceBar[], h4Closed: PriceBar[], entryTime: number): PriceBar[] {
-  if (h4Closed.some((bar) => bar.time === entryTime)) return h4Closed;
-  const forming = rawH4.find((bar) => bar.time === entryTime);
-  if (forming) return [...h4Closed, forming];
-  return h4Closed;
-}
-
 export async function loadGoldScalpBarSet(
   load: (timeframe: number, maxBars: number) => Promise<PriceBar[]>,
 ): Promise<GoldScalpBarSet> {
@@ -248,46 +235,16 @@ export function evaluateGoldScalpingLive(input: {
   bid: number;
   strategyId?: string;
 }): LiveSignalEvaluation {
-  const alertPrefix = input.strategyId?.trim() || 'GOLD_SCALP';
-  const now = Math.floor(Date.now() / 1000);
-  if (!isFxSpotSessionOpen(now)) {
-    return { signal: 'HOLD', note: 'Weekend market break — no Gold Scalp live signal (Sat–Sun IST).' };
-  }
-  const h4Closed = completedBars(input.goldScalpBars.h4, SMC_PERIOD_SEC.H4, now);
-  const h1 = completedBars(input.goldScalpBars.h1, SMC_PERIOD_SEC.H1, now);
-  if (h4Closed.length < 1 || h1.length < 4) {
-    return { signal: 'HOLD', note: 'Gold Scalping is waiting for closed H4 and H1 candles.' };
-  }
-  const signalBar = h4Closed.at(-1)!;
-  const entryTime = signalBar.time + SMC_PERIOD_SEC.H4;
-  if (!tradeOnSelectedDays(entryTime, 'ALL')) {
-    return { signal: 'HOLD', note: 'Entry H4 falls on weekend (backtest excludes Sat–Sun IST).' };
-  }
-  if (now < entryTime) {
-    return { signal: 'HOLD', note: 'Signal H4 closed — waiting for next H4 open (backtest entry time).' };
-  }
-  if (!isGoldScalpEntryH4Active(entryTime, now)) {
-    return {
-      signal: 'HOLD',
-      note: 'Entry H4 ended — same setup as backtest; wait for the next closed H4 (red → sell, green → buy).',
-    };
-  }
-  const h4ForScan = h4BarsForLiveScan(input.goldScalpBars.h4, h4Closed, entryTime);
-  const setups = scanGoldScalpingSetups(h4ForScan, h1, input.params, input.symbol);
-  const fresh = setups.find((row) => row.signalTime === signalBar.time && row.entryTime === entryTime);
-  if (!fresh) {
-    return { signal: 'HOLD', note: 'Latest H4 close is not a clear red (sell) or green (buy) candle.' };
-  }
-  return {
-    signal: fresh.side,
-    alertKey: `${alertPrefix}:${fresh.signalTime}`,
-    setupEntryTime: fresh.entryTime,
-    note: fresh.reason,
-    entryPrice: fresh.entryPrice,
-    stopLoss: fresh.stopLoss,
-    takeProfit: fresh.takeProfit1,
-    takeProfit1: fresh.takeProfit1,
-    takeProfit2: fresh.takeProfit2,
-    takeProfit3: fresh.takeProfit3,
-  };
+  return evaluateGoldScalpLive({
+    label: 'Gold Scalp',
+    frame: 'H4',
+    keyPrefix: input.strategyId?.trim() || 'GOLD_SCALP',
+    signalBars: input.goldScalpBars.h4,
+    stopBars: input.goldScalpBars.h1,
+    signalSec: SMC_PERIOD_SEC.H4,
+    stopSec: SMC_PERIOD_SEC.H1,
+    bid: input.bid,
+    scan: (h4, h1) => scanGoldScalpingSetups(h4, h1, input.params, input.symbol),
+    noSetup: 'Latest H4 close is not a clear red (sell) or green (buy) candle.',
+  });
 }

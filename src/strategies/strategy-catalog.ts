@@ -25,6 +25,7 @@ export const VISIBLE_STRATEGY_IDS = [
   'PDH_PDL_MID_SWEEP',
   'ICHIMOKU_CLOUD',
   'FVG_IFVG',
+  'GOLD_EMA_40_75',
 ] as const satisfies readonly StrategyId[];
 
 const visibleSet = new Set<string>(VISIBLE_STRATEGY_IDS);
@@ -154,7 +155,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'MSM_SCALP',
     name: 'MSM Scalp',
     description:
-      'Session M1 scalper with confirmed setups only: sweep-reclaim fades and breakouts need a second candle + EMA trend. London + NY (IST). Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts.',
+      'Session M1 scalper with confirmed setups only: sweep-reclaim fades and breakouts need a second candle + EMA trend. London + NY (IST). Auto trade takes the trades of the backtest: same entry, SL and targets, and an SL that keeps 50% of the best move.',
     defaults: {
       rangeCandles: 4,
       breakoutMinPoints: 0.45,
@@ -188,7 +189,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'SRR_SCALP',
     name: 'SRR Scalp',
     description:
-      'Session range rejection (London + NY, IST). Opening-range sweep + reclaim; stop and targets use your Risk & exits (points from entry). Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts.',
+      'Session range rejection (London + NY, IST). Opening-range sweep + reclaim; stop and targets use your Risk & exits (points from entry). Auto trade takes the trades of the backtest: same entry, SL and targets, and an SL that keeps 50% of the best move.',
     defaults: {
       rangeCandles: 6,
       sweepMinPoints: 2,
@@ -355,7 +356,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'GOLD_SCALP',
     name: 'Gold Scalping',
     description:
-      'H4 entry chart. Red H4 close → sell at next H4 open; green H4 close → buy. Target = 50% of that signal candle (mid of high/low). SL = last H1 inside signal H4 ± slBufferPoints; if that risk exceeds stopLossPoints (default 10), SL is capped at 10 points from entry. TP1–TP3 are structural (50% mid + multiples) — same as backtest, not fixed point targets. Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts (adjustable in exits).',
+      'H4 entry chart. Red H4 close → sell at next H4 open; green H4 close → buy. Target = 50% of that signal candle (mid of high/low). SL = last H1 inside signal H4 ± slBufferPoints; if that risk exceeds stopLossPoints (default 10), SL is capped at 10 points from entry. TP1–TP3 are structural (50% mid + multiples). Auto trade takes the trades of the backtest: same entry, SL and targets, and an SL that keeps 50% of the best move.',
     defaults: {
       requireConsecutiveH4: 0,
       slBufferPoints: 1,
@@ -371,7 +372,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'GOLD_SCALP_H1',
     name: 'Gold Scalping (H1)',
     description:
-      'H1 chart. Live: while the current H1 is still open, red intrabar (price below open) → sell at market; green intrabar → buy. After close: red H1 → sell at next H1 open; green → buy (backtest path). TP = 50% mid of signal H1; SL = last M15 inside that H1 ± slBufferPoints (10 pt cap). TP1–TP3 mid-ladder same as H4 Gold Scalping. Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts. requireConsecutiveH4 = 1 → two consecutive closed H1 same color (backtest scan only).',
+      'H1 chart. Red H1 close → sell at next H1 open; green → buy. TP = 50% mid of signal H1; SL = last M15 inside that H1 ± slBufferPoints (10 pt cap). TP1–TP3 mid-ladder same as H4 Gold Scalping. requireConsecutiveH4 = 1 → two consecutive closed H1 same color. Auto trade takes the trades of the backtest: same entry, SL and targets, and an SL that keeps 50% of the best move.',
     defaults: {
       requireConsecutiveH4: 0,
       slBufferPoints: 1,
@@ -387,7 +388,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'GOLD_SCALP_M5',
     name: 'Gold Scalping (M5)',
     description:
-      'M5 chart. Live: while the current M5 is still open, red intrabar (price below open) → sell at market; green intrabar → buy. After close: red M5 → sell at next M5 open; green → buy (backtest path). TP = 50% mid of signal M5; SL = last M1 inside that M5 ± slBufferPoints (10 pt cap). TP1–TP3 use the same midpoint ladder as Gold Scalping. Live auto-trade uses the existing Gold scalp trailing rules.',
+      'M5 chart. Red M5 close → sell at next M5 open; green → buy. TP = 50% mid of signal M5; SL = last M1 inside that M5 ± slBufferPoints (10 pt cap). TP1–TP3 use the same midpoint ladder as Gold Scalping. Auto trade takes the trades of the backtest: same entry, SL and targets, and an SL that keeps 50% of the best move.',
     defaults: {
       requireConsecutiveH4: 0,
       slBufferPoints: 1,
@@ -403,7 +404,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'GOLD_SCALP_2H4',
     name: 'Gold Scalping (2× H4 Confirm)',
     description:
-      'Same as Gold Scalping (red H4 → sell, green H4 → buy at next H4 open) but requires two consecutive closed H4 candles of the same color before entry. SL/TP ladder unchanged. Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts.',
+      'Same as Gold Scalping (red H4 → sell, green H4 → buy at next H4 open) but requires two consecutive closed H4 candles of the same color before entry. SL/TP ladder unchanged. Auto trade takes the trades of the backtest: same entry, SL and targets, and an SL that keeps 50% of the best move.',
     defaults: {
       requireConsecutiveH4: 1,
       slBufferPoints: 1,
@@ -419,7 +420,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'GOLD_SCALP_SWEEP',
     name: 'Gold Scalp Sweep',
     description:
-      'H4 entry chart (no red/green rule). Buy when signal H4 sweeps the prior lookback low and closes back above it; sell on high sweep + close below. Entry = next H4 open. SL = last H1 inside signal H4 ± slBufferPoints (10 pt cap). TP1–TP3 = signal H4 mid + multiples — same ladder as Gold Scalping. Live auto-trade: default point-step SL trail every 10 pts MFE by 5 pts.',
+      'H4 entry chart (no red/green rule). Buy when signal H4 sweeps the prior lookback low and closes back above it; sell on high sweep + close below. Entry = next H4 open. SL = last H1 inside signal H4 ± slBufferPoints (10 pt cap). TP1–TP3 = signal H4 mid + multiples — same ladder as Gold Scalping. Auto trade takes the trades of the backtest: same entry, SL and targets, and an SL that keeps 50% of the best move.',
     defaults: {
       sweepLookback: 1,
       minSweepPoints: 0.5,
@@ -550,9 +551,9 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
   },
   {
     id: 'PDH_PDL_BREAKOUT_FVG',
-    name: 'PDH/PDL Breakout + FVG (Demo)',
+    name: 'PDH/PDL Breakout + FVG',
     description:
-      'M15, on trial: broker orders go to demo accounts only, other accounts are simulated. Candle close below the previous day low → later bearish FVG → SELL LIMIT at FVG low. Close above the previous day high → later bullish FVG → BUY LIMIT at FVG high. A wick alone does not count. SL 10 pts from entry; TP1–TP4 = 10 / 20 / 30 / 40 pts (exit at TP2 by default); SL moves to entry after a close at +1R. 1 BUY + 1 SELL per day; pending expires after 30 candles or at day reset.',
+      'M15. Candle close below the previous day low → later bearish FVG → SELL LIMIT at FVG low. Close above the previous day high → later bullish FVG → BUY LIMIT at FVG high. A wick alone does not count. SL 10 pts from entry; TP1–TP4 = 10 / 20 / 30 / 40 pts (exit at TP2 by default); SL moves to entry after a close at +1R. 1 BUY + 1 SELL per day; pending expires after 30 candles or at day reset.',
     defaults: {
       pdDayMode: 0,
       skipShortDays: 1,
@@ -614,6 +615,14 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     },
   },
   {
+    id: 'GOLD_EMA_40_75',
+    name: 'Gold 40/75 EMA',
+    description:
+      'Gold only, M15. BUY at the close of the candle on which EMA 40 crosses above EMA 75, SELL when it crosses below. The opposite cross closes the whole trade and opens the other side. No fixed target. SL: you set it, 50 points from the entry by default (0.01 lot: about $50). Wins only about 3 trades in 10; the profit comes from a few long trends. No alerts yet.',
+    noAlerts: true,
+    defaults: { emergencyStopPoints: 50 },
+  },
+  {
     id: 'XAUUSD_SESSION_BREAKOUT',
     name: 'XAUUSD Session Breakout PRO',
     description:
@@ -631,7 +640,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'SMART_SR_BREAKOUT',
     name: 'XAUUSD Smart S/R Breakout Pro',
     description:
-      'TradingView parity: 4H+1H+15M swing pivots, breakout of prior nearest S/R, optional 4H+1H EMA 50/200 trend filter. TP1 = next MTF level, TP2/TP3 = 1:2 and 1:3 RR. Backtest ladder exit; auto-trade uses TP1–TP3 + SL.',
+      'TradingView parity: 4H+1H+15M swing pivots, breakout of prior nearest S/R, optional 4H+1H EMA 50/200 trend filter. TP1 = next MTF level, TP2/TP3 = 1:2 and 1:3 RR. The exit is the one you choose (TP1, TP2, TP3 or trailing SL), the same in the backtest and in auto trade.',
     defaults: {
       swingLeft: 5,
       swingRight: 5,
@@ -655,7 +664,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'MTF_TREND_FOLLOWING',
     name: 'MTF Trend Following Strategy',
     description:
-      'XAUUSD EC Markets · MT5. Entry M5, setup M15, trend H4+H1 (EMA 9/15 + HH/HL or LH/LL). M15 pullback to EMAs, M5 candle confirm, enter next M5 open. SL 1.00 · TP 1.50 / 3.00 / 4.50; breakeven after TP1 in backtest ladder.',
+      'XAUUSD EC Markets · MT5. Entry M5, setup M15, trend H4+H1 (EMA 9/15 + HH/HL or LH/LL). M15 pullback to EMAs, M5 candle confirm, enter next M5 open. SL 1.00 · TP 1.50 / 3.00 / 4.50.',
     defaults: {
       fastPeriod: 9,
       slowPeriod: 15,
@@ -674,7 +683,7 @@ export const STRATEGY_CATALOG: StrategyDefinition[] = [
     id: 'XAUUSD_MRPC_SCALP',
     name: 'XAUUSD MRPC Scalp',
     description:
-      'Live MetaRPC multi-timeframe SMC scalping (D1→M1): HTF trend, structure, liquidity sweep, FVG, M5 confirm. Strategy SL/TP ladder on MT5 auto-trade. Live exits: peak/profit % SL trail (trailPeakLockPct, default 70) — not fixed point-step. Optional analysis API: POST /mrpc-scalp-analysis/analyze.',
+      'Live MetaRPC multi-timeframe SMC scalping (D1→M1): HTF trend, structure, liquidity sweep, FVG, M5 confirm. The exit is the one you choose (TP1, TP2, TP3 or trailing SL). Growth mode in auto trade adds trades that the backtest does not have. Optional analysis API: POST /mrpc-scalp-analysis/analyze.',
     defaults: {
       swingLeft: 3,
       swingRight: 3,

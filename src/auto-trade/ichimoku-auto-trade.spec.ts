@@ -233,4 +233,45 @@ describe('Ichimoku Cloud auto trade on MT5', () => {
     expect((await netting.pass(at + 1)).note).toMatch(/no hedging/);
     expect(netting.broker.orders).toHaveLength(0);
   });
+
+  describe('SL trail', () => {
+    const params = { slTrail: 1 };
+    const enterWith = async (volume: number) => {
+      const run = terminal(volume);
+      const modify = jest.fn(async (_o: string, _a: string, change: { ticket: number; stopLoss?: number }) => {
+        run.broker.positions.find((row) => row.ticket === change.ticket)!.stopLoss = change.stopLoss!;
+        return {};
+      });
+      Object.assign(run.deps.brokerAccounts, { modifyOrder: modify });
+      await run.pass(at, { params });
+      await run.pass(at + 1, { params });
+      return { run, modify };
+    };
+    /** The first candle whose high is 1R beyond the entry. */
+    const entry = buy.entry;
+    const stepIndex = BARS.findIndex((bar) => bar.time > buy.time && bar.high >= entry + SPREAD + (entry + SPREAD - buy.stopLoss));
+
+    it.each([[0.02, [0.01]], [0.01, []]])('%f lots at 1R: closes %j and moves the SL to the entry, once', async (volume, closes) => {
+      const { run, modify } = await enterWith(volume);
+      expect(run.state().trade).toMatchObject({ stepTarget: expect.any(Number) });
+      expect(stepIndex).toBeGreaterThan(at);
+      for (let i = at + 1; i <= stepIndex + 1; i += 1) await run.pass(i + 1, { params });
+      expect(run.broker.closes).toEqual(closes);
+      expect(modify).toHaveBeenCalledTimes(1);
+      expect(run.broker.positions[0].stopLoss).toBeCloseTo(run.state().trade!.entry, 2);
+      await run.pass(stepIndex + 3, { params });
+      expect(run.broker.closes).toEqual(closes);
+      expect(modify).toHaveBeenCalledTimes(1);
+    });
+
+    it('a refused half is tried again; without the switch nothing is closed early', async () => {
+      const { run } = await enterWith(0.02);
+      run.deps.brokerAccounts.closePosition.mockRejectedValueOnce(new Error('Requote'));
+      for (let i = at + 1; i <= stepIndex + 2; i += 1) await run.pass(i + 1, { params });
+      expect(run.broker.closes).toEqual([0.01]);
+      const plain = await enter(0.02);
+      for (let i = at + 1; i <= stepIndex + 2; i += 1) await plain.pass(i + 1);
+      expect(plain.broker.closes).toEqual([]);
+    });
+  });
 });

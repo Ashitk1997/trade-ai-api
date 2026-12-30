@@ -1,4 +1,5 @@
 import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { AuthGuard, AuthenticatedRequest } from '../auth/auth.guard';
 import {
   CreateStrategyAssignmentDto,
@@ -11,11 +12,12 @@ import { RequiresFeature } from '../billing/plan-feature.guard';
 @Controller('strategies')
 @UseGuards(AuthGuard)
 export class StrategyLibraryController {
-  constructor(private readonly library: StrategyLibraryService) {}
+  constructor(private readonly library: StrategyLibraryService, private readonly rules: StrategyAccessService) {}
 
   @Get('library')
-  listLibrary() {
-    return this.library.listLibrary();
+  async listLibrary(@Req() request: AuthenticatedRequest) {
+    const { allows } = await this.rules.of(request.user.id);
+    return (await this.library.listLibrary()).filter(({ strategyKey }) => allows('FOREX', strategyKey));
   }
 
   @Post('library/versions')
@@ -30,7 +32,8 @@ export class StrategyLibraryController {
 
   @RequiresFeature('auto_trade')
   @Post('assignments')
-  createAssignment(@Req() request: AuthenticatedRequest, @Body() input: CreateStrategyAssignmentDto) {
+  async createAssignment(@Req() request: AuthenticatedRequest, @Body() input: CreateStrategyAssignmentDto) {
+    await this.rules.assertStrategy(request.user.id, 'FOREX', input.strategyKey);
     return this.library.createAssignment(request.user.id, input);
   }
 

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { istToday } from '../strategies/strategy-ist-calendar.util';
 import { CANDLESTICK_STRATEGY_CATALOG, candlestickStrategyMeta } from './candlestick-strategy.catalog';
 import { CandlestickStrategyId } from './candlestick-strategy.types';
@@ -39,6 +40,8 @@ export class CandlestickDailyReportService {
     @InjectModel(CandlestickSignalRecord.name) private readonly signals: Model<CandlestickSignalRecord>,
     @InjectModel(StrategyDailyReportRecord.name) private readonly reports: Model<StrategyDailyReportRecord>,
     private readonly telegram: CandlestickTelegramAlertService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   async buildStrategyMetrics(
@@ -170,6 +173,7 @@ export class CandlestickDailyReportService {
   }
 
   async sendDailyReportsForOwner(ownerId: string, configs: Array<{ strategyId: CandlestickStrategyId; telegramChatId?: string }>, force = false): Promise<void> {
+    if (this.rules && !(await this.rules.telegram(ownerId))) return;
     const reportDate = istToday();
     for (const cfg of configs) {
       const exists = await this.reports.findOne({ ownerId: new Types.ObjectId(ownerId), strategyId: cfg.strategyId, reportDate }).lean();

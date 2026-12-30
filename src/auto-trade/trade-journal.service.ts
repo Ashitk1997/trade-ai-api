@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { pipRuleCaption } from '../candlestick-strategies/core/pip-calculation.util';
+import { getStrategyDefinition } from '../strategies/strategy-catalog';
+import { istDay, strategyResults } from './strategy-results';
 import { pricePointsToPips, pricePointsToUsd, signedPoints } from './profit-protect.util';
 import { TradeExitReason, TradeJournal, TradeJournalDocument } from './trade-journal.schema';
 
@@ -97,6 +99,8 @@ export class TradeJournalService {
     strategyId?: string;
     /** Best price seen while open (the managed plan's HIGH). */
     highPrice?: number;
+    /** A part closed earlier: `points` and `usd` are then those of the whole trade. */
+    booked?: { price: number; share: number };
   }) {
     const existing = await this.journals.findOne({
       ownerId: new Types.ObjectId(input.ownerId),
@@ -104,7 +108,10 @@ export class TradeJournalService {
     }).exec();
     if (existing?.closedAt) return;
 
-    const points = signedPoints(input.side, input.entryPrice, input.exitPrice);
+    const last = signedPoints(input.side, input.entryPrice, input.exitPrice);
+    const points = input.booked
+      ? round2(signedPoints(input.side, input.entryPrice, input.booked.price) * input.booked.share + last * (1 - input.booked.share))
+      : last;
     const pips = pricePointsToPips(points, input.symbol);
     const usd = pricePointsToUsd(points, input.volume);
     const high = input.highPrice === undefined || !(input.highPrice > 0) ? undefined
@@ -231,6 +238,27 @@ export class TradeJournalService {
       closedAt: row.closedAt,
       source: 'journal' as const,
     }));
+  }
+
+  /** The user's own closed trades of the last `days` IST days, by strategy (Dashboard). */
+  async results(ownerId: string, days: number) {
+    const today = istDay(Date.now());
+    const from = istDay(istDayStartUtc(today)!.getTime() - (days - 1) * 24 * 60 * 60 * 1000);
+    return this.resultsBetween(ownerId, from, today);
+  }
+
+  /** The user's own closed trades from one IST day to another, both included. At most 366 days, the newest ones. */
+  async resultsBetween(ownerId: string, first: string, to: string) {
+    const DAY = 24 * 60 * 60 * 1000;
+    const end = istDayStartUtc(to)!.getTime() + DAY;
+    const start = Math.max(istDayStartUtc(first)!.getTime(), end - 366 * DAY);
+    const from = istDay(start);
+    const rows = await this.journals
+      .find({ ownerId: new Types.ObjectId(ownerId), closedAt: { $gte: new Date(start), $lt: new Date(end) } })
+      .select('strategyId pips highPips exitReason closedAt')
+      .lean()
+      .exec();
+    return { from, to, ...strategyResults(rows, (id) => getStrategyDefinition(id)?.name) };
   }
 
   async report(ownerId: string, period: 'day' | 'week', usdInr: number) {

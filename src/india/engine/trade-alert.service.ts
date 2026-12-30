@@ -67,7 +67,7 @@ export class TradeAlertService implements OnApplicationBootstrap, OnApplicationS
       const premiums = premiumLevels(trade, now);
       const about = (premium?: number) => (premium === undefined ? '' : ` (≈ ₹${premium})`);
       const levels = `Index entry ${trade.spotEntry}, SL ${trade.spotStop}${about(trade.target1Done || trade.trailStop !== undefined ? undefined : premiums.premiumStop)}, `
-        + (findStrategy(trade.strategyId)?.flips ? `target: ${trade.spotTarget === undefined ? '' : `${trade.spotTarget}${about(premiums.premiumTarget)} or `}the opposite cross of the cloud`
+        + (findStrategy(trade.strategyId)?.flips ? `${trade.spotTarget1 === undefined ? '' : `TP1 ${trade.spotTarget1}${about(premiums.premiumTarget1)}, `}target: ${trade.spotTarget === undefined ? '' : `${trade.spotTarget}${about(premiums.premiumTarget)} or `}the opposite cross of the cloud`
           : trade.spotTarget === undefined ? 'sold by lots at the conversion line and base line, the rest at the cloud'
           : trade.spotTarget1 === undefined ? `target ${trade.spotTarget}${about(premiums.premiumTarget)}`
             : `TP1 ${trade.spotTarget1}${about(premiums.premiumTarget1)}, TP2 ${trade.spotTarget}${about(premiums.premiumTarget)}`);
@@ -77,7 +77,7 @@ export class TradeAlertService implements OnApplicationBootstrap, OnApplicationS
       }
       if (trade.target1At && trade.target1At > since) {
         this.send(trade, `${id}:target1`, trade.target1At, 'success', `TP1 hit: ${trade.optionSymbol}`,
-          `${label}: sold ${trade.target1Quantity} at ₹${trade.target1Price}. The stop loss is now at the entry, ${trade.spotEntry}.`);
+          `${label}: ${trade.target1Quantity ? `sold ${trade.target1Quantity} at ₹${trade.target1Price}` : 'nothing sold, 1 lot cannot be halved'}. The stop loss is now at the entry, ${trade.spotEntry}.`);
       }
       for (const [i, sale] of (trade.partSales ?? []).entries()) {
         const at = new Date(sale.at);

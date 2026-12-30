@@ -1,6 +1,8 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
+import { STRATEGY_OFF } from '../../access/strategy-access.util';
 import { AlertSignal } from '../alerts/alert.schemas';
 import { BrokerRegistry } from '../broker/broker.registry';
 import { canTradeLive, Underlying, UNDERLYINGS } from '../broker/broker.types';
@@ -44,6 +46,8 @@ export class TradingService {
     private readonly brokers: BrokerRegistry,
     private readonly access: IndiaAccessService,
     private readonly leases: LeaseLockService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   /** A strategy that needs a plan feature besides India auto trade (India Fusion AI) throws without it. */
@@ -59,7 +63,7 @@ export class TradingService {
   }
 
   async overview(ownerId: string, staff = false) {
-    const [account, planAllowed, liveAllowed, liveToday, engineLeases, deployments, active, history, stats, fusionAllowed, refused] = await Promise.all([
+    const [account, planAllowed, liveAllowed, liveToday, engineLeases, deployments, active, history, stats, fusionAllowed, refused, open] = await Promise.all([
       this.accounts.view(ownerId),
       this.access.check(ownerId, 15_000),
       this.access.liveAllowed(ownerId, 15_000),
@@ -89,9 +93,12 @@ export class TradingService {
       }, {
         strategyId: 1, underlying: 1, timeframe: 1, side: 1, lots: 1, strike: 1, expiry: 1, exitReason: 1, liveError: 1, updatedAt: 1, mode: 1, status: 1, brokerId: 1, orders: 1,
       }).sort({ createdAt: -1 }).limit(10).lean().exec(),
+      this.rules?.of(ownerId),
     ]);
+    const shown = (id: string) => open?.allows('INDIA', id) ?? true;
     /** Why a strategy that is switched on trades nothing at all, or undefined. */
-    const notTrading = (row: { enabled: boolean; mode?: string }) => {
+    const notTrading = (row: { enabled: boolean; mode?: string; strategyId: string }) => {
+      if (!shown(row.strategyId)) return STRATEGY_OFF;
       if (!row.enabled) return undefined;
       if (planAllowed === false) return 'Not trading: your plan does not include India auto trade. Paper trading needs it too, and a free trial does not count.';
       if (!account) return 'Not trading: no broker account is connected.';
@@ -122,7 +129,7 @@ export class TradingService {
       engineRunning: engineLeases.some((lease) => lease.expiresAt.getTime() > Date.now()),
       options: {
         brokers: this.brokers.list(account?.brokerId),
-        strategies: tradingStrategies().map((
+        strategies: tradingStrategies().filter(({ id }) => shown(id)).map((
           { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer, partExits, configurable, fvgEntries, flips, fixedTarget },
         ) => ({
           id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, sellsByLots: Boolean(partExits) && !flips, configurable, fvgEntries, fixedTarget,
@@ -155,6 +162,7 @@ export class TradingService {
   async create(ownerId: string, input: CreateDeploymentDto, staff = false) {
     const problem = settingsProblem(input.strategyId, input.timeframe, input.lots, input);
     if (problem) throw new BadRequestException(problem);
+    await this.rules?.assertStrategy(ownerId, 'INDIA', input.strategyId);
     await this.assertFeature(ownerId, input.strategyId, staff);
     const strategy = findStrategy(input.strategyId);
     const entryUntil = strategy?.entryUntil ? input.entryUntil ?? strategy.entryUntil[0] : undefined;
@@ -176,13 +184,12 @@ export class TradingService {
     const problem = input.lots === undefined && input.entryUntil === undefined && !Object.keys(options).length ? null
       : settingsProblem(row.strategyId, row.timeframe, input.lots ?? row.lots, { entryUntil: input.entryUntil, ...(Object.keys(options).length ? { ...optionsOf(row), ...options } : {}) });
     if (problem) throw new BadRequestException(problem);
-    if (input.enabled) await this.assertFeature(ownerId, row.strategyId, staff);
+    if (input.enabled) {
+      await this.rules?.assertStrategy(ownerId, 'INDIA', row.strategyId);
+      await this.assertFeature(ownerId, row.strategyId, staff);
+    }
     row.staff = staff;
     const mode = input.mode ?? row.mode ?? 'PAPER';
-    const strategy = findStrategy(row.strategyId);
-    if (input.mode === 'LIVE' && strategy?.paperOnly) {
-      throw new BadRequestException(`${strategy.name} is for paper trading only.`);
-    }
     // Stopping a live strategy, or changing its other settings, needs no live access.
     const risksMore = row.mode !== 'LIVE' || input.enabled === true || input.lots !== undefined;
     if (mode === 'LIVE' && risksMore) await this.assertLive(ownerId, input.lots ?? row.lots, row.mode !== 'LIVE' && !input.confirmLive);

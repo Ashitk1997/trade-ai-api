@@ -54,6 +54,13 @@ describe('FVG + IFVG', () => {
     expect(scan([...FVG, PULLBACK, [4003.5, 4012, 4003, 4011]], { exitTarget: 3 }).trades[0].exit).toBe('OPEN');
   });
 
+  it('SL trail: after TP1 a fall back ends at the entry instead of the SL; TP2 stays the target', () => {
+    const back: Row[] = [...FVG, PULLBACK, [4003.5, 4008, 4003.6, 4007], [4007, 4007.2, 3999, 3999.2]];
+    expect(scan(back).trades[0]).toMatchObject({ exit: 'STOP_LOSS', exitPrice: 3999.5 });
+    expect(scan(back, { slTrail: 1 }).trades[0]).toMatchObject({ entry: 4003.5, exit: 'BREAKEVEN', exitPrice: 4003.5 });
+    expect(scan([...FVG, PULLBACK, [4003.5, 4012, 4003.6, 4011]], { slTrail: 1 }).trades[0]).toMatchObject({ exit: 'TARGET', exitPrice: 4011.5 });
+  });
+
   it('keeps an SL under 10 points and moves a wider one to 10, never beyond, whatever is typed', () => {
     const wide: Row[] = [[3999, 4000, 3998.7, 3999.5], [3999.5, 4031, 3999.4, 4030], [4030, 4032, 4020, 4029], [4014, 4021, 4012, 4018]];
     for (const stopLossPoints of [undefined, 10, 50]) {
@@ -148,10 +155,9 @@ describe('India FVG + IFVG', () => {
   const yesterday = series([], day('2026-12-14', '13:00'), 300);
   const today = (rows: Row[]) => rows.map(([open, high, low, close], i) => ({ time: day('2026-12-15', '09:15') + i * 300, open, high, low, close }));
 
-  it('is registered, paper only', () => {
+  it('is registered', () => {
     expect(findStrategy('FVG_IFVG')).toBe(INDIA);
     expect(strategyCode('FVG_IFVG')).toBe('FVG');
-    expect(INDIA.paperOnly).toBe(true);
   });
 
   it('enters at the close of the pullback candle with a 1:2 target, and only on that candle', () => {

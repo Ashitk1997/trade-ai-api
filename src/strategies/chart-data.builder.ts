@@ -28,8 +28,9 @@ import { donchianLines, scanVolatilityBreakoutSetups } from './volatility-breako
 import { scanXauusdSessionBreakoutSetups } from './xauusd-session-breakout.strategy';
 import { closedFvgBars, FVG_IFVG_ID, scanFvg } from './fvg/fvg-ifvg.strategy';
 import { closedPdMidSweepBars, PD_MID_SWEEP_ID, scanPdMidSweep } from './pd-mid-sweep.strategy';
+import { GOLD_EMA_FAST, GOLD_EMA_ID, GOLD_EMA_SLOW, scanGoldEma, type GoldEmaTrade } from './gold-ema.strategy';
 import { closedIchimokuBars, roundIchimokuPrice } from './ichimoku-cloud.live';
-import { ICHIMOKU_ID, scanIchimoku } from './ichimoku-cloud.strategy';
+import { ICHIMOKU_ID, scanIchimoku, type IchimokuTrade } from './ichimoku-cloud.strategy';
 import { mt5PeriodSeconds } from './strategy-bar-timeframe.util';
 import { type MtfTrendBarSet } from './mtf-trend-following.strategy';
 import { scanSmartSrBreakoutSetups } from './smart-sr-breakout.strategy';
@@ -90,7 +91,7 @@ function barSignal(strategyId: StrategyId, bars: PriceBar[], index: number, para
     return evaluateMomentumSignal({ referenceAsk: reference, ask: bars[index].close, movePercent });
   }
   if (strategyId === 'EMA_CROSS') return emaCrossBarSignal(bars, index, params);
-  if (strategyId === 'SMC_GOLD_PRO' || strategyId === 'SMC_GOLD_CHALLENGE' || strategyId === 'EMA_200_CROSS' || strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'SRR_SCALP' || strategyId === 'MSM_SCALP' || strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'SILVER_BULLET' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || isPdFvgStrategyId(strategyId) || strategyId === PD_MID_SWEEP_ID || strategyId === ICHIMOKU_ID || strategyId === FVG_IFVG_ID || strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP' || strategyId === 'GOLD_SCALP_H1' || strategyId === 'GOLD_SCALP_M5' || strategyId === 'RANGE_TRADING' || strategyId === 'MTF_TREND_FOLLOWING' || strategyId === 'SMART_SR_BREAKOUT') {
+  if (strategyId === 'SMC_GOLD_PRO' || strategyId === 'SMC_GOLD_CHALLENGE' || strategyId === 'EMA_200_CROSS' || strategyId === 'LIQUIDITY_SWEEP' || strategyId === 'SRR_SCALP' || strategyId === 'MSM_SCALP' || strategyId === 'SIDEWAYS_BREAKOUT' || strategyId === 'SIDEWAYS_BREAKOUT_V2' || strategyId === 'SIDEWAYS_BREAKOUT_V3' || strategyId === 'SILVER_BULLET' || strategyId === 'VOLATILITY_BREAKOUT' || strategyId === 'XAUUSD_SESSION_BREAKOUT' || strategyId === 'BREAKOUT_RETEST_FIB' || isPdFvgStrategyId(strategyId) || strategyId === PD_MID_SWEEP_ID || strategyId === ICHIMOKU_ID || strategyId === GOLD_EMA_ID || strategyId === FVG_IFVG_ID || strategyId === 'GOLD_SCALP' || strategyId === 'GOLD_SCALP_2H4' || strategyId === 'GOLD_SCALP_SWEEP' || strategyId === 'GOLD_SCALP_H1' || strategyId === 'GOLD_SCALP_M5' || strategyId === 'RANGE_TRADING' || strategyId === 'MTF_TREND_FOLLOWING' || strategyId === 'SMART_SR_BREAKOUT') {
     return 'HOLD';
   }
   return rsiBarSignal(bars, index, params);
@@ -206,7 +207,7 @@ function pushLevel(
   });
 }
 
-export function buildChartData(input: {
+interface ChartInput {
   strategyId: StrategyId;
   symbol: string;
   timeframe: number;
@@ -225,7 +226,9 @@ export function buildChartData(input: {
   rangeFromDate?: string;
   rangeToDate?: string;
   d1Bars?: PriceBar[];
-}): ChartDataPayload {
+}
+
+export function buildChartData(input: ChartInput): ChartDataPayload {
   if ((input.strategyId === 'SMC_GOLD_PRO' || input.strategyId === 'SMC_GOLD_CHALLENGE') && input.smcBars) {
     return buildSmcChartData(input);
   }
@@ -276,6 +279,9 @@ export function buildChartData(input: {
   }
   if (input.strategyId === ICHIMOKU_ID) {
     return buildIchimokuChartData(input);
+  }
+  if (input.strategyId === GOLD_EMA_ID) {
+    return buildGoldEmaChartData(input);
   }
   if (input.strategyId === FVG_IFVG_ID) {
     return buildFvgChartData(input);
@@ -1487,6 +1493,36 @@ function buildIchimokuChartData(input: {
       points: closed.slice(lines.shift).map((bar, i) => ({ time: closed[i].time, value: bar.close })),
     },
   ];
+  return crossChart(input, overlays, trades, note);
+}
+
+/** EMA 40, EMA 75, every trade with its exit, and the strategy's own P&L. */
+function buildGoldEmaChartData(input: {
+  strategyId: StrategyId;
+  symbol: string;
+  timeframe: number;
+  bars: PriceBar[];
+  params: StrategyParams;
+}): ChartDataPayload {
+  const closed = closedIchimokuBars(input.bars);
+  const { trades, lines, note } = scanGoldEma(closed, input.params);
+  const line = (values: number[]) => values.map((value, i) => ({ time: closed[i].time, value: roundIchimokuPrice(input.symbol, value) }))
+    .slice(GOLD_EMA_SLOW);
+  return crossChart(input, [
+    { id: 'gold-ema-fast', title: `EMA ${GOLD_EMA_FAST}`, color: '#2962ff', points: line(lines.fast) },
+    { id: 'gold-ema-slow', title: `EMA ${GOLD_EMA_SLOW}`, color: '#ffb74d', points: line(lines.slow) },
+  ], trades, note);
+}
+
+/** Chart of a strategy that enters and exits at a cross: arrows, exits, the latest entry and SL, and its P&L. */
+function crossChart(
+  input: { strategyId: StrategyId; symbol: string; timeframe: number; bars: PriceBar[] },
+  overlays: ChartDataPayload['overlays'],
+  trades: Array<IchimokuTrade | GoldEmaTrade>,
+  note: string,
+): ChartDataPayload {
+  const { symbol, timeframe, bars } = input;
+  const px = (value: number) => roundIchimokuPrice(symbol, value);
   const markers: ChartMarker[] = trades.slice(-20).flatMap((trade): ChartMarker[] => {
     const buy = trade.side === 'BUY';
     const stopped = trade.exitReason === 'STOP_LOSS';
@@ -1504,8 +1540,8 @@ function buildIchimokuChartData(input: {
   const latest = trades.at(-1);
   if (latest) {
     const to = latest.open ? bars.at(-1)?.time ?? latest.exitTime : latest.exitTime;
-    pushLevel(overlays, 'ichi-entry', 'Entry', '#ffffff', latest.time, to, px(latest.entry));
-    pushLevel(overlays, 'ichi-sl', 'SL', '#ef5350', latest.time, to, px(latest.stopLoss), 2);
+    pushLevel(overlays, 'cross-entry', 'Entry', '#ffffff', latest.time, to, px(latest.entry));
+    pushLevel(overlays, 'cross-sl', 'SL', '#ef5350', latest.time, to, px(latest.stopLoss), 2);
   }
   const done = trades.filter((trade) => !trade.open);
   const wins = done.filter((trade) => trade.points > 0).length;

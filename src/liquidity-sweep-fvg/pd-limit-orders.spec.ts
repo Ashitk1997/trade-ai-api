@@ -163,6 +163,20 @@ describe('limit order runner (mocked broker)', () => {
     expect(mocks.placeOrder).toHaveBeenCalledTimes(1);
   });
 
+  it('strategy switched off: sends no limit and cancels the one that waits', async () => {
+    const { mocks, value } = deps();
+    const none = await runPdLimitCycle(value, { ...context([]).ctx, allowEntries: false });
+    expect(mocks.placeOrder).not.toHaveBeenCalled();
+    expect(none.records).toEqual([]);
+
+    const first = await runPdLimitCycle(value, context([]).ctx);
+    mocks.listPendingOrders.mockResolvedValue([{ ticket: 555, symbol: 'XAUUSD', side: 'BUY' }]);
+    const off = await runPdLimitCycle(value, { ...context(first.records).ctx, allowEntries: false });
+    expect(mocks.cancelOrCloseByTicket).toHaveBeenCalledWith('o', 'a', 555);
+    expect(off.records[0]).toMatchObject({ status: 'CANCELLED', reason: 'strategy switched off' });
+    expect(mocks.placeOrder).toHaveBeenCalledTimes(1);
+  });
+
   it('marks an unknown send outcome and recovers it by comment instead of re-sending', async () => {
     const { mocks, value } = deps({
       placeOrder: jest.fn().mockRejectedValue(new MetaRpcUnknownOutcomeError('timeout')),
@@ -208,6 +222,30 @@ describe('limit order runner (mocked broker)', () => {
     expect(first.records[0]).toMatchObject({ breakEvenPrice: 2015 });
     await runPdLimitCycle(value, { ...ctx, records: first.records });
     expect(modifyOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([[0.02, 1], [0.01, 0]])('SL trail: %f lots at the step, half closes %i time(s), then the SL goes to the entry', async (volume, times) => {
+    const params = { takeProfitR: 0, breakEvenAtR: 0, exitTarget: 1, tp1Fib: 0, fibAnchorPd: 1, slTrail: 1 };
+    const rows: Ohlc[] = [...HEAD, [2016, 2017, 2014.5, 2016], [2016, 2034, 2016, 2033.5]];
+    const stepBars = [...flatBars(MON, 92, 2025), ...day(TUE, rows, 2034, 8)];
+    const signal = engineFor(stepBars, { slTrail: true }).signals[0];
+    const position = { ticket: 555, symbol: 'XAUUSD', side: 'BUY', volume, priceOpen: 2015, stopLoss: 2012 };
+    const closePosition = jest.fn(async (_o: string, _a: string, input: { volume: number }) => { position.volume = Math.round((position.volume - input.volume) * 100) / 100; });
+    const modifyOrder = jest.fn().mockResolvedValue({});
+    const { value } = deps({
+      closePosition, modifyOrder,
+      priceHistory: jest.fn((_p: string, _t: string, q: { timeframe: number }) => Promise.resolve(q.timeframe === 1 ? [] : q.timeframe === 15 ? stepBars : DAILY)),
+      listPositions: jest.fn(async () => [position]),
+    });
+    const base = context([record({ signalId: signal.signalId, status: 'FILLED', ticket: 555, volume, stepTarget: 2032.5 })]).ctx;
+    const ctx = { ...base, params, tick: { bid: 2033, ask: 2033.3 }, nowSec: TUE + 8 * M15 + 10 };
+    const first = await runPdLimitCycle(value, ctx);
+    expect(first.records[0]).toMatchObject({ stepDone: true });
+    expect(closePosition).toHaveBeenCalledTimes(times);
+    if (times) expect(closePosition).toHaveBeenCalledWith('o', 'a', { ticket: 555, volume: 0.01 });
+    expect(modifyOrder).toHaveBeenCalledWith('o', 'a', { ticket: 555, stopLoss: 2015 });
+    await runPdLimitCycle(value, { ...ctx, records: first.records });
+    expect(closePosition).toHaveBeenCalledTimes(times);
   });
 
   it('paper mode never calls the broker', async () => {

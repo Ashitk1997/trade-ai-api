@@ -38,7 +38,10 @@ describe('India positions report', () => {
     expect(k.byIndex.map((g) => g.id)).toEqual(['SENSEX', 'NIFTY']);
     // HIGH only over the trades that have one (a and c): missed = HIGH P&L − P&L.
     expect(k.high).toEqual({ trades: 2, points: 175, pnl: 37_250, missed: 37_250 - 33_600 - 1_890 });
-    expect(k.exits).toEqual(expect.arrayContaining([{ reason: 'STOP_LOSS', label: 'Stop loss', count: 2 }]));
+    expect(k.exits).toEqual(expect.arrayContaining([{ reason: 'STOP_LOSS', label: 'Stop loss', count: 2, netPnl: -8_320 }]));
+    // Every sample trade opened at 07:30 UTC = 13:00 IST.
+    expect(k.byHour).toEqual([{ hour: 13, trades: 4, wins: 2, netPnl: 26_970 }]);
+    expect(k.byStrategy[0].returnPct).toBe(32.21); // 33,500 on 1,04,000 of premium
   });
 
   it('has no profit factor, best or worst when there is nothing to show', () => {

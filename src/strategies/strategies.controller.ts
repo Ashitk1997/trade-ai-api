@@ -1,9 +1,11 @@
 import { BadRequestException, Body, Controller, Get, MessageEvent, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { AuthGuard, AuthenticatedRequest } from '../auth/auth.guard';
 import { BacktestReportDto, ChartDataDto, SaveStrategyProfileDto, StrategyLabDto } from './dto/strategy.dto';
 import { MetaRpcTickStreamService } from './metarpc-tick-stream.service';
 import { StrategiesService } from './strategies.service';
+import { getBacktestPreset } from './backtest-report';
 import { Observable } from 'rxjs';
 import { RequiresFeature } from '../billing/plan-feature.guard';
 
@@ -13,16 +15,19 @@ export class StrategiesController {
   constructor(
     private readonly strategies: StrategiesService,
     private readonly tickStreams: MetaRpcTickStreamService,
+    private readonly rules: StrategyAccessService,
   ) {}
 
   @Get('catalog')
-  catalog() {
-    return this.strategies.catalog();
+  async catalog(@Req() request: AuthenticatedRequest) {
+    const { allows } = await this.rules.of(request.user.id);
+    return this.strategies.catalog().filter(({ id }) => allows('FOREX', id));
   }
 
   @Get('backtest-presets')
-  backtestPresets() {
-    return this.strategies.backtestPresets();
+  async backtestPresets(@Req() request: AuthenticatedRequest) {
+    const { allows } = await this.rules.of(request.user.id);
+    return this.strategies.backtestPresets().filter(({ strategyId }) => allows('FOREX', strategyId));
   }
 
   @Get('profiles')
@@ -37,24 +42,29 @@ export class StrategiesController {
 
   @RequiresFeature('backtest')
   @Post('backtest')
-  backtest(@Req() request: AuthenticatedRequest, @Body() input: StrategyLabDto) {
+  async backtest(@Req() request: AuthenticatedRequest, @Body() input: StrategyLabDto) {
+    await this.rules.assertStrategy(request.user.id, 'FOREX', input.strategyId);
     return this.strategies.backtest(request.user.id, input);
   }
 
   @RequiresFeature('backtest')
   @Post('backtest-report')
-  backtestReport(@Req() request: AuthenticatedRequest, @Body() input: BacktestReportDto) {
+  async backtestReport(@Req() request: AuthenticatedRequest, @Body() input: BacktestReportDto) {
+    const strategyId = (input.presetId ? getBacktestPreset(input.presetId)?.strategyId : undefined) ?? input.strategyId;
+    if (strategyId) await this.rules.assertStrategy(request.user.id, 'FOREX', strategyId);
     return this.strategies.backtestReport(request.user.id, input);
   }
 
   @Post('chart-data')
-  chartData(@Req() request: AuthenticatedRequest, @Body() input: ChartDataDto) {
+  async chartData(@Req() request: AuthenticatedRequest, @Body() input: ChartDataDto) {
+    if (input.strategyId) await this.rules.assertStrategy(request.user.id, 'FOREX', input.strategyId);
     return this.strategies.chartData(request.user.id, input);
   }
 
   @RequiresFeature('backtest')
   @Post('forward-test')
-  forwardTest(@Req() request: AuthenticatedRequest, @Body() input: StrategyLabDto) {
+  async forwardTest(@Req() request: AuthenticatedRequest, @Body() input: StrategyLabDto) {
+    await this.rules.assertStrategy(request.user.id, 'FOREX', input.strategyId);
     return this.strategies.forwardTest(request.user.id, input);
   }
 

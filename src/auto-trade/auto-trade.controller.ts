@@ -1,12 +1,13 @@
 import { UseInterceptors } from '@nestjs/common';
 import { TradingAuditInterceptor } from '../modules/audit/trading-audit.interceptor';
-import { Body, Controller, Get, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import { AuthGuard, AuthenticatedRequest } from '../auth/auth.guard';
 import { AutoTradeService } from './auto-trade.service';
 import { UpdateAutoTradeDto } from './dto/update-auto-trade.dto';
 import { TradeJournalService } from './trade-journal.service';
 import { StrategyId } from '../strategies/strategy.types';
+import { readPeriod } from '../strategy-performance/performance-period';
 import { RequiresFeature } from '../billing/plan-feature.guard';
 
 @UseInterceptors(TradingAuditInterceptor)
@@ -40,6 +41,18 @@ export class AutoTradeController {
       dayKey: day?.trim(),
       strategyId: strategyId?.trim() as StrategyId | undefined,
     });
+  }
+
+  /** Dashboard: win rate and net pips per strategy, over the user's own closed trades: the last `days`, or `from` to `to` (IST days). */
+  @Get('strategy-results')
+  strategyResults(@Req() request: AuthenticatedRequest, @Query('days') days?: string, @Query('from') from?: string, @Query('to') to?: string) {
+    if (from || to) {
+      const period = readPeriod(from, to);
+      if (!period) throw new BadRequestException('Give both dates as YYYY-MM-DD, the start first.');
+      return this.journal.resultsBetween(request.user.id, period.from, period.to);
+    }
+    const count = Math.floor(Number(days));
+    return this.journal.results(request.user.id, count >= 1 ? Math.min(365, count) : 30);
   }
 
   @RequiresFeature('reports')

@@ -1,5 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { StrategyAccessService } from '../../access/strategy-access.service';
+import { STRATEGY_OFF } from '../../access/strategy-access.util';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { BrokerRegistry } from '../broker/broker.registry';
@@ -54,6 +56,8 @@ export class EngineService {
     private readonly config: ConfigService,
     private readonly access: IndiaAccessService,
     private readonly live: LiveOrdersService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   /** The unique indexes prevent duplicate trades, so wait for them before trading. */
@@ -140,8 +144,11 @@ export class EngineService {
     const active = await this.trades.find({ ownerId: account.ownerId, status: { $in: ['WAITING', 'OPEN'] } }).exec();
     if (!active.length) return;
     await this.readParts(account, broker, credentials, active, now);
+    const open = await this.rules?.of(account.ownerId);
+    // A strategy the platform owner switched off buys nothing more, like one the user stopped.
     const enabled = new Set(
-      (await this.deployments.find({ ownerId: account.ownerId, enabled: true }).select('_id').lean().exec())
+      (await this.deployments.find({ ownerId: account.ownerId, enabled: true }).select('_id strategyId').lean().exec())
+        .filter((row) => open?.allows('INDIA', row.strategyId) ?? true)
         .map((row) => String(row._id)),
     );
     const indexOf = (trade: Trade) => broker.indexRef(trade.underlying as Underlying);
@@ -298,8 +305,12 @@ export class EngineService {
       return;
     }
     if (!reason && firstTargetReached(trade, spot)) {
+      // Whole lots only: 1 lot cannot be halved, so it is held and only the stop moves to the entry.
+      const half = Math.floor(trade.lots / 2) * (trade.quantity! / trade.lots);
       await this.trades.updateOne({ ...open, target1Done: false }, {
-        $set: { target1Done: true, target1At: exitAt, target1Quantity: trade.quantity! / 2, target1Price: price, lastPrice: price },
+        $set: {
+          target1Done: true, target1At: exitAt, ...(half ? { target1Quantity: half, target1Price: price } : {}), lastPrice: price,
+        },
         $max: { premiumHigh: price },
       }).exec();
       return;
@@ -343,10 +354,15 @@ export class EngineService {
     account: BrokerAccountDocument, broker: BrokerAdapter, credentials: BrokerCredentials, now: number, liveAllowed = false,
   ) {
     const rows = await this.deployments.find({ ownerId: account.ownerId, enabled: true }).exec();
+    const open = await this.rules?.of(account.ownerId);
     const fetched = new Map<string, Bar[]>();
     for (const row of rows) {
       const due = lastClosedBarStart(now - CANDLE_DELAY, row.timeframe);
       if (due === null || due <= row.lastBarTime) continue;
+      if (open && !open.allows('INDIA', row.strategyId)) {
+        await this.deployments.updateOne({ _id: row._id }, { $set: { lastBarTime: due, lastError: STRATEGY_OFF } }).exec();
+        continue;
+      }
       const days = findStrategy(row.strategyId)?.lookbackDays ?? LOOKBACK_DAYS;
       const key = `${String(account._id)}:${row.underlying}:${row.timeframe}:${days}`;
       if (!fetched.has(key)) {
@@ -540,7 +556,9 @@ export class EngineService {
     const last = this.caughtUpAt.get(key);
     if (last !== undefined && now >= last && now - last < CATCH_UP_S) return;
     this.caughtUpAt.set(key, now);
+    const open = await this.rules?.of(account.ownerId);
     const rows = (await this.deployments.find({ ownerId: account.ownerId, enabled: true }).exec())
+      .filter((row) => open?.allows('INDIA', row.strategyId) ?? true)
       // India Fusion AI follows its own live calls; its setups are bought at once and never wait.
       .filter((row) => !findStrategy(row.strategyId)?.reverses && (row.mode !== 'LIVE' || liveAllowed));
     if (!rows.length) return;

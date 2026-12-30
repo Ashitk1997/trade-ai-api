@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { StrategyAccessService } from '../../access/strategy-access.service';
 import { AlertAccessService } from '../alerts/alert-access.service';
 import { AlertSender } from '../alerts/alert-sender.service';
 import { AlertChannel } from '../alerts/alert.schemas';
@@ -31,6 +32,8 @@ export class StocksService {
     private readonly access: AlertAccessService,
     private readonly sender: AlertSender,
     private readonly upstox: UpstoxIndex,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   /** Without the plan the page says what it is, without stocks or signals. */
@@ -129,6 +132,9 @@ export class StocksService {
   async saveAlert(ownerId: string, { timeframe, ...body }: SaveStockAlertDto) {
     const before = await this.alerts.findOne({ ownerId, timeframe }).lean().exec();
     if (body.enabled) await this.access.assertAllowed(ownerId);
+    // These alerts only exist on Telegram.
+    if (body.enabled) await this.rules?.assertTelegram(ownerId);
+    await this.rules?.assertChat(ownerId, body.telegramChatId, before?.telegramChatId);
     const set: Partial<StockAlert> = { ...body, lastError: '' };
     if (body.enabled && !before?.enabled) {
       const board = await this.boards.findOne({ timeframe }).select('barTime').lean().exec();

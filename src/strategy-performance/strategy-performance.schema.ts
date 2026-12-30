@@ -1,6 +1,12 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Schema as MongooseSchema } from 'mongoose';
 
+/** Entry time (UTC seconds) and result in pips of one closed trade. */
+export type ClosedTrade = [time: number, pips: number];
+
+/** One day or week of a strategy: its first day (YYYY-MM-DD; a week begins on Monday), the net result and the number of trades. */
+export type PeriodCell = [day: string, net: number, trades: number];
+
 /** One strategy on one forex symbol, from a backtest on the owner's MT5 candles. Pips, before spread and commission. */
 export interface ForexPerformanceRow {
   strategyId: string;
@@ -20,9 +26,13 @@ export interface ForexPerformanceRow {
   outcomes?: { target: number; stop: number; both: number; flat: number };
   /** Not shown on the public website. */
   dashboardOnly?: boolean;
+  /** Every closed trade, so the result can be shown for any dates. Never sent. */
+  closed?: ClosedTrade[];
+  /** Only when dates were asked. */
+  cells?: PeriodCell[];
 }
 
-/** The newest forex results, one document per set (FOREX: candlestick, FOREX_ENGINE: backtest strategies). Rebuilt once a day. */
+/** The newest forex results, one document per set (FOREX: candlestick, FOREX_ENGINE: backtest strategies, rebuilt once a day; FOREX_ENGINE_YEAR: the same over a year, once a week). */
 @Schema({ collection: 'strategy_performance', timestamps: true })
 export class StrategyPerformance {
   @Prop({ required: true, unique: true }) market!: string;

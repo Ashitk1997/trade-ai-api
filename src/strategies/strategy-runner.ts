@@ -9,6 +9,7 @@ import { evaluateXauusdSessionBreakoutLive } from './xauusd-session-breakout.str
 import { evaluateBreakoutRetestFibLive } from './breakout-retest-fib.strategy';
 import { evaluatePdFvgFibVpLive } from './pd-fvg-fib-vp.strategy';
 import { evaluatePdMidSweepLive, PD_MID_SWEEP_ID } from './pd-mid-sweep.strategy';
+import { evaluateGoldEmaLive, GOLD_EMA_ID } from './gold-ema.strategy';
 import { evaluateIchimokuLive } from './ichimoku-cloud.live';
 import { evaluateFvgLive, FVG_IFVG_ID } from './fvg/fvg-ifvg.strategy';
 import { evaluateRangeTradingLive } from './range-trading.strategy';
@@ -88,6 +89,7 @@ function barSignal(strategyId: StrategyId, bars: PriceBar[], index: number, para
     case 'PDH_PDL_MID_SWEEP':
     case 'ICHIMOKU_CLOUD':
     case 'FVG_IFVG':
+    case 'GOLD_EMA_40_75':
     case 'MTF_TREND_FOLLOWING':
     case 'SMART_SR_BREAKOUT':
     case 'XAUUSD_MRPC_SCALP':
@@ -171,6 +173,10 @@ export function evaluateLiveSignal(context: LiveStrategyContext): LiveSignalEval
       return { signal: 'HOLD', note: 'Breakout + Retest (Fib) is waiting for M15 range candles.' };
     }
     return evaluateBreakoutRetestFibLive({ symbol: context.symbol, params, bars });
+  }
+
+  if (strategyId === GOLD_EMA_ID) {
+    return evaluateGoldEmaLive({ symbol: context.symbol, params, bars: bars ?? [] });
   }
 
   if (isPdFvgStrategyId(strategyId)) {

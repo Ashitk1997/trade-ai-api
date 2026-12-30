@@ -1,4 +1,5 @@
 import { priceDigits } from '../../strategies/chart-trade-levels.util';
+import { slTrailReached, slTrailStep, slTrailStepBar } from '../../strategies/sl-trail';
 import { detectFvgAt, isPdhBreakout, isPdhSweep, isPdlBreakout, isPdlSweep } from './detectors';
 import { buildTradingDays, resolvePreviousDayLevels, sortUniqueBars } from './previous-day-levels';
 import {
@@ -155,7 +156,9 @@ export function runLsfEngine(input: LsfEngineInput): LsfEngineResult {
     ambiguity: { ambiguous: boolean; resolution?: 'LTF' | 'CONSERVATIVE' },
   ) => {
     const fill = signal.order.fillPrice ?? signal.entry;
-    const points = round(signal.side === 'BUY' ? price - fill : fill - price);
+    const gain = (at: number) => round(signal.side === 'BUY' ? at - fill : fill - at);
+    const parts = signal.stepAt === undefined ? undefined : { step: gain(signal.stepTarget!), rest: gain(price) };
+    const points = parts ? round((parts.step + parts.rest) / 2) : gain(price);
     const breakEven = exit === 'SL' && signal.breakEvenAt !== undefined;
     trackExcursion(signal, exit === 'TP' ? signal.takeProfit : signal.order.fillPrice ?? signal.entry);
     const excursion = {
@@ -163,7 +166,7 @@ export function runLsfEngine(input: LsfEngineInput): LsfEngineResult {
       maxFavorablePoints: signal.trade?.maxFavorablePoints,
       targetsHit: signal.trade?.targetsHit,
     };
-    signal.trade = { exit, exitTime: bar.time, exitPrice: price, points, ...ambiguity, ...(breakEven ? { breakEven } : {}), ...excursion };
+    signal.trade = { exit, exitTime: bar.time, exitPrice: price, points, ...ambiguity, ...(breakEven ? { breakEven } : {}), ...(parts ? { parts } : {}), ...excursion };
     activeByFvg.delete(signal.fvgId);
     log(bar.time, 'EXIT', `${signal.side} ${breakEven ? 'break-even SL' : exit} @ ${price} (${points >= 0 ? '+' : ''}${points} pts)`, signal.signalId);
     const zone = zones.get(signal.fvgId);
@@ -196,11 +199,25 @@ export function runLsfEngine(input: LsfEngineInput): LsfEngineResult {
     return { outcome: 'SL', resolution: 'CONSERVATIVE' };
   };
 
+  /** SL trail: the step was reached at `price`, half is closed and the stop moves to the entry. */
+  const takeStep = (signal: LsfSignal, bar: PriceBar, price: number) => {
+    if (signal.stepTarget === undefined || signal.stepAt !== undefined || !slTrailReached(signal.side, price, signal.stepTarget)) return;
+    signal.stepAt = bar.time;
+    signal.stopLoss = signal.entry;
+    signal.breakEvenAt = bar.time + periodSec;
+    log(signal.breakEvenAt, 'BREAK_EVEN', `${signal.side} SL trail: ${signal.stepTarget} reached, SL moved to entry ${signal.entry}`, signal.signalId);
+  };
+
   const manageOpenTrade = (signal: LsfSignal, bar: PriceBar, barIndex: number) => {
     const sl = stopHit(signal, bar);
     const tp = targetHit(signal, bar);
     // Only the open is known to come before a stop inside this candle; otherwise the whole candle counts.
     trackExcursion(signal, sl ? bar.open : tp ? signal.takeProfit : signal.side === 'BUY' ? bar.high : bar.low);
+    if (!sl) takeStep(signal, bar, signal.side === 'BUY' ? bar.high : bar.low + spread);
+    if (!tp && signal.stepAt === bar.time && slTrailStepBar(signal.side, bar, signal.entry) === 'ENTRY') {
+      closeTrade(signal, 'SL', signal.entry, bar, barIndex, { ambiguous: false });
+      return;
+    }
     if (!sl && !tp) return;
     if (sl && tp) {
       const { outcome, resolution } = resolveBothTouched(signal, bar, false);
@@ -215,7 +232,7 @@ export function runLsfEngine(input: LsfEngineInput): LsfEngineResult {
 
   /** Moves the stop to entry once a candle closes `breakEvenAtR` × risk in profit (decided at the close). */
   const applyBreakEven = (signal: LsfSignal, bar: PriceBar) => {
-    if (!(settings.breakEvenAtR > 0) || signal.breakEvenAt !== undefined || signal.trade?.exit !== 'OPEN') return;
+    if (settings.slTrail || !(settings.breakEvenAtR > 0) || signal.breakEvenAt !== undefined || signal.trade?.exit !== 'OPEN') return;
     const move = signal.side === 'BUY' ? bar.close - signal.entry : signal.entry - bar.close;
     if (move + 1e-9 < settings.breakEvenAtR * signal.riskPoints) return;
     signal.stopLoss = signal.entry;
@@ -229,7 +246,10 @@ export function runLsfEngine(input: LsfEngineInput): LsfEngineResult {
     const tp = targetHit(signal, bar);
     // The fill candle's extreme may come before the fill: only its close is known to follow it.
     if (!sl) trackExcursion(signal, bar.close);
-    if (!sl && !tp) return;
+    if (!sl && !tp) {
+      takeStep(signal, bar, signal.side === 'BUY' ? bar.close : bar.close + spread);
+      return;
+    }
     if (sl && !tp) {
       closeTrade(signal, 'SL', stopExitPrice(signal, bar), bar, barIndex, { ambiguous: false });
       return;
@@ -254,6 +274,7 @@ export function runLsfEngine(input: LsfEngineInput): LsfEngineResult {
       // TP touched on the fill candle but its order versus the fill is unknown: keep the trade open.
       signal.trade.ambiguous = true;
       signal.trade.resolution = 'CONSERVATIVE';
+      takeStep(signal, bar, signal.side === 'BUY' ? bar.close : bar.close + spread);
     }
   };
 
@@ -399,6 +420,7 @@ export function runLsfEngine(input: LsfEngineInput): LsfEngineResult {
       takeProfits,
       takeProfitSource: breakout ? 'POINTS' : useR ? 'R_MULTIPLE' : 'FIB',
       initialStopLoss: stopLoss,
+      ...(settings.slTrail ? { stepTarget: slTrailStep(symbol, entry, takeProfits[0], takeProfit) } : {}),
       createdAt: closeTime,
       createdBarIndex: barIndex,
       order: { status: 'PENDING', createdAt: closeTime, candlesElapsed: 0 },

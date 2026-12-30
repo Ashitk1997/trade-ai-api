@@ -1,6 +1,6 @@
 import { d1, day, flatBars, MON, Ohlc, TUE } from '../liquidity-sweep-fvg/core/__fixtures__/candles';
 import { resolveLsfSettings } from '../liquidity-sweep-fvg/core';
-import { isDemoServer, PdLimitRunnerDeps, runPdLimitCycle } from '../liquidity-sweep-fvg/pd-limit-order.runner';
+import { PdLimitRunnerDeps, runPdLimitCycle } from '../liquidity-sweep-fvg/pd-limit-order.runner';
 import { pdLimitComment, planPdLimitActions } from '../liquidity-sweep-fvg/pd-limit-orders';
 import { buildBacktestReport, resolveBacktestRunPreset } from './backtest-report';
 import { buildChartData } from './chart-data.builder';
@@ -101,7 +101,7 @@ describe('PDH_PDL_BREAKOUT_FVG orders', () => {
   const nowSec = TUE + 7 * 900;
   const params = mergeStrategyParams(ID, {});
 
-  function cycle(serverName: string, demoOnly: boolean | undefined) {
+  function cycle(serverName: string, tradingMode = 'LIVE') {
     const placeOrder = jest.fn().mockResolvedValue({ execution: { order: 11 } });
     const deps = {
       brokerAccounts: { placeOrder, cancelOrCloseByTicket: jest.fn(), lookupOrderByComment: jest.fn(), modifyOrder: jest.fn() },
@@ -115,32 +115,25 @@ describe('PDH_PDL_BREAKOUT_FVG orders', () => {
       },
     } as unknown as PdLimitRunnerDeps;
     const result = runPdLimitCycle(deps, {
-      ownerId: 'o', accountId: 'a', symbol: 'XAUUSD', volume: 0.01, params, records: [], demoOnly, nowSec,
-      account: { terminalId: 't', platform: 'MT5', serverName, liveTradingEnabled: true, tradingMode: 'LIVE' } as never,
+      ownerId: 'o', accountId: 'a', symbol: 'XAUUSD', volume: 0.01, params, records: [], nowSec,
+      account: { terminalId: 't', platform: 'MT5', serverName, liveTradingEnabled: true, tradingMode } as never,
       tick: { bid: 1980, ask: 1980.3 }, persist: async () => undefined, log: () => undefined,
     });
     return result.then((value) => ({ ...value, placeOrder }));
   }
 
-  it('sends the limit order on a demo server', async () => {
-    const { placeOrder, records } = await cycle('ECMarketsLtd-Demo', true);
+  it.each(['ECMarketsLtd-Demo', 'ECMarketsLtd-Live'])('sends the limit order on %s', async (server) => {
+    const { placeOrder, records } = await cycle(server);
     expect(placeOrder).toHaveBeenCalledTimes(1);
     expect(placeOrder.mock.calls[0][2]).toMatchObject({ orderType: 'SELL_LIMIT', price: 1988, stopLoss: 1998, takeProfit: 1968 });
     expect(records[0].comment).toMatch(/^PDB-S-/);
     expect(records[0].comment.length).toBeLessThanOrEqual(31);
   });
 
-  it.each(['ECMarketsLtd-Live', '10.0.0.1'])('never sends an order on %s; it only simulates', async (server) => {
-    const { placeOrder, records, note } = await cycle(server, true);
+  it('only simulates on an account that is not in live mode', async () => {
+    const { placeOrder, records } = await cycle('ECMarketsLtd-Live', 'PAPER_TRADING');
     expect(placeOrder).not.toHaveBeenCalled();
     expect(records[0]).toMatchObject({ mode: 'PAPER', status: 'PENDING' });
-    expect(note).toContain('demo accounts only');
-  });
-
-  it('does not restrict the sweep strategy', async () => {
-    const { placeOrder } = await cycle('ECMarketsLtd-Live', undefined);
-    expect(placeOrder).toHaveBeenCalledTimes(1);
-    expect(isDemoServer(undefined)).toBe(false);
   });
 
   it('cancels a pending order left by the other strategy', () => {

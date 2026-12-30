@@ -5,14 +5,18 @@ import { loadGoldScalpBarSet } from './gold-scalping.strategy';
 import { loadSweepBarSet } from './liquidity-sweep.strategy';
 import { loadMtfTrendBarSet, MTF_LIVE_MAX_M5_BARS } from './mtf-trend-following.strategy';
 import { loadPdFvgFibVpBarSet } from './pd-fvg-fib-vp.strategy';
+import { GOLD_EMA_ID, GOLD_EMA_LIVE_BARS } from './gold-ema.strategy';
 import { ICHIMOKU_LIVE_BARS } from './ichimoku-cloud.live';
 import { FVG_IFVG_ID, FVG_LIVE_BARS } from './fvg/fvg-ifvg.strategy';
 import { loadSmcBarSet } from './smc/smc-gold.strategy';
 import { isSmcGoldStrategy } from './smc/smc-strategy.util';
+import { usesSharedEntry } from './shared-exit';
+import { evaluateSharedLive } from './shared-live';
 import { evaluateLiveSignal } from './strategy-runner';
 import { LiveSignalEvaluation, PriceBar, StrategyId, StrategyParams, usesPdDayBars } from './strategy.types';
 import { isXauusdMrpcStrategyId, isXauusdMrpcSwingStrategyId, mrpcSwingDisplayBars } from './xauusd-mrpc-family.util';
 import { evaluateXauusdMrpcScalpLive, loadXauusdMrpcScalpBarSet } from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.strategy';
+import { readXauusdMrpcScalpConfig } from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.config';
 import type { XauusdMrpcScalpStructuredSignal } from './xauusd-mrpc-scalp/xauusd-mrpc-scalp.types';
 import { evaluateXauusdMrpcSwingH4Live, evaluateXauusdMrpcSwingLive } from './xauusd-mrpc-swing/xauusd-mrpc-swing.strategy';
 
@@ -27,6 +31,8 @@ export type LiveStrategyEvaluationInput = {
   tick: { bid: number; ask: number };
   referenceAsk?: number;
   load: LiveBarLoader;
+  /** Capital growth mode trades by its own rules, not by those of the backtest. */
+  capitalGrowth?: boolean;
   /** XAUUSD MRPC strategies only; CLEAR when not given. */
   newsStatus?: () => Promise<XauusdMrpcScalpStructuredSignal['newsStatus']>;
 };
@@ -44,6 +50,14 @@ export type LiveStrategyEvaluationResult = {
  */
 export async function evaluateStrategyLive(input: LiveStrategyEvaluationInput): Promise<LiveStrategyEvaluationResult> {
   const { strategyId, symbol, timeframe, params, tick, load } = input;
+  if (usesSharedEntry(strategyId) && !input.capitalGrowth) {
+    const result = await evaluateSharedLive({ strategyId, symbol, timeframe, params, bid: tick.bid, load });
+    if (result.evaluation.signal === 'HOLD' || !isXauusdMrpcStrategyId(strategyId) || !input.newsStatus) return result;
+    // The backtest knows no news; live keeps the news stop of the MRPC strategies.
+    return readXauusdMrpcScalpConfig().newsFilterEnabled && (await input.newsStatus()) === 'BLOCKED'
+      ? { ...result, evaluation: { signal: 'HOLD', note: 'High-impact news: no new entry now.' } }
+      : result;
+  }
   let bars: PriceBar[] | undefined;
   let smcBars;
   let sweepBars;
@@ -107,6 +121,8 @@ export async function evaluateStrategyLive(input: LiveStrategyEvaluationInput): 
     bars = m5;
   } else if (strategyId === 'ICHIMOKU_CLOUD') {
     bars = await load(timeframe, ICHIMOKU_LIVE_BARS);
+  } else if (strategyId === GOLD_EMA_ID) {
+    bars = await load(timeframe, GOLD_EMA_LIVE_BARS);
   } else if (strategyId === FVG_IFVG_ID) {
     bars = await load(timeframe, FVG_LIVE_BARS);
   } else if (strategyId === 'AI_MOMENTUM') {

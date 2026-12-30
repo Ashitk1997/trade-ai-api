@@ -1,4 +1,5 @@
 import { IsBoolean, IsIn, IsInt, IsMongoId, IsNumber, IsObject, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { SHARED_EXIT_MODES, type SharedExitMode } from '../../strategies/shared-exit';
 import { STRATEGY_IDS } from '../../strategies/strategy.types';
 
 export class UpdateAutoTradeDto {
@@ -124,7 +125,12 @@ export class UpdateAutoTradeDto {
   @Max(1_000_000)
   takeProfitMoney?: number;
 
-  /** IST day cap on closed profit in XAUUSD price points (e.g. 10). 0 = off. */
+  /** How a trade ends, as in the backtest. */
+  @IsOptional()
+  @IsIn(SHARED_EXIT_MODES)
+  exitMode?: SharedExitMode;
+
+  /** No longer used (there is no daily profit limit); accepted because older apps still send it. */
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)

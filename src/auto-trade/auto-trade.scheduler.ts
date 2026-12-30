@@ -24,6 +24,8 @@ export class AutoTradeScheduler implements OnModuleInit, OnModuleDestroy {
       this.timer.unref();
       const growthFast = setInterval(() => void this.autoTrade.runCapitalGrowthSessions(), 12_000);
       growthFast.unref();
+      const trailFast = setInterval(() => void this.autoTrade.runSharedTrails(), 5_000);
+      trailFast.unref();
       this.dailyTimer = setInterval(() => void this.autoTrade.runDailyTelegramReports(), 60_000);
       this.dailyTimer.unref();
     }

@@ -23,7 +23,6 @@ export const FVG_IFVG: Strategy = {
   timeframes: [5, 15],
   defaultSlBuffer: 2,
   oneAtATime: true,
-  paperOnly: true,
   fvgEntries: true,
   evaluate(bars, { slBufferPoints, enablePullback, enableBreakaway, enableIfvg }) {
     const off = { PULLBACK: enablePullback === false, BREAKAWAY: enableBreakaway === false, IFVG: enableIfvg === false };

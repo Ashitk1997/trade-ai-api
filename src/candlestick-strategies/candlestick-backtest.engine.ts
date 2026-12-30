@@ -1,4 +1,5 @@
 import { applyGlobalMaxStopLoss } from '../strategies/stop-loss-cap.util';
+import { slTrailPoints, slTrailReached, slTrailStep, slTrailStepBar } from '../strategies/sl-trail';
 import { PriceBar } from '../strategies/strategy.types';
 import { defaultCandlestickStrategyConfig } from './candlestick-strategy.catalog';
 import {
@@ -28,7 +29,7 @@ export interface CandlestickBacktestTrade {
   takeProfit: number;
   exitTime?: number;
   exitPrice?: number;
-  outcome?: 'TP_HIT' | 'SL_HIT' | 'OPEN' | 'AMBIGUOUS';
+  outcome?: 'TP_HIT' | 'SL_HIT' | 'OPEN' | 'AMBIGUOUS' | 'BREAKEVEN';
   slBufferPips: number;
   selectedTpType: string;
   grossPoints: number;
@@ -110,7 +111,7 @@ export function runCandlestickStrategyBacktest(
   bars: PriceBar[],
   configInput?: Partial<CandlestickStrategyConfig>,
   spread = 0,
-  options?: { lots?: number; profitProtection?: BacktestProfitProtection; toSec?: number; maxStopLossPoints?: number },
+  options?: { lots?: number; profitProtection?: BacktestProfitProtection; toSec?: number; maxStopLossPoints?: number; slTrail?: boolean },
 ): { trades: CandlestickBacktestTrade[]; report: CandlestickBacktestReport } {
   const config: CandlestickStrategyConfig = {
     ...defaultCandlestickStrategyConfig(strategyId),
@@ -119,6 +120,7 @@ export function runCandlestickStrategyBacktest(
     symbol,
   };
   const maxStop = options?.maxStopLossPoints;
+  const lots = options?.lots ?? 0.01;
   const pipSize = pipSvc.getPipSize(symbol, config.broker, config.pipSizeOverride);
   const trades: CandlestickBacktestTrade[] = [];
   const usedKeys = new Set<string>();
@@ -142,6 +144,7 @@ export function runCandlestickStrategyBacktest(
 
     let status = 'WAITING_FOR_ENTRY';
     let entryIdx = -1;
+    let stepped = false;
     for (let j = i + 1; j < bars.length; j += 1) {
       const bar = bars[j];
       const ask = bar.high;
@@ -176,6 +179,35 @@ export function runCandlestickStrategyBacktest(
       }
       if (status === 'ENTRY_TRIGGERED' && entryIdx >= 0) {
         const t = trades[trades.length - 1];
+        if (options?.slTrail) {
+          // SL trail (sl-trail.ts): halfway to the target half is closed and the SL of the rest moves to the entry.
+          const buy = t.side === 'BUY';
+          const step = slTrailStep(symbol, t.entryPrice, t.takeProfit, t.takeProfit);
+          const gain = (price: number) => (buy ? price - t.entryPrice : t.entryPrice - price);
+          const end = (outcome: CandlestickBacktestTrade['outcome'], price: number) => Object.assign(t, {
+            outcome, exitTime: bar.time, exitPrice: price, grossPoints: stepped ? slTrailPoints(gain(step), gain(price), lots) : gain(price),
+          });
+          const stop = stepped ? t.entryPrice : t.stopLoss;
+          const against = buy ? bar.low <= stop : bar.high >= stop;
+          const best = buy ? bar.high : bar.low;
+          if (against) {
+            end(stepped ? 'BREAKEVEN' : slTrailReached(t.side, best, t.takeProfit) ? 'AMBIGUOUS' : 'SL_HIT', stop);
+            break;
+          }
+          if (!stepped && slTrailReached(t.side, best, step)) {
+            stepped = true;
+            const now = slTrailStepBar(t.side, bar, t.entryPrice, t.takeProfit);
+            if (now === 'ENTRY') {
+              end('BREAKEVEN', t.entryPrice);
+              break;
+            }
+          }
+          if (slTrailReached(t.side, best, t.takeProfit)) {
+            end('TP_HIT', t.takeProfit);
+            break;
+          }
+          continue;
+        }
         const slTouched =
           payload.signalType === 'BUY' ? bar.low <= t.stopLoss : bar.high >= t.stopLoss;
         const tpTouched =
@@ -205,15 +237,14 @@ export function runCandlestickStrategyBacktest(
     }
   }
 
-  const lots = options?.lots ?? 0.01;
-  const adjusted = options?.profitProtection
+  const adjusted = options?.profitProtection && !options.slTrail
     ? applyCandlestickProfitProtection(trades, bars, lots, options.profitProtection, options.toSec)
     : trades;
   return { trades: adjusted, report: summarizeBacktest(adjusted) };
 }
 
 export function summarizeBacktest(trades: CandlestickBacktestTrade[]): CandlestickBacktestReport {
-  const closed = trades.filter((t) => t.outcome === 'TP_HIT' || t.outcome === 'SL_HIT' || t.outcome === 'AMBIGUOUS');
+  const closed = trades.filter((t) => t.outcome === 'TP_HIT' || t.outcome === 'SL_HIT' || t.outcome === 'AMBIGUOUS' || t.outcome === 'BREAKEVEN');
   const wins = closed.filter((t) => (t.grossPoints ?? 0) > 0);
   const losses = closed.filter((t) => (t.grossPoints ?? 0) < 0);
   const grossProfit = wins.reduce((a, t) => a + t.grossPoints, 0);

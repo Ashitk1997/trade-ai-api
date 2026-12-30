@@ -24,3 +24,12 @@ export function barTimeToUtc(bars: PriceBar[]): BarTimeToUtc {
     return time - offsets[lo].offset;
   };
 }
+
+/** `nowSec` (real UTC) on the clock of the candles: MT5 candle times are broker server time, 2 to 3 hours ahead of UTC. */
+export function nowOnBarClock(bars: PriceBar[], nowSec: number): number {
+  for (let i = bars.length - 1; i >= 0; i -= 1) {
+    const { time, timeUtc } = bars[i];
+    if (typeof timeUtc === 'number' && timeUtc > 0) return nowSec + time - timeUtc;
+  }
+  return nowSec;
+}

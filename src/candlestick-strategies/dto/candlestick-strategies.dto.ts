@@ -99,6 +99,11 @@ export class CandlestickBacktestDto {
   @IsOptional()
   @IsObject()
   profitProtection?: Record<string, unknown>;
+
+  /** SL trail: half closed halfway to the target, the SL of the rest at the entry. */
+  @IsOptional()
+  @IsBoolean()
+  slTrail?: boolean;
 }
 
 export function assertCandlestickStrategyId(id: string): CandlestickStrategyId {

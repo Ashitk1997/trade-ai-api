@@ -4,6 +4,7 @@ import { fusionAlertText, telegramSafe } from './fusion-messages';
 import {
   atr, combine, ema, headlineTone, indexLevels, newsScore, optionScore, relevantHeadline, rsi, technicalScore,
 } from './fusion-scores';
+import { buildFusionReport } from './fusion-report';
 import { fusionExit, fusionResult, fusionStats } from './fusion-trades';
 import { FusionService, shouldAlert } from './fusion.service';
 
@@ -201,7 +202,7 @@ describe('India Fusion service', () => {
     };
   }
 
-  function service(options: { chainFails?: boolean; owners?: Array<Record<string, unknown>>; trades?: Row[] } = {}) {
+  function service(options: { photoFails?: boolean; chainFails?: boolean; owners?: Array<Record<string, unknown>>; trades?: Row[] } = {}) {
     const { five, fifteen, hour } = rising();
     const spot = five[five.length - 1].close;
     const strike = Math.round(spot / 50) * 50;
@@ -222,6 +223,7 @@ describe('India Fusion service', () => {
     };
     const saved: Record<string, unknown>[] = [];
     const sent: Array<{ chat: string; text: string }> = [];
+    const photos: Array<{ chat: string; png: Buffer; caption: string }> = [];
     const query = (value: unknown) => ({ sort: () => ({ lean: () => ({ exec: async () => value }) }), lean: () => ({ exec: async () => value }) });
     const snapshots = {
       findOne: () => query(null),
@@ -239,6 +241,11 @@ describe('India Fusion service', () => {
     const replies: Array<{ chat: string; text: string; replyTo?: number }> = [];
     const sender = {
       send: async (chat: string, text: string) => { sent.push({ chat, text }); return true; },
+      sendPhoto: async (chat: string, png: Buffer, caption: string) => {
+        if (options.photoFails) return false;
+        photos.push({ chat, png, caption });
+        return true;
+      },
       post: async (chat: string, text: string, replyTo?: number) => {
         if (replyTo) replies.push({ chat, text, replyTo });
         else sent.push({ chat, text });
@@ -248,7 +255,7 @@ describe('India Fusion service', () => {
     const trades = tradeModel(options.trades ?? []);
     const fusion = new FusionService(settings as never, snapshots as never, channels as never, trades as never, upstox as never, sender as never);
     fusion.headlines = async () => [{ title: 'Nifty, Sensex rally on FII buying', source: 'ET' }, { title: 'Bank Nifty gains', source: 'ET' }];
-    return { fusion, saved, sent, spot, strike, market, trades, replies, settings };
+    return { fusion, saved, sent, photos, spot, strike, market, trades, replies, settings };
   }
 
   it('scores an index with its ATM option premiums', async () => {
@@ -312,7 +319,7 @@ describe('India Fusion service', () => {
   });
 
   it('paper-trades an alert: buys the ATM option, replies at TP1, exits at TP2 and reports the day', async () => {
-    const { fusion, trades, replies, market, strike, sent } = service();
+    const { fusion, trades, replies, market, strike, sent, photos } = service();
     const start = ist(DAY2, 11, 55) + 25;
     await fusion.tick(start);
     expect(trades.rows).toHaveLength(1);
@@ -345,9 +352,26 @@ describe('India Fusion service', () => {
 
     const before = sent.length;
     await fusion.tick(ist(DAY2, 15, 31));
+    expect(sent).toHaveLength(before);
+    expect(photos).toHaveLength(1);
+    expect(photos[0].chat).toBe('-1001');
+    expect(photos[0].png.subarray(1, 4).toString()).toBe('PNG');
+    expect(photos[0].caption).toContain('1 trade · 1 won');
+    const report = buildFusionReport('2026-12-24', trades.rows as never);
+    expect(report).toMatchObject({ trades: 1, wins: 1, points: 40, rupees: Math.round(trades.rows[0].netPnl) });
+    expect(report.rows[0]).toMatchObject({ time: '11:55 AM', contract: `NIFTY ${strike} CE`, entry: 100, exit: 140, result: 'TP2', high: 140, highPoints: 40, lotSize: 65 });
+    expect(report.rows[0].highRupees).toBe(report.rows[0].rupees);
+  });
+
+  it('sends the daily report as text when Telegram does not take the picture', async () => {
+    const { fusion, market, sent } = service({ photoFails: true });
+    await fusion.tick(ist(DAY2, 11, 55) + 25);
+    market.ltp = 90;
+    await fusion.tick(ist(DAY2, 15, 15) + 1);
+    const before = sent.length;
+    await fusion.tick(ist(DAY2, 15, 31));
     expect(sent).toHaveLength(before + 1);
-    expect(sent[before].text).toContain('paper trades');
-    expect(sent[before].text).toContain('1 trade  ·  1 won');
+    expect(sent[before].text).toContain('1 trade  ·  0 won');
   });
 
   it('closes an open paper trade at 15:15 at its last price', async () => {

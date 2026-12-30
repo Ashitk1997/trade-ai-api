@@ -11,6 +11,7 @@ import { BrokerAccount, BrokerAccountSchema } from '../brokers/broker-account.sc
 import { resolveEnvFiles } from '../config/env-files';
 import { validateEnvironment } from '../config/env.validation';
 import { FusionAgentLlmModule } from '../fusion-agent/llm/llm.module';
+import { StrategyAccessModule } from '../access/strategy-access.module';
 import { PlatformModule } from '../modules/platform/platform.module';
 import { StrategyAssignment, StrategyAssignmentSchema } from '../strategies/strategy-assignment.schema';
 import { User, UserSchema } from '../users/user.schema';
@@ -39,6 +40,7 @@ import { StockEngineService } from './stocks/stock-engine.service';
       }),
     }),
     PlatformModule,
+    StrategyAccessModule,
     IndiaCoreModule,
     FusionAgentLlmModule,
     MongooseModule.forFeature([

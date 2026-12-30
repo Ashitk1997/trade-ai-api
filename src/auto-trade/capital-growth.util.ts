@@ -1,4 +1,3 @@
-import { StrategyId } from '../strategies/strategy.types';
 import { GOLD_1000_CHALLENGE_PLAN } from './gold-1000-challenge.util';
 
 export const DEFAULT_CAPITAL_GROWTH_MIN_PROFIT_USD = 1;
@@ -25,10 +24,6 @@ export type CapitalGrowthSessionFields = {
 };
 
 export const CAPITAL_GROWTH_AUTO_FLIP_CONFIRM_MS = 18_000;
-
-export function defaultCapitalGrowthEnabled(strategyId: StrategyId | string | undefined): boolean {
-  return strategyId === 'XAUUSD_MRPC_SCALP';
-}
 
 export function capitalGrowthActive(session: CapitalGrowthSessionFields): boolean {
   return session.enableCapitalGrowthMode === true;
@@ -118,15 +113,15 @@ export function applyCapitalGrowthRuntime(
   return true;
 }
 
+/** Growth mode is off unless the user turned it on: with it on, the trades are not those of the backtest. */
 export function mergeCapitalGrowthDefaultsForSave(
-  strategyId: StrategyId | string,
   input: Partial<CapitalGrowthSessionFields>,
   previous?: CapitalGrowthSessionFields | null,
 ): CapitalGrowthSessionFields {
   const enableCapitalGrowthMode =
     input.enableCapitalGrowthMode
     ?? previous?.enableCapitalGrowthMode
-    ?? defaultCapitalGrowthEnabled(strategyId);
+    ?? false;
   const capitalGrowthMinProfitUsd =
     input.capitalGrowthMinProfitUsd
     ?? previous?.capitalGrowthMinProfitUsd

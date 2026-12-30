@@ -2,6 +2,7 @@ import { forwardRef, Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { StrategyAccessService } from '../access/strategy-access.service';
 import { NewsConfigService } from './news-config.service';
 import type { GoldDirection } from './news-impact.types';
 import { NewsNotificationDedup } from './schemas/news-notification-dedup.schema';
@@ -38,6 +39,8 @@ export class NewsNotificationService {
     private readonly telegram: TelegramAlertService,
     private readonly impacts: NewsImpactService,
     private readonly push: PushNotificationService,
+    /** What the platform owner opened for each account. Tests leave it out: everything is open. */
+    private readonly rules?: StrategyAccessService,
   ) {}
 
   enabled(): boolean {
@@ -49,6 +52,7 @@ export class NewsNotificationService {
   /** Economic news delivery: per-owner group in news settings, else TELEGRAM_CHAT_ID. */
   private async deliveryChatIds(ownerId?: string): Promise<string[]> {
     if (ownerId) {
+      if (this.rules && !(await this.rules.telegram(ownerId))) return [];
       const risk = await this.riskSettings
         .findOne({ ownerId: new Types.ObjectId(ownerId) })
         .select({ telegramChatId: 1 })
@@ -220,7 +224,8 @@ export class NewsNotificationService {
     const bucket = `risk:${eventId}:${Math.floor(Date.now() / 600_000)}`;
     if (ownerId) {
       const ok = await this.notifyOwner(ownerId, 'TRADING_BLOCKED', bucket, text);
-      if (!ok) await this.notifyOnce('TRADING_BLOCKED', bucket, text);
+      // Without Telegram settings it stays with the account's own push; the server's group is not told either.
+      if (!ok && ((await this.rules?.telegram(ownerId)) ?? true)) await this.notifyOnce('TRADING_BLOCKED', bucket, text);
       return;
     }
     await this.notifyOnce('TRADING_BLOCKED', bucket, text);
@@ -253,6 +258,7 @@ export class NewsNotificationService {
   }
 
   async sendTest(ownerId: string): Promise<{ ok: boolean; message?: string; deliveryChatId?: string }> {
+    await this.rules?.assertTelegram(ownerId);
     if (!this.enabled()) {
       return { ok: false, message: 'News Telegram off — set TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, NEWS_TELEGRAM_ALERTS=true.' };
     }
