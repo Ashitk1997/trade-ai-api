@@ -4,6 +4,7 @@ import { Model } from 'mongoose';
 import { StrategyAccessService } from '../../access/strategy-access.service';
 import { LlmService } from '../../fusion-agent/llm/llm.service';
 import { AlertChannel } from '../alerts/alert.schemas';
+import { telegramChatIdsMatch } from '../../telegram-group-signals/telegram-chat-id.util';
 import { DEFAULT_LOT_SIZE } from '../alerts/alert-report';
 import { premiumPlan } from '../alerts/alert-premium';
 import { AlertSender } from '../alerts/alert-sender.service';
@@ -280,15 +281,30 @@ export class FusionService {
     }
   }
 
+  /** The /ai_report command: that day's closed paper trades of the indices this group gets alerts for. */
+  async sendReportToChat(chatId: string, day: string): Promise<'SENT' | 'NOT_LINKED' | 'EMPTY' | 'OPEN' | 'FAILED'> {
+    const indices = new Set<string>();
+    for (const owner of await this.allowed(await this.settings.find({ enabled: true }).lean().exec())) {
+      const chat = await this.chatOf(owner);
+      if (!chat || !telegramChatIdsMatch(chat, chatId) || !(await this.telegramOpen(owner.ownerId))) continue;
+      for (const underlying of owner.underlyings) indices.add(underlying);
+    }
+    if (!indices.size) return 'NOT_LINKED';
+    const mine = (await this.trades.find({ tradingDay: day }).sort({ entryAt: 1 }).lean().exec()).filter((trade) => indices.has(trade.underlying));
+    const closed = mine.filter((trade) => trade.status === 'CLOSED');
+    if (!closed.length) return mine.length ? 'OPEN' : 'EMPTY';
+    return (await this.sendReport(chatId, day, closed)) ? 'SENT' : 'FAILED';
+  }
+
   /** The day's report as a picture, like the India alerts report; as text when the picture could not be sent. */
-  private async sendReport(chat: string, day: string, trades: IndiaFusionTrade[]): Promise<void> {
+  private async sendReport(chat: string, day: string, trades: IndiaFusionTrade[]): Promise<boolean> {
     const sent = await fusionReportPng(day, trades)
       .then((png) => this.sender.sendPhoto(chat, png, fusionReportCaption(day, trades), `india-fusion-ai-${day}.png`))
       .catch((error) => {
         this.logger.warn(`Fusion report picture: ${error instanceof Error ? error.message : String(error)}`);
         return false;
       });
-    if (!sent) await this.sender.send(chat, fusionReportText(day, trades));
+    return sent || Boolean(await this.sender.send(chat, fusionReportText(day, trades)));
   }
 
   /** Scores one index now. Fails only without candles; the option chain and the news are left out when missing. */

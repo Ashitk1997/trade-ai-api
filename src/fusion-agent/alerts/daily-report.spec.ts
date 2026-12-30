@@ -51,7 +51,7 @@ describe('Fusion AI Agent daily report', () => {
     const rows = [alert(), alert({ ownerId: 'b' }), alert({ ownerId: 'own' }), alert({ ownerId: 'off' })];
     const runs = new Set<string>();
     const sent: string[] = [];
-    const model = { find: () => ({ sort: () => ({ lean: async () => rows }) }) };
+    const model = { find: () => ({ sort: () => ({ lean: async () => rows }) }), distinct: async () => ['a', 'own', 'quiet'] };
     const runModel = {
       updateOne: async ({ istDate }: { istDate: string }) => {
         const fresh = !runs.has(istDate);
@@ -64,7 +64,7 @@ describe('Fusion AI Agent daily report', () => {
       configured: true, resolveChatId: (chat?: string) => chat || '-1',
       sendPhotoPng: async (_png: Buffer, caption: string, chat: string) => { sent.push(`${chat} ${caption.split('\n')[1]}`); return photo(); },
     };
-    const settings = { telegramOpen: async (id: string) => id !== 'closed', getOrCreate: async (id: string) => ({ telegramEnabled: id !== 'off', telegramChatId: id === 'own' ? '-2' : undefined }) };
+    const settings = { telegramOpen: async (id: string) => id !== 'closed', getOrCreate: async (id: string) => ({ telegramEnabled: id !== 'off', telegramChatId: id === 'own' ? '-2' : id === 'quiet' ? '-3' : undefined }) };
     return { sent, reports: new DailyReportService(model as never, runModel as never, telegram as never, settings as never) };
   }
 
@@ -74,6 +74,16 @@ describe('Fusion AI Agent daily report', () => {
     await reports.tick(now);
     await reports.tick(now + 60_000);
     expect(sent).toEqual(['-1 1 alert · 0 won · $0.00 (0.01 lot)', '-2 1 alert · 0 won · $0.00 (0.01 lot)']);
+  });
+
+  it('sends a group its own report when it asks, as often as it asks', async () => {
+    const { sent, reports } = service(() => 7);
+    expect(await reports.sendToChat('-2', '2026-12-30')).toBe('SENT');
+    expect(await reports.sendToChat('-2', '2026-12-30')).toBe('SENT');
+    expect(await reports.sendToChat('-3', '2026-12-30')).toBe('EMPTY');
+    expect(await reports.sendToChat('-9', '2026-12-30')).toBe('NOT_LINKED');
+    expect(sent).toEqual(Array(2).fill('-2 1 alert · 0 won · $0.00 (0.01 lot)'));
+    expect(await service(() => null).reports.sendToChat('-2', '2026-12-30')).toBe('FAILED');
   });
 
   it('tries again 10 minutes after a failure, and not after noon the next day', async () => {

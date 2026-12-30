@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { dayTitle } from '../../india/alerts/alert-report';
+import { telegramChatIdsMatch } from '../../telegram-group-signals/telegram-chat-id.util';
 import { SettingsService } from '../settings/settings.service';
 import { agentReportPng, buildAgentReport, dollars, REPORT_LOTS } from './daily-report-png';
 import { AlertEvent } from './schemas/alert-event.schema';
@@ -65,16 +66,49 @@ export class DailyReportService {
     }
   }
 
+  /** The /ai_report command: the alerts this group got on `day` (11:30 PM to 11:30 PM IST), as far as it has gone. */
+  async sendToChat(chatId: string, day: string): Promise<'SENT' | 'NOT_LINKED' | 'EMPTY' | 'FAILED'> {
+    const end = Date.parse(`${day}T00:00:00Z`) + REPORT_AT_MS;
+    const chats = await this.byChat(new Date(end - DAY_MS), new Date(end));
+    const found = [...chats].find(([chat]) => telegramChatIdsMatch(chat, chatId));
+    if (!found) {
+      // A group that gets no Agent alerts is not told about this report.
+      const owners: string[] = await this.alertModel.distinct('ownerId', { telegramSentAt: { $ne: null } });
+      const groups = await this.chatOf(owners);
+      return [...groups.values()].some((chat) => chat && telegramChatIdsMatch(chat, chatId)) ? 'EMPTY' : 'NOT_LINKED';
+    }
+    return (await this.photo(found[0], day, found[1])) === null ? 'FAILED' : 'SENT';
+  }
+
+  /** The picture with its caption; null when it could not be made or Telegram did not take it. */
+  private async photo(chatId: string, day: string, alerts: AlertEvent[]): Promise<number | null> {
+    try {
+      const report = buildAgentReport(day, alerts);
+      const caption = `📊 Fusion AI Agent · Daily report · ${dayTitle(day)}\n`
+        + `${report.trades} ${report.trades === 1 ? 'alert' : 'alerts'} · ${report.wins} won · ${dollars(report.usd)} (${REPORT_LOTS} lot)`;
+      return await this.telegram.sendPhotoPng(await agentReportPng(report), caption, chatId);
+    } catch (error) {
+      this.logger.warn(`Fusion Agent daily report: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  }
+
+  /** The group of each account; '' while its Telegram alerts are off. */
+  private async chatOf(ownerIds: string[]): Promise<Map<string, string>> {
+    const chats = new Map<string, string>();
+    for (const ownerId of new Set(ownerIds)) {
+      const { telegramEnabled, telegramChatId } = await this.settings.getOrCreate(ownerId);
+      chats.set(ownerId, telegramEnabled === false || !(await this.settings.telegramOpen(ownerId)) ? '' : this.telegram.resolveChatId(telegramChatId));
+    }
+    return chats;
+  }
+
   private async byChat(start: Date, end: Date): Promise<Map<string, AlertEvent[]>> {
     const alerts = await this.alertModel
       .find({ telegramSentAt: { $gte: start, $lt: end }, telegramRepeat: { $ne: true }, decision: { $in: ['BUY', 'SELL'] } })
       .sort({ telegramSentAt: 1 })
       .lean<AlertEvent[]>();
-    const chatOf = new Map<string, string>();
-    for (const ownerId of new Set(alerts.map((alert) => alert.ownerId))) {
-      const { telegramEnabled, telegramChatId } = await this.settings.getOrCreate(ownerId);
-      chatOf.set(ownerId, telegramEnabled === false || !(await this.settings.telegramOpen(ownerId)) ? '' : this.telegram.resolveChatId(telegramChatId));
-    }
+    const chatOf = await this.chatOf(alerts.map((alert) => alert.ownerId));
     const chats = new Map<string, AlertEvent[]>();
     for (const alert of alerts) {
       const chatId = chatOf.get(alert.ownerId);
@@ -92,15 +126,7 @@ export class DailyReportService {
         throw error;
       });
     if (!claimed.upsertedCount) return true;
-    let messageId: number | null = null;
-    try {
-      const report = buildAgentReport(day, alerts);
-      const caption = `📊 Fusion AI Agent · Daily report · ${dayTitle(day)}\n`
-        + `${report.trades} ${report.trades === 1 ? 'alert' : 'alerts'} · ${report.wins} won · ${dollars(report.usd)} (${REPORT_LOTS} lot)`;
-      messageId = await this.telegram.sendPhotoPng(await agentReportPng(report), caption, chatId);
-    } catch (error) {
-      this.logger.warn(`Fusion Agent daily report: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    const messageId = await this.photo(chatId, day, alerts);
     if (messageId === null) {
       await this.runModel.deleteOne(run);
       return false;

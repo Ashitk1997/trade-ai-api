@@ -13,7 +13,9 @@ import { previousIstCalendarDate } from './telegram-daily-report.util';
 import { telegramBotCanonicalChatId } from '../telegram-group-signals/telegram-chat-id.util';
 import { telegramChatIdsMatch } from '../telegram-group-signals/telegram-entity-resolver';
 import { telegramFetch } from '../telegram-group-signals/telegram-http.util';
+import { DailyReportService } from '../fusion-agent/alerts/daily-report.service';
 import { AlertReportService } from '../india/alerts/alert-report.service';
+import { FusionService } from '../india/fusion/fusion.service';
 
 /** One India report per chat per minute: anyone in a group can send the command. */
 const INDIA_REPORT_GAP_MS = 60_000;
@@ -25,6 +27,7 @@ export class TelegramCommandService {
   private updateOffset = 0;
   private polling = false;
   private readonly indiaReportAt = new Map<string, number>();
+  private readonly aiReportAt = new Map<string, number>();
 
   constructor(
     private readonly config: ConfigService,
@@ -90,6 +93,10 @@ export class TelegramCommandService {
       const handled = await this.sendIndiaReport(chatId, command === '/report_yesterday' ? 'yesterday' : args[0], command === '/india_report');
       if (handled) return;
     }
+    if (command === '/ai_report') {
+      await this.sendAiReports(chatId, args[0]);
+      return;
+    }
     if (!allowed && command !== '/help' && command !== '/start') {
       await this.telegram.sendPlainMessage(
         chatId,
@@ -151,6 +158,7 @@ export class TelegramCommandService {
       '/report_yesterday — same report for yesterday',
       '/report 2026-03-08 — optional date (YYYY-MM-DD)',
       '/india_report [yesterday|YYYY-MM-DD] — India index options report (in an India alerts group, /report works too)',
+      '/ai_report [yesterday|YYYY-MM-DD] — this group’s own report: India alerts, India Fusion AI or Fusion AI Agent',
       '',
       'Live alerts still come from the auto-trade engine (~45s). These are for testing only.',
     ].join('\n');
@@ -317,6 +325,35 @@ export class TelegramCommandService {
     if (result === 'EMPTY') await this.telegram.sendPlainMessage(chatId, `No India alert on ${day}.`);
     if (result === 'FAILED') await this.telegram.sendPlainMessage(chatId, 'The India report could not be sent. Try again in a minute.');
     return true;
+  }
+
+  /** One command for the India alerts, India Fusion AI and Fusion AI Agent reports: only what this group gets alerts of. */
+  private async sendAiReports(chatId: string, dayArg?: string): Promise<void> {
+    const day = this.resolveReportDay(dayArg);
+    if (!day) {
+      await this.telegram.sendPlainMessage(chatId, 'Use /ai_report, /ai_report yesterday or /ai_report 2026-12-21 (YYYY-MM-DD, IST day).');
+      return;
+    }
+    if (Date.now() - (this.aiReportAt.get(chatId) ?? 0) < INDIA_REPORT_GAP_MS) return;
+    this.aiReportAt.set(chatId, Date.now());
+    const parts: Array<[name: string, send: () => Promise<string>]> = [
+      ['India alerts', () => this.moduleRef.get(AlertReportService, { strict: false }).sendToChat(chatId, day)],
+      ['India Fusion AI', () => this.moduleRef.get(FusionService, { strict: false }).sendReportToChat(chatId, day)],
+      ['Fusion AI Agent', () => this.moduleRef.get(DailyReportService, { strict: false }).sendToChat(chatId, day)],
+    ];
+    const notes: string[] = [];
+    let sent = 0;
+    for (const [name, send] of parts) {
+      const result = await send().catch((error: unknown) => {
+        this.logger.warn(`/ai_report ${name}: ${error instanceof Error ? error.message : String(error)}`);
+        return 'FAILED';
+      });
+      if (result === 'SENT') sent += 1;
+      else if (result === 'EMPTY') notes.push(`${name}: nothing on ${day}.`);
+      else if (result === 'OPEN') notes.push(`${name}: the trades of ${day} are still open.`);
+      else if (result === 'FAILED') notes.push(`${name}: the report could not be sent. Try again in a minute.`);
+    }
+    if (notes.length || !sent) await this.telegram.sendPlainMessage(chatId, notes.join('\n') || 'This group gets no India or Fusion AI alerts, so there is no report for it.');
   }
 
   private async runOneCycle(chatId: string): Promise<void> {

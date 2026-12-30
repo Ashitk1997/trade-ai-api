@@ -374,6 +374,20 @@ describe('India Fusion service', () => {
     expect(sent[before].text).toContain('1 trade  ·  0 won');
   });
 
+  it('sends the report again when its group asks for it, and to no other group', async () => {
+    const { fusion, market, sent, photos } = service();
+    await fusion.tick(ist(DAY2, 11, 55) + 25);
+    const chat = sent[0].chat;
+    expect(await fusion.sendReportToChat(chat, '2026-12-24')).toBe('OPEN');
+    market.ltp = 90;
+    await fusion.tick(ist(DAY2, 15, 15) + 1);
+    expect(await fusion.sendReportToChat(chat, '2026-12-24')).toBe('SENT');
+    expect(photos).toHaveLength(1);
+    expect(await fusion.sendReportToChat(chat, '2026-12-23')).toBe('EMPTY');
+    expect(await fusion.sendReportToChat('-100999', '2026-12-24')).toBe('NOT_LINKED');
+    expect(photos).toHaveLength(1);
+  });
+
   it('closes an open paper trade at 15:15 at its last price', async () => {
     const { fusion, trades, market, replies } = service();
     await fusion.tick(ist(DAY2, 11, 55) + 25);
