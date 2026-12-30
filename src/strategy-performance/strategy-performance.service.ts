@@ -13,6 +13,7 @@ import { istClock } from '../india/market/session';
 import { findStrategy, settingsProblem, STRATEGIES } from '../india/strategy/strategy.registry';
 import { processHasRole } from '../modules/platform/process-roles';
 import { StrategiesService } from '../strategies/strategies.service';
+import { isGold } from '../strategies/realistic-exit';
 import { MT5_TF } from '../strategies/mt5-timeframes';
 import type { PriceBar } from '../strategies/strategy.types';
 import { User } from '../users/user.schema';
@@ -60,6 +61,8 @@ export interface YearResult {
   /** Rupees for 2 lots after charges (estimate), or dollars for 0.01 lot. */
   money?: number;
   currency: 'INR' | 'USD';
+  /** The same trades followed on smaller candles, after the spread. Forex only. */
+  realistic?: { trades: number; winRate: number; net: number; money?: number };
 }
 
 export interface IndiaPerformanceRow {
@@ -170,7 +173,8 @@ export class StrategyPerformanceService implements OnModuleInit, OnModuleDestroy
       const bars = await this.yearOfHours(symbol, accounts);
       first = Math.min(first, bars[0].time);
       last = Math.max(last, bars[bars.length - 1].time);
-      rows.push(...forexRows(symbol, bars));
+      const small = await this.quarterHours(symbol, accounts, bars[0].time);
+      rows.push(...forexRows(symbol, bars, small.bars.length ? [{ periodSec: 900, bars: small.bars }] : [], small.spread));
     }
     const day = (seconds: number) => new Date(seconds * 1000).toISOString().slice(0, 10);
     await this.snapshots.updateOne(
@@ -248,6 +252,26 @@ export class StrategyPerformanceService implements OnModuleInit, OnModuleDestroy
     return rows.sort((a, b) => Number(a.tradingMode !== 'PAPER_TRADING') - Number(b.tradingMode !== 'PAPER_TRADING'));
   }
 
+  /** 15-minute candles over the year and the spread now, for the realistic result; empty when the broker does not give them. */
+  private async quarterHours(symbol: string, accounts: Awaited<ReturnType<StrategyPerformanceService['ownerAccounts']>>, fromTime: number) {
+    for (const account of accounts) {
+      try {
+        const name = resolveBrokerSymbol(symbol, account);
+        const [bars, tick] = await Promise.all([
+          this.connections.priceHistory(account.platform, account.terminalId!, {
+            symbol: name, timeframe: 15, maxBars: 20_000, fromTime, toTime: Math.floor(Date.now() / 1000) + 86_400, pageSize: 5_000,
+          }),
+          // Gold pays a fixed spread.
+          isGold(symbol) ? undefined : this.connections.symbolInfoTick(account.platform, account.terminalId!, name),
+        ]);
+        return { bars, spread: tick ? Math.max(0, tick.ask - tick.bid) : 0 };
+      } catch (error) {
+        this.logger.warn(`${symbol}: no 15-minute candles for the realistic result (${error instanceof Error ? error.message : String(error)})`);
+      }
+    }
+    return { bars: [] as PriceBar[], spread: 0 };
+  }
+
   /** From the first account that has the symbol. */
   private async yearOfHours(symbol: string, accounts: Awaited<ReturnType<StrategyPerformanceService['ownerAccounts']>>) {
     const problems: string[] = [];
@@ -307,10 +331,10 @@ export class StrategyPerformanceService implements OnModuleInit, OnModuleDestroy
 
   /** The stored set, over `period` when given. The single trades and the outcome counts are for calculating and checking only. */
   private async stored(market: string, period?: Period | null) {
-    const doc = await this.snapshots.findOne({ market }).select(period ? '' : '-rows.closed').lean().exec();
+    const doc = await this.snapshots.findOne({ market }).select(period ? '' : '-rows.closed -rows.realClosed').lean().exec();
     if (!doc) return null;
     const set = period ? setInPeriod(doc, period) : { from: doc.from, to: doc.to, rows: doc.rows };
-    return { ...set, rows: set.rows.map(({ outcomes: _outcomes, closed: _closed, ...row }) => row) };
+    return { ...set, rows: set.rows.map(({ outcomes: _outcomes, closed: _closed, realClosed: _realClosed, ...row }) => row) };
   }
 
   /** Candlestick strategies over a year, or over the asked part of it. */
@@ -344,6 +368,10 @@ export class StrategyPerformanceService implements OnModuleInit, OnModuleDestroy
           trades: row.trades, winRate: row.winRate, profitFactor: row.profitFactor, net: row.netPips, maxDrawdown: row.maxDrawdownPips,
           unit: 'pips', money: pointsToUsd(row.symbol, row.netPips * getPipSize(row.symbol), 0.01, ABOUT_USDJPY),
           currency: 'USD',
+          ...(row.realistic ? { realistic: {
+            trades: row.realistic.trades, winRate: row.realistic.winRate, net: row.realistic.netPips,
+            money: pointsToUsd(row.symbol, row.realistic.netPips * getPipSize(row.symbol), 0.01, ABOUT_USDJPY),
+          } } : {}),
         };
       }) : []));
     return [

@@ -286,13 +286,15 @@ abstract class BaseMetaRpcAdapter implements MetaRpcAdapter {
 
   async priceHistory(
     terminalId: string,
-    input: { symbol: string; timeframe: number; maxBars: number; fromTime?: number; toTime?: number },
+    input: { symbol: string; timeframe: number; maxBars: number; fromTime?: number; toTime?: number; pageSize?: number },
   ): Promise<MetaRpcPriceBar[]> {
     if (this.platform === 'MT4') {
       throw new Error('Price history through MetaRPC is supported for MT5 accounts only.');
     }
     const maxBars = Math.min(20_000, Math.max(1, Math.floor(input.maxBars) || 1));
-    if (maxBars <= PRICE_HISTORY_PAGE) {
+    // Backtests read long histories in larger pages; live reads stay small.
+    const pageSize = Math.min(5_000, Math.max(PRICE_HISTORY_PAGE, input.pageSize ?? 0));
+    if (maxBars <= pageSize) {
       return this.fetchPriceHistoryPage(terminalId, { ...input, maxBars });
     }
 
@@ -305,7 +307,7 @@ abstract class BaseMetaRpcAdapter implements MetaRpcAdapter {
         pageBars = await this.fetchPriceHistoryPage(terminalId, {
           symbol: input.symbol,
           timeframe: input.timeframe,
-          maxBars: Math.min(PRICE_HISTORY_PAGE, maxBars - collected.length),
+          maxBars: Math.min(pageSize, maxBars - collected.length),
           fromTime,
           toTime,
         });

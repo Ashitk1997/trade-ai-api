@@ -1,3 +1,6 @@
+import { backtestTimeframeLabel, formatIst } from './backtest-report';
+import { type CandleSeries, isGold } from './realistic-exit';
+import { usesSharedExit } from './shared-exit';
 import {
   BadRequestException,
   ConflictException,
@@ -60,8 +63,15 @@ import {
   type BacktestProfitProtection,
 } from './profit-protection-backtest';
 
+/** Candles in one MT5 answer while a backtest loads its history. */
+const BACKTEST_PAGE = 5_000;
+/** Smaller candles of past days are kept this long: the dashboard runs every strategy over the same days. */
+const FINER_KEEP_MS = 10 * 60_000;
+
 @Injectable()
 export class StrategiesService {
+  private finerKept: { key: string; until: number; series: Promise<CandleSeries[]> } | null = null;
+
   constructor(
     @InjectModel(StrategyProfile.name) private readonly profiles: Model<StrategyProfile>,
     @InjectModel(BrokerAccount.name) private readonly accounts: Model<BrokerAccount>,
@@ -239,9 +249,15 @@ export class StrategiesService {
     if (stopProblem) throw new BadRequestException(stopProblem);
     const runPreset = preset;
     const emaDepth = runPreset.strategyId === 'EMA_200_CROSS' ? EMA_200_BACKTEST_HISTORY_BARS : undefined;
-    const load = (timeframe: number, requestedMax?: number) => {
+    /** Timeframes whose candles start after the first chosen day. */
+    const lateFrames = new Map<number, number>();
+    const load = async (timeframe: number, requestedMax?: number) => {
       const query = backtestPriceHistoryQuery(fromSec, toSec, timeframe, undefined, requestedMax ?? emaDepth);
-      return this.loadBacktestBars(account, input.symbol, timeframe, query, historyTelemetry);
+      const loaded = await this.loadBacktestBars(account, input.symbol, timeframe, query, historyTelemetry);
+      const first = loaded[0] && (loaded[0].timeUtc || loaded[0].time);
+      // Three days: a weekend or a holiday is not missing history.
+      if (first && requestedMax === undefined && first > fromSec + 3 * 86_400) lateFrames.set(timeframe, first);
+      return loaded;
     };
     /** A strategy that reads several timeframes gets the chosen one in place of its own entry frame. */
     const frame = runPreset.timeframe;
@@ -348,7 +364,20 @@ export class StrategiesService {
     } else {
       bars = await load(runPreset.timeframe);
     }
+    const finer = usesSharedExit(runPreset.strategyId) && !input.profitProtection
+      ? await this.finerCandles(account, input.symbol, barPeriodSeconds(frame), { fromTime: fromSec, toTime: toSec })
+      : [];
+    const goldOrPaid = isGold(input.symbol) || (input.spread ?? 0) + (input.slippage ?? 0) > 0;
+    const brokerSpread = goldOrPaid || !account?.terminalId ? undefined
+      : await this.connections.symbolInfoTick(account.platform, account.terminalId, input.symbol.trim())
+        .then(({ ask, bid }) => Math.max(0, ask - bid)).catch(() => undefined);
+    // Strategies that load their candles in their own way.
+    const firstBar = bars[0] && (bars[0].timeUtc || bars[0].time);
+    if (firstBar && firstBar > fromSec + 3 * 86_400) lateFrames.set(frame, firstBar);
+    const late = [...lateFrames].sort((a, b) => b[1] - a[1])[0];
     return buildBacktestReport({
+      finer, brokerSpread,
+      ...(late ? { dataWarning: `${backtestTimeframeLabel(late[0])} candles start only on ${formatIst(late[1])} IST. Trades before that are missing or not complete in this result.` } : {}),
       preset: runPreset,
       symbol: input.symbol.trim(),
       params,
@@ -576,7 +605,7 @@ export class StrategiesService {
     symbol: string,
     timeframe: number,
     maxBars: number,
-    range?: { fromTime?: number; toTime?: number },
+    range?: { fromTime?: number; toTime?: number; pageSize?: number },
   ): Promise<PriceBar[]> {
     return this.connections.priceHistory(account.platform, account.terminalId!, {
       symbol: symbol.trim(),
@@ -584,7 +613,31 @@ export class StrategiesService {
       maxBars,
       fromTime: range?.fromTime,
       toTime: range?.toTime,
+      ...(range?.pageSize ? { pageSize: range.pageSize } : {}),
     });
+  }
+
+  /** Smaller candles over the chosen days, to follow the trades of the realistic result. Missing ones are left out. */
+  private async finerCandles(
+    account: Parameters<StrategiesService['loadBacktestBars']>[0], symbol: string, periodSec: number,
+    range: { fromTime: number; toTime: number },
+  ): Promise<CandleSeries[]> {
+    const load = async (): Promise<CandleSeries[]> => {
+      const wanted = [1, 5, 15];
+      const telemetry: { usedPublicFallback?: boolean } = {};
+      const loaded = await Promise.all(wanted.map((minutes) => this.loadBacktestBars(account, symbol, minutes, { ...range, maxBars: 20_000 }, telemetry).catch(() => [])));
+      // Public candles are not those of the broker the trades were found on.
+      if (telemetry.usedPublicFallback) return [];
+      return loaded.flatMap((bars, i) => (bars.length ? [{ periodSec: wanted[i] * 60, bars }] : []));
+    };
+    const key = [account?.platform, account?.terminalId, symbol.trim(), range.fromTime, range.toTime].join('|');
+    // Candles of today still change, and a failed load is not kept.
+    if (!account?.terminalId || range.toTime * 1000 > Date.now()) return (await load()).filter((one) => one.periodSec < periodSec);
+    if (this.finerKept?.key !== key || this.finerKept.until < Date.now()) this.finerKept = { key, until: Date.now() + FINER_KEEP_MS, series: load() };
+    const kept = this.finerKept;
+    const series = await kept.series;
+    if (series.length < 3 && this.finerKept === kept) this.finerKept = null;
+    return series.filter((one) => one.periodSec < periodSec);
   }
 
   private async loadBacktestBars(
@@ -600,6 +653,7 @@ export class StrategiesService {
         return await this.loadBars(account, trimmed, timeframe, query.maxBars, {
           fromTime: query.fromTime,
           toTime: query.toTime,
+          pageSize: BACKTEST_PAGE,
         });
       } catch (error) {
         if (!(error instanceof MetaRpcTerminalNotFoundError)) throw error;

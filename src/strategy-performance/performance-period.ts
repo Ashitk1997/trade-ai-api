@@ -1,4 +1,4 @@
-import type { ClosedTrade, ForexPerformanceRow, PeriodCell } from './strategy-performance.schema';
+import type { ClosedTrade, ForexPerformanceRow, PeriodCell, RealisticRow } from './strategy-performance.schema';
 
 export type Period = { from: string; to: string };
 
@@ -29,12 +29,8 @@ export function cellsOf(trades: ReadonlyArray<readonly [time: number, net: numbe
   return [...cells.values()].map(([key, net, count]): PeriodCell => [key, round(net), count]).sort((a, b) => a[0].localeCompare(b[0]));
 }
 
-/**
- * The same row over some days only, by the IST day of the entry. The trades keep their stored order, so the whole
- * stored period gives the stored result again.
- */
-export function rowInPeriod({ closed = [], ...row }: ForexPerformanceRow, { from, to }: Period): ForexPerformanceRow {
-  const values = closed.filter(([time]) => { const day = istDayOf(time); return day >= from && day <= to; }).map(([, pips]) => pips);
+/** Trades, win rate and pips of a list of results in time order. */
+export function resultOf(values: number[]): Omit<RealisticRow, 'cells'> {
   let net = 0;
   let peak = 0;
   let drawdown = 0;
@@ -48,7 +44,6 @@ export function rowInPeriod({ closed = [], ...row }: ForexPerformanceRow, { from
   const lost = won - net;
   const wins = values.filter((pips) => pips > 0).length;
   return {
-    ...row,
     trades: values.length,
     wins,
     winRate: values.length ? round((wins / values.length) * 100) : 0,
@@ -56,6 +51,17 @@ export function rowInPeriod({ closed = [], ...row }: ForexPerformanceRow, { from
     netPips: round(net),
     maxDrawdownPips: round(drawdown),
   };
+}
+
+const inDays = (trades: ClosedTrade[], { from, to }: Period) => trades.filter(([time]) => { const day = istDayOf(time); return day >= from && day <= to; });
+
+/**
+ * The same row over some days only, by the IST day of the entry. The trades keep their stored order, so the whole
+ * stored period gives the stored result again.
+ */
+export function rowInPeriod({ closed = [], realClosed, ...row }: ForexPerformanceRow, { from, to }: Period): ForexPerformanceRow {
+  const pipsOf = (trades: ClosedTrade[]) => resultOf(inDays(trades, { from, to }).map(([, pips]) => pips));
+  return { ...row, ...pipsOf(closed), ...(realClosed ? { realistic: pipsOf(realClosed) } : {}) };
 }
 
 /** The asked days as far as they are stored. */
@@ -69,9 +75,14 @@ export function setInPeriod(doc: { from: string; to: string; rows: ForexPerforma
   if (!doc.rows.every((row) => row.closed)) return { ...stored, rows: doc.rows, stored, ready: false };
   const { from, to } = within(period, stored);
   const cell = cellOf({ from, to });
-  const rows = doc.rows.map((row) => ({
-    ...rowInPeriod(row, { from, to }), cells: cellsOf(row.closed!.filter(([time]) => { const day = istDayOf(time); return day >= from && day <= to; }), cell),
-  }));
+  const cells = (trades: ClosedTrade[]) => cellsOf(inDays(trades, { from, to }), cell);
+  const rows = doc.rows.map((row): ForexPerformanceRow => {
+    const { realistic, ...result } = rowInPeriod(row, { from, to });
+    return {
+      ...result, cells: cells(row.closed!),
+      ...(realistic && row.realClosed ? { realistic: { ...realistic, cells: cells(row.realClosed) } } : {}),
+    };
+  });
   return { from, to, cell, rows, stored, ready: true };
 }
 

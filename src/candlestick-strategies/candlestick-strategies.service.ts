@@ -14,7 +14,10 @@ import { barTimeToUtc } from '../strategies/bar-time.util';
 import { PublicMarketBarsService } from '../strategies/public-market-bars.service';
 import { MetaRpcTerminalNotFoundError } from '../brokers/metarpc.types';
 import { PriceBar } from '../strategies/strategy.types';
-import { runCandlestickStrategyBacktest } from './candlestick-backtest.engine';
+import { type CandleSeries, isGold, REALISTIC_GOLD_SPREAD } from '../strategies/realistic-exit';
+import { istCalendarDate } from '../strategies/strategy-ist-calendar.util';
+import { runCandlestickStrategyBacktest, summarizeBacktest } from './candlestick-backtest.engine';
+import { candlestickRealistic } from './candlestick-realistic';
 import {
   CANDLESTICK_STRATEGY_CATALOG,
   candlestickStrategyMeta,
@@ -39,6 +42,18 @@ import { CandlestickSignalRecord } from './schemas/candlestick-signal.schema';
 import { CandlestickStrategyConfigRecord } from './schemas/candlestick-strategy-config.schema';
 import { StrategyPerformanceRecord } from './schemas/strategy-performance.schema';
 import { StrategyDailyReportRecord } from './schemas/strategy-daily-report.schema';
+
+/** Candles loaded before the first chosen day, for patterns and swings. */
+const WARMUP_BARS = 300;
+
+type IstRange = { fromSec: number; toSec: number };
+
+function istRange(from: string, to: string): IstRange {
+  const fromSec = Date.parse(`${from}T00:00:00+05:30`) / 1000;
+  const toSec = Date.parse(`${to}T23:59:59+05:30`) / 1000;
+  if (!Number.isFinite(fromSec) || !Number.isFinite(toSec) || toSec < fromSec) throw new BadRequestException('The date range is invalid.');
+  return { fromSec, toSec };
+}
 
 @Injectable()
 export class CandlestickStrategiesService {
@@ -183,8 +198,11 @@ export class CandlestickStrategiesService {
     const symbol = (input.symbol ?? config.symbol).trim().toUpperCase();
     const tf = input.timeframe ?? config.timeframe;
     const maxBars = Math.min(Math.max(input.maxBars ?? 5000, 500), 30_000);
-    const { bars, free } = await this.backtestBars(ownerId, input.accountId, symbol, timeframeToMinutes(tf), maxBars);
-    if (bars.length < 100) throw new BadRequestException('Insufficient historical bars for backtest.');
+    const minutes = timeframeToMinutes(tf);
+    const range = input.fromDate && input.toDate ? istRange(input.fromDate, input.toDate) : undefined;
+    const { bars, free, brokerSpread } = await this.backtestBars(ownerId, input.accountId, symbol, minutes, maxBars, range);
+    if (!range && bars.length < 100) throw new BadRequestException('Insufficient historical bars for backtest.');
+    if (bars.length < 3) throw new BadRequestException('There are no candles for these dates and this timeframe. Choose newer dates or a larger timeframe.');
     const spread = input.spread ?? 0;
     const protection = input.profitProtection as BacktestProfitProtection | undefined;
     validateBacktestProtectionSettings(protection, symbol);
@@ -199,10 +217,28 @@ export class CandlestickStrategiesService {
       { lots, profitProtection: protection, toSec, maxStopLossPoints: input.maxStopLossPoints, slTrail: input.slTrail },
     );
     const toUtc = barTimeToUtc(bars);
+    const trades = range
+      ? result.trades.filter(({ entryTime }) => { const time = toUtc(entryTime); return time >= range.fromSec && time <= range.toSec; })
+      : result.trades;
+    const first = toUtc(bars[0].time);
+    const finer = protection ? [] : await this.finerCandles(ownerId, input.accountId, symbol, minutes, trades);
+    const day = (seconds: number) => istCalendarDate(seconds);
+    const cost = spread > 0 ? 0 : isGold(symbol) ? REALISTIC_GOLD_SPREAD : brokerSpread ?? 0;
     return {
       ...result,
+      report: range ? summarizeBacktest(trades) : result.report,
+      ...(protection ? {} : {
+        realistic: candlestickRealistic(symbol, trades, bars, finer, { periodSec: minutes * 60, spread: cost, lots, slTrail: input.slTrail }),
+        realisticNote: `Same entries as the backtest, followed on smaller candles where there are any; ${spread > 0 || cost > 0 ? `a spread of ${Number((spread || cost).toFixed(5))} is paid on every trade` : 'no spread is known for this symbol'}. For days without M1 candles it is a rougher estimate.`,
+      }),
+      symbol,
+      barsUsed: bars.length,
+      fromDate: input.fromDate ?? day(first),
+      toDate: input.toDate ?? day(toUtc(bars[bars.length - 1].time)),
+      ...(range && first > range.fromSec + 3 * 86_400
+        ? { dataWarning: `${tf} candles start only on ${day(first)}. There are no trades before that in this result.` } : {}),
       dataSource: free ? `Free data (Yahoo${/^(XAUUSD|GOLD)/.test(symbol) ? ' gold futures, not XAUUSD spot' : ''})` : 'MT5',
-      trades: result.trades.map((trade) => ({
+      trades: trades.map((trade) => ({
         ...trade,
         entryTime: toUtc(trade.entryTime),
         ...(trade.exitTime === undefined ? {} : { exitTime: toUtc(trade.exitTime) }),
@@ -463,19 +499,34 @@ export class CandlestickStrategiesService {
 
   /** The user's MT5 candles; without a connected account the free ones. */
   private async backtestBars(
-    ownerId: string, accountId: string | undefined, symbol: string, minutes: number, maxBars: number,
-  ): Promise<{ bars: PriceBar[]; free: boolean }> {
+    ownerId: string, accountId: string | undefined, symbol: string, minutes: number, maxBars: number, range?: IstRange,
+  ): Promise<{ bars: PriceBar[]; free: boolean; brokerSpread?: number }> {
+    // Candles before the first day are for the pattern and swing search; candle times are broker time, up to 3 hours ahead.
+    const window = range && { fromTime: range.fromSec - WARMUP_BARS * minutes * 60, toTime: range.toSec + 3 * 3_600, maxBars: 20_000 };
     const account = await this.connectedAccount(ownerId, accountId);
     if (account) {
       try {
-        return { bars: await this.loadBars(account, symbol, minutes, maxBars), free: false };
+        const bars = window ? await this.loadBars(account, symbol, minutes, window.maxBars, window) : await this.loadBars(account, symbol, minutes, maxBars);
+        const tick = isGold(symbol) ? undefined : await this.connections.symbolInfoTick(account.platform, account.terminalId!, symbol).catch(() => undefined);
+        return { bars, free: false, ...(tick ? { brokerSpread: Math.max(0, tick.ask - tick.bid) } : {}) };
       } catch (error) {
         if (!(error instanceof MetaRpcTerminalNotFoundError)) throw error;
       }
     }
     const toTime = Math.floor(Date.now() / 1000);
     const period = minutes * 60;
+    if (window) return { bars: await this.publicBars.history(symbol, period, { ...window, toTime: Math.min(window.toTime, toTime) }), free: true };
     return { bars: await this.publicBars.history(symbol, period, { fromTime: toTime - maxBars * period * 2, toTime, maxBars }), free: true };
+  }
+
+  /** Smaller broker candles over the trades, for the realistic result. Missing ones are left out. */
+  private async finerCandles(ownerId: string, accountId: string | undefined, symbol: string, minutes: number, trades: Array<{ entryTime: number }>): Promise<CandleSeries[]> {
+    const account = trades.length ? await this.connectedAccount(ownerId, accountId) : null;
+    if (!account) return [];
+    const range = { fromTime: trades[0].entryTime - 86_400, toTime: Math.floor(Date.now() / 1000) + 3 * 3_600 };
+    const wanted = [1, 5, 15].filter((one) => one < minutes);
+    const loaded = await Promise.all(wanted.map((one) => this.loadBars(account, symbol, one, 20_000, range).catch(() => [])));
+    return loaded.flatMap((bars, i) => (bars.length ? [{ periodSec: wanted[i] * 60, bars }] : []));
   }
 
   /** The chosen account when it is connected, else any connected MT5 account of the user. */
@@ -492,11 +543,13 @@ export class CandlestickStrategiesService {
     symbol: string,
     timeframe: number,
     maxBars: number,
+    range?: { fromTime: number; toTime: number },
   ): Promise<PriceBar[]> {
     return this.connections.priceHistory(account.platform, account.terminalId!, {
       symbol,
       timeframe,
       maxBars,
+      ...(range ? { fromTime: range.fromTime, toTime: range.toTime, pageSize: 5_000 } : {}),
     });
   }
 }

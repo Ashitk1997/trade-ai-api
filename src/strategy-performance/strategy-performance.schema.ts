@@ -7,6 +7,12 @@ export type ClosedTrade = [time: number, pips: number];
 /** One day or week of a strategy: its first day (YYYY-MM-DD; a week begins on Monday), the net result and the number of trades. */
 export type PeriodCell = [day: string, net: number, trades: number];
 
+/** The same trades with their end worked out on smaller candles and after the spread (strategies/realistic-exit.ts). */
+export interface RealisticRow {
+  trades: number; wins: number; winRate: number; profitFactor: number | null; netPips: number; maxDrawdownPips: number;
+  cells?: PeriodCell[];
+}
+
 /** One strategy on one forex symbol, from a backtest on the owner's MT5 candles. Pips, before spread and commission. */
 export interface ForexPerformanceRow {
   strategyId: string;
@@ -28,6 +34,10 @@ export interface ForexPerformanceRow {
   dashboardOnly?: boolean;
   /** Every closed trade, so the result can be shown for any dates. Never sent. */
   closed?: ClosedTrade[];
+  /** Missing in results stored before it existed. */
+  realistic?: RealisticRow;
+  /** As `closed`, for the realistic result. Never sent. */
+  realClosed?: ClosedTrade[];
   /** Only when dates were asked. */
   cells?: PeriodCell[];
 }

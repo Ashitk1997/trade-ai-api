@@ -35,6 +35,7 @@ describe('Strategy performance', () => {
       asked.push({ terminal, symbol: input.symbol, timeframe: input.timeframe, fromTime: input.fromTime });
       return history(terminal, input.symbol);
     },
+    symbolInfoTick: async () => ({ bid: 1, ask: 1.0001 }),
   };
 
   type ReportInput = { strategyId: string; accountId: string; symbol: string; fromDate: string; toDate: string; exitMode: string };
@@ -202,12 +203,17 @@ describe('Strategy performance', () => {
     history = (terminal, symbol) => (terminal === 'paper-1' && symbol === 'USDJPYm' ? [] : zigzag());
     expect(await service.refreshForex()).toBe(true);
     expect(asked.some((one) => one.terminal === 'customer-1')).toBe(false);
-    expect(asked.slice(0, 3).map((one) => `${one.terminal}:${one.symbol}`)).toEqual(['paper-1:XAUUSDm', 'paper-1:EURUSDm', 'paper-1:GBPUSDm']);
+    // The 15-minute candles are for the realistic result only.
+    const hours = asked.filter((one) => one.timeframe !== 15);
+    expect(asked.length).toBeGreaterThan(hours.length);
+    expect(hours.slice(0, 3).map((one) => `${one.terminal}:${one.symbol}`)).toEqual(['paper-1:XAUUSDm', 'paper-1:EURUSDm', 'paper-1:GBPUSDm']);
     // MT5's own code for one hour (60 is refused), and dates.
-    expect(asked.every((one) => one.timeframe === 16385 && one.fromTime! > 0)).toBe(true);
-    expect(asked.slice(3).map((one) => one.terminal)).toEqual(['paper-1', 'live-1']);
+    expect(hours.every((one) => one.timeframe === 16385 && one.fromTime! > 0)).toBe(true);
+    expect(hours.slice(3).map((one) => one.terminal)).toEqual(['paper-1', 'live-1']);
     const forex = (await service.forex())!;
     expect(forex.rows).toHaveLength(24);
+    expect(forex.rows.every((row) => row.realistic)).toBe(true);
+    expect(JSON.stringify(forex)).not.toContain('realClosed');
     // Fresh: not read again within the day.
     expect(await service.refreshForex()).toBe(false);
   });
@@ -303,9 +309,26 @@ describe('Strategy performance', () => {
     expect(await service.forexEngine(false, { from: '2026-12-02', to: '2026-12-02' })).toMatchObject({ ready: false, from: '2026-12-01', to: '2026-12-10', rows: [{ trades: 4 }] });
   });
 
+  it('realistic result: beside the original one, over the chosen dates too', () => {
+    const start = at('2026-12-01T12:00:00+05:30') / 1000;
+    const real = (netPoints: number, exit = 'STOP_LOSS') => ({ exit, exitPrice: 1, netPoints, pnlUsd: netPoints, pnlInr: 0 });
+    const row = engineRow('GOLD_SCALP', {
+      summary: { signals: 2, wins: 2, winRate: 100, profitFactor: null, netPoints: 15, realistic: {} },
+      trades: [
+        { time: start + 86_400, exit: 'TARGET_1', netPoints: 5, realistic: real(-4) },
+        { time: start, exit: 'TARGET_1', netPoints: 10, realistic: real(2, 'TARGET') },
+        { time: start + 90_000, exit: 'OPEN', netPoints: 0, realistic: real(1, 'OPEN') },
+      ],
+    } as never);
+    expect(row).toMatchObject({ trades: 2, winRate: 100, netPips: 150, realistic: { trades: 2, wins: 1, winRate: 50, netPips: -20, profitFactor: 0.5 } });
+    expect(rowInPeriod(row, { from: '2026-12-01', to: '2026-12-01' })).toMatchObject({ trades: 1, netPips: 100, realistic: { trades: 1, netPips: 20 } });
+    expect(engineRow('GOLD_SCALP', sampleReport('MT5') as never).realistic).toBeUndefined();
+  });
+
   it('candlestick results over the whole period are the stored ones', () => {
     for (const row of forexRows('XAUUSD', zigzag())) {
-      const { closed, ...stored } = row;
+      const { closed, realClosed, ...stored } = row;
+      expect(realClosed!.length).toBeLessThanOrEqual(row.trades);
       expect(closed).toHaveLength(row.trades);
       const all = rowInPeriod(row, { from: '2000-01-01', to: '2100-01-01' });
       expect(all).toMatchObject({ trades: stored.trades, wins: stored.wins, winRate: stored.winRate, profitFactor: stored.profitFactor });

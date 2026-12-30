@@ -1,4 +1,4 @@
-import { IsBoolean, IsEnum, IsNumber, IsObject, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsNumber, IsObject, IsOptional, IsString, Matches, Max, Min, ValidateIf } from 'class-validator';
 import { CANDLESTICK_STRATEGY_IDS, CANDLESTICK_TIMEFRAMES, CandlestickStrategyId } from '../candlestick-strategy.types';
 
 export class UpsertCandlestickConfigDto {
@@ -78,6 +78,15 @@ export class CandlestickBacktestDto {
   @IsOptional()
   @IsNumber()
   maxBars?: number;
+
+  /** IST days, both or none. Without them the newest `maxBars` candles are tested. */
+  @ValidateIf((input: CandlestickBacktestDto) => input.fromDate !== undefined || input.toDate !== undefined)
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  fromDate?: string;
+
+  @ValidateIf((input: CandlestickBacktestDto) => input.fromDate !== undefined || input.toDate !== undefined)
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  toDate?: string;
 
   @IsOptional()
   @IsNumber()

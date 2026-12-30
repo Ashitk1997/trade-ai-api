@@ -86,6 +86,8 @@ import { GOLD_EMA_ID, scanGoldEma, type GoldEmaTrade } from './gold-ema.strategy
 import { closedIchimokuBars, roundIchimokuPrice } from './ichimoku-cloud.live';
 import { ICHIMOKU_ID, scanIchimoku, type IchimokuTrade } from './ichimoku-cloud.strategy';
 import { pointsToUsd } from './points-to-usd.util';
+import { backtestExitRule } from './shared-exit';
+import { type CandleSeries, REALISTIC_GOLD_SPREAD, isGold, realisticExit, realisticSummary, type RealisticSummary, seriesFor } from './realistic-exit';
 import { simulateSlTrail, slTrailOn, slTrailPoints, type SlTrailTarget } from './sl-trail';
 import { BacktestProfitProtection, simulateProfitProtection } from './profit-protection-backtest';
 
@@ -572,6 +574,8 @@ export interface BacktestTradeRow {
   targetsTouched?: number;
   challengeDay?: number;
   challengeLots?: number;
+  /** The same entry with the end worked out again on smaller candles, after the spread (realistic-exit.ts). */
+  realistic?: { exit: string; exitPrice: number; netPoints: number; pnlUsd: number; pnlInr: number };
 }
 
 export interface BacktestChallengeDayRow {
@@ -655,7 +659,13 @@ export interface BacktestReport {
     slHits: number;
     targetLabels: string[];
     targetHits: number[];
+    /** Missing with profit protection, and for a strategy whose exit cannot be checked. */
+    realistic?: RealisticSummary;
   };
+  /** What the realistic result is and which candles it used. */
+  realisticNote?: string;
+  /** The broker has no candles for part of the chosen dates. */
+  dataWarning?: string;
   trades: BacktestTradeRow[];
 }
 
@@ -1577,10 +1587,44 @@ function ladderTargetResults(
   ];
 }
 
+type ScoreInput = {
+  symbol: string; lots: number; usdInr: number; spread: number; slippage: number; params: StrategyParams;
+  profitProtection?: BacktestProfitProtection; toSec?: number; toUtc?: BarTimeToUtc;
+  /** For the realistic result; without it there is none. */
+  realistic?: { finer: CandleSeries[]; periodSec: number; spread: number };
+};
+
+/** Setups that fill inside their candle, at the first touch of the entry price. */
+const FILLS_INSIDE: ReadonlySet<string> = new Set(['XAUUSD_SESSION_BREAKOUT', 'SILVER_BULLET']);
+
+/** The end of the trade by the rules auto trade has (backtestExitRule), or by the strategy's own engine. */
+function realisticOutcome(
+  setup: RawSetup, strategyId: StrategyId, mode: BacktestExitMode | 'TRAIL', input: ScoreInput, own: { exit: string; exitPrice: number; grossPoints: number },
+): { exit: string; exitPrice: number; points: number } | undefined {
+  if (!input.realistic || input.profitProtection) return undefined;
+  // Only Ichimoku has levels for other symbols; the rest have an SL and targets in gold points.
+  if (strategyId !== ICHIMOKU_ID && !isGold(input.symbol)) return undefined;
+  // These engines already count the SL first and have no trailing SL inside a candle: only the spread is missing.
+  if (setup.engineExit) return { exit: own.exit, exitPrice: own.exitPrice, points: own.grossPoints };
+  const rule = backtestExitRule(strategyId, mode, input.params);
+  if (rule.trail === 'ATR') return undefined;
+  const period = setup.timeframe === 'M15' ? 900 : input.realistic.periodSec;
+  const candleEnd = (Math.floor(setup.time / period) + 1) * period;
+  const inside = setup.entryAtBarOpen === false || FILLS_INSIDE.has(strategyId);
+  const start = inside || setup.entryAtBarOpen || isSmcGoldStrategy(strategyId) ? setup.time : candleEnd;
+  const levels = { TP1: setup.tp1, TP2: setup.tp2, TP3: setup.tp3 };
+  const end = realisticExit({
+    symbol: input.symbol, side: setup.side, entry: setup.entry, stopLoss: setup.stopLoss, start,
+    ...(inside ? { touchUntil: candleEnd } : {}), ...(rule.target ? { target: levels[rule.target] } : {}),
+    trail: rule.trail, trailFrom: candleEnd, lockPct: rule.lockPct, tp1: setup.tp1, lots: input.lots,
+  }, seriesFor(start, input.realistic.finer, setup.bars));
+  return { exit: end.exit === 'TARGET' ? `TARGET_${rule.target![2]}` : end.exit, exitPrice: end.exitPrice, points: end.points };
+}
+
 function buildOneBacktestTradeRow(
   setup: RawSetup,
   exitMode: BacktestExitMode,
-  input: { symbol: string; lots: number; usdInr: number; spread: number; slippage: number; params: StrategyParams; profitProtection?: BacktestProfitProtection; toSec?: number; toUtc?: BarTimeToUtc },
+  input: ScoreInput,
   targetLabels: string[],
   ladderExits: boolean,
   strategyId: StrategyId,
@@ -1673,9 +1717,12 @@ function buildOneBacktestTradeRow(
       )
     : points(setup.side === 'BUY' ? outcome.exitPrice - setup.entry : setup.entry - outcome.exitPrice);
   const netPoints = protection?.exit === 'OPEN' ? 0 : points(grossPoints - cost * (protection?.costVolume ?? 1));
-  const pnlUsd = anySymbol ? round2(pointsToUsd(input.symbol, netPoints, input.lots, setup.entry) ?? 0) : round2(netPoints * input.lots * 100);
   const hit = (label: string) => targets.find((target) => target.label === label)?.result === 'HIT';
+  const real = realisticOutcome(setup, strategyId, ladderExits ? 'TRAIL' : exitMode, input, { exit: outcome.exit, exitPrice: outcome.exitPrice, grossPoints });
+  const realNet = real && points(real.points - input.realistic!.spread);
+  const usdOf = (value: number) => (anySymbol ? round2(pointsToUsd(input.symbol, value, input.lots, setup.entry) ?? 0) : round2(value * input.lots * 100));
   const utcTime = input.toUtc ? input.toUtc(setup.time) : setup.time;
+  const pnlUsd = usdOf(netPoints);
   return {
     time: utcTime,
     timeIst: formatIst(utcTime),
@@ -1706,6 +1753,12 @@ function buildOneBacktestTradeRow(
         targetsTouched: (setup.engineExit.targetsHit ?? []).filter(Boolean).length,
       }
       : {}),
+    ...(real && realNet !== undefined ? {
+      realistic: {
+        exit: real.exit, exitPrice: roundPx(input.symbol, real.exitPrice), netPoints: realNet,
+        pnlUsd: usdOf(realNet), pnlInr: round2(usdOf(realNet) * input.usdInr),
+      },
+    } : {}),
     ...extra,
   };
 }
@@ -1736,7 +1789,9 @@ function summarizeBacktestTradeRows(
     peak = Math.max(peak, equity);
     maxDrawdownUsd = Math.max(maxDrawdownUsd, round2(peak - equity));
   }
+  const real = trades.flatMap((trade) => (trade.realistic && trade.realistic.exit !== 'OPEN' ? [trade.realistic] : []));
   return {
+    ...(trades.some((trade) => trade.realistic) ? { realistic: realisticSummary(real, round) } : {}),
     signals: closed.length,
     wins: wins.length,
     losses: losses.length,
@@ -1766,7 +1821,7 @@ function summarizeBacktestTradeRows(
 function scoreBacktestTrades(
   setups: RawSetup[],
   exitMode: BacktestExitMode,
-  input: { symbol: string; lots: number; usdInr: number; spread: number; slippage: number; params: StrategyParams; profitProtection?: BacktestProfitProtection; toSec?: number; toUtc?: BarTimeToUtc },
+  input: ScoreInput,
   targetLabels: string[],
   ladderExits: boolean,
   strategyId: StrategyId,
@@ -1782,7 +1837,7 @@ function scoreBacktestTrades(
 export function scoreBacktestTradesWithChallengePlan(
   setups: RawSetup[],
   exitMode: BacktestExitMode,
-  input: { symbol: string; lots: number; usdInr: number; spread: number; slippage: number; params: StrategyParams; profitProtection?: BacktestProfitProtection; toSec?: number; toUtc?: BarTimeToUtc },
+  input: ScoreInput,
   targetLabels: string[],
   ladderExits: boolean,
   challengeStartDateIst: string,
@@ -1953,6 +2008,11 @@ export function buildBacktestReport(reportInput: {
   profitProtection?: BacktestProfitProtection;
   /** SL typed on the backtest screen: the strategy's own SL is kept, but never wider than this. */
   maxStopLossPoints?: number;
+  /** Smaller candles for the realistic result. */
+  finer?: CandleSeries[];
+  /** Broker spread, for the realistic result of symbols other than gold. */
+  brokerSpread?: number;
+  dataWarning?: string;
 }): BacktestReport {
   // Candle times are broker server time: dates shown and filtered in IST need real UTC. Strategies still get raw bars.
   const toUtc = barTimeToUtc(reportInput.bars);
@@ -1964,7 +2024,12 @@ export function buildBacktestReport(reportInput: {
     : reportInput.params;
   // SL trail and profit protection both close a part early: with SL trail on, only that rule is used.
   const slTrail = slTrailOn(params);
-  const input = { ...reportInput, params, toUtc, ...(slTrail ? { profitProtection: undefined } : {}) };
+  const cost = reportInput.spread + reportInput.slippage;
+  const realisticSpread = cost > 0 ? cost : isGold(reportInput.symbol) ? REALISTIC_GOLD_SPREAD : reportInput.brokerSpread ?? 0;
+  const input = {
+    ...reportInput, params, toUtc, ...(slTrail ? { profitProtection: undefined } : {}),
+    realistic: { finer: reportInput.finer ?? [], periodSec: barPeriodSeconds(reportInput.preset.timeframe), spread: realisticSpread },
+  };
   const inRange = (setup: RawSetup) => {
     const time = toUtc(setup.time);
     return setupInBacktestRange(time, input.fromSec, input.toSec, input.fromDate, input.toDate)
@@ -2107,5 +2172,16 @@ export function buildBacktestReport(reportInput: {
     },
     summary,
     trades,
+    ...(summary.realistic ? { realisticNote: realisticNote(realisticSpread, input.finer ?? [], all.some((setup) => setup.engineExit), toUtc) } : {}),
+    ...(input.dataWarning ? { dataWarning: input.dataWarning } : {}),
   };
+}
+
+function realisticNote(spread: number, finer: CandleSeries[], ownEngine: boolean, toUtc: BarTimeToUtc): string {
+  const paid = spread > 0 ? `a spread of ${Number(spread.toFixed(5))} is paid on every trade` : 'no spread is known for this symbol';
+  if (ownEngine) return `Same trades as the backtest, but ${paid}.`;
+  const used = finer.filter(({ bars }) => bars.length).sort((a, b) => a.periodSec - b.periodSec)
+    .map(({ periodSec, bars }) => `${backtestTimeframeLabel(periodSec / 60)} from ${istCalendarDate(toUtc(bars[0].time))}`);
+  return `Same entries as the backtest, but each trade is followed on smaller candles${used.length ? ` (${used.join(', ')})` : ' where there are any'}: `
+    + `an SL hit in the entry candle counts, the trailing SL follows only prices already seen, a trade never earns more than its target, and ${paid}. For days without M1 candles it is a rougher estimate.`;
 }

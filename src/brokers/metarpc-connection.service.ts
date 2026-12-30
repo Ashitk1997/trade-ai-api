@@ -115,7 +115,7 @@ export class MetaRpcConnectionService {
   priceHistory(
     platform: BrokerPlatform,
     terminalId: string,
-    input: { symbol: string; timeframe: number; maxBars: number; fromTime?: number; toTime?: number },
+    input: { symbol: string; timeframe: number; maxBars: number; fromTime?: number; toTime?: number; pageSize?: number },
   ) {
     return this.priceHistoryCache.getOrLoad(terminalId, input, () =>
       this.adapter(platform).priceHistory(terminalId, input),
