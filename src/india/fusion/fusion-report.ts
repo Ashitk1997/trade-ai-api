@@ -2,7 +2,7 @@ import { DailyReport, dayTitle, reportPng, ReportRow, ReportWords } from '../ale
 import { strategyCode } from '../strategy/strategy.registry';
 import type { IndiaFusionTrade } from './fusion.schema';
 
-const RESULT: Record<string, string> = { TARGET: 'TP2', STOP_LOSS: 'SL', SQUARE_OFF: '3:15 exit', REVERSED: 'Reversed' };
+const RESULT: Record<string, string> = { TARGET: 'TP2', STOP_LOSS: 'SL', BREAKEVEN: 'SL at entry', SQUARE_OFF: '3:15 exit', REVERSED: 'Reversed' };
 const WORDS: ReportWords = {
   heading: 'INDIA FUSION AI',
   title: 'Daily Paper Trades Report',
@@ -25,7 +25,7 @@ export function buildFusionReport(day: string, trades: IndiaFusionTrade[]): Dail
       contract: `${trade.underlying} ${trade.strike} ${trade.optionType}`,
       entry: tenth(trade.premiumEntry),
       exit: tenth(exit),
-      result: `${RESULT[trade.exitReason ?? ''] ?? trade.exitReason ?? ''}${trade.target1Done && trade.exitReason !== 'TARGET' ? ' (TP1 ✓)' : ''}`,
+      result: `${RESULT[trade.exitReason ?? ''] ?? trade.exitReason ?? ''}${trade.target1Done && trade.exitReason !== 'TARGET' && trade.exitReason !== 'BREAKEVEN' ? ' (TP1 ✓)' : ''}`,
       points: tenth(trade.points ?? 0),
       lotSize: trade.lotSize,
       rupees: Math.round(trade.netPnl ?? 0),

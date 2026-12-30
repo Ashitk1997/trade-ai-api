@@ -34,6 +34,7 @@ export type UpdateAlertSettingsDto = Partial<
     | 'learnedStrategyAlertsEnabled'
     | 'learnedStrategyMinOccurrence'
     | 'pushEnabled'
+    | 'slTrail'
     | 'mt5AutoTradeEnabled'
     | 'mt5AutoTradeAccounts'
     | 'mt5AutoTradeEntryTolerancePoints'
@@ -267,6 +268,7 @@ export class SettingsService {
       doc.learnedStrategyMinOccurrence = Math.max(1, Math.floor(dto.learnedStrategyMinOccurrence));
     }
     if (dto.pushEnabled != null) doc.pushEnabled = dto.pushEnabled;
+    if (dto.slTrail != null) doc.slTrail = dto.slTrail;
     if (dto.mt5AutoTradeEnabled != null) doc.mt5AutoTradeEnabled = dto.mt5AutoTradeEnabled;
     if (dto.mt5AutoTradeEntryTolerancePoints != null) {
       doc.mt5AutoTradeEntryTolerancePoints = Math.min(50, Math.max(0, dto.mt5AutoTradeEntryTolerancePoints));

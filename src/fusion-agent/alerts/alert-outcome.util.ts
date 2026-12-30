@@ -75,6 +75,15 @@ export function alertOutcomeSummaries(outcome: LevelOutcome['outcome']): {
   return { summaryMr: p?.summaryMr ?? outcome.whyMissedMr, summaryEn: p?.summaryEn ?? outcome.whyMissedEn };
 }
 
+/** With the SL trail the trade ends when a candle after the one that reached TP1 closes back at the entry: later candles do not count. */
+export function untilBackAtEntry<T extends { h: number; l: number; c: number }>(side: string, entry: number, tp1: number, candles: T[]): T[] {
+  const buy = side.toUpperCase() === 'BUY';
+  const first = candles.findIndex((bar) => (buy ? bar.h >= tp1 : bar.l <= tp1));
+  if (first < 0) return candles;
+  const back = candles.findIndex((bar, i) => i > first && (buy ? bar.c <= entry : bar.c >= entry));
+  return back < 0 ? candles : candles.slice(0, back + 1);
+}
+
 export function detectHits(
   side: string,
   bar: { high: number; low: number; close: number },

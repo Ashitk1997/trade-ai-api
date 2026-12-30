@@ -67,6 +67,21 @@ export function formatTgTargetLadderNotification(input: {
   };
 }
 
+/** SL trail at TP1: what happened to the lot and where the SL is. */
+export function formatTgSlTrailNotification(input: { symbol: string; step: number; entry: number; lotsClosed: number; failed?: boolean }): {
+  title: string; body: string; voiceSpeech: string;
+} {
+  const sym = voiceSymbolLabel(input.symbol);
+  const did = input.failed
+    ? 'half could not be closed'
+    : input.lotsClosed > 0 ? `${input.lotsClosed} lots closed` : 'the lot cannot be halved, so all of it is held';
+  return {
+    title: `${sym} · TP1 reached`,
+    body: `TP1 ${input.step} · ${did} · SL moves to the entry ${input.entry}`,
+    voiceSpeech: `${sym} TP 1 reached. Stop loss moves to entry.`,
+  };
+}
+
 export function formatTgTargetCompleteNotification(input: {
   symbol: string;
   targetNum: 1 | 2 | 3;

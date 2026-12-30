@@ -35,11 +35,13 @@ import {
 } from './telegram-auto-trade-targets.util';
 import { resolveBrokerTakeProfit, resolveFinalSignalTargetPrice } from './telegram-signal-order.util';
 import { targetLevelHit } from './tg-exit-classify.util';
+import { slTrailReached, slTrailStep } from '../strategies/sl-trail';
 import { peakFavorableFromMark } from '../strategies/half-profit-trail.util';
 import { partialCloseVolume } from '../auto-trade/profit-protect.util';
 import {
   formatTgProfitBookNotification,
   formatTgReEntryNotification,
+  formatTgSlTrailNotification,
   formatTgTargetLadderNotification,
 } from './telegram-tg-lifecycle-notify.util';
 import {
@@ -63,6 +65,11 @@ import { reentrySlPointsFor } from '../auto-trade/reentry-sl-by-symbol.util';
 import { MetaRpcUnknownOutcomeError } from '../brokers/metarpc.types';
 import { placeReentryOrder, reentryStopProblem } from '../brokers/reentry-stop.util';
 import { FusionDirectionService } from '../fusion-agent/direction/fusion-direction.service';
+
+/** A refused half close is tried this often; then the whole lot runs on with the SL at the entry. */
+const SL_TRAIL_TRIES = 3;
+/** Longer than open positions are cached: the next try must see whether the last one closed the half after all. */
+const SL_TRAIL_RETRY_MS = 6_000;
 
 @Injectable()
 export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestroy {
@@ -98,9 +105,10 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
   private targetSettingsFromFusion(
     fusionTargets: TelegramAutoTradeTarget[],
     accountId: string,
+    slTrail: boolean,
   ): { target: TelegramAutoTradeTarget; settings: ReturnType<typeof normalizeProfitProtectSettings> } | null {
     const row = fusionTargets.find((t) => t.accountId === accountId);
-    if (!row?.profitProtect || !protectionActive(row.profitProtect)) return null;
+    if (!row?.profitProtect || !(slTrail || protectionActive(row.profitProtect))) return null;
     // Fusion already normalised these (its own defaults); re-normalising would swap in Telegram defaults.
     return { target: row, settings: row.profitProtect };
   }
@@ -185,6 +193,7 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
       _id: doc._id,
       messageId: fusionMessageId(alertId),
       payload,
+      slTrail: Boolean(doc.slTrail),
       get tradeExecutions() {
         return bag.executions;
       },
@@ -202,6 +211,8 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
     _id: unknown;
     messageId: number;
     payload: NonNullable<TelegramIngestedSignalDocument['payload']>;
+    /** Fusion alerts only: SL trail instead of the profit booking. */
+    slTrail?: boolean;
     tradeExecutions: NonNullable<TelegramIngestedSignalDocument['tradeExecutions']>;
     save: () => Promise<void>;
   } {
@@ -248,7 +259,7 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
         const finalTp = takeProfit ?? resolveFinalSignalTargetPrice(row.payload);
         const accountId = String(exec.accountId);
         const mapped = fusionTargets
-          ? this.targetSettingsFromFusion(fusionTargets, accountId)
+          ? this.targetSettingsFromFusion(fusionTargets, accountId, Boolean(row.slTrail))
           : this.targetSettings(link, accountId);
         if (!mapped) continue;
         const { target, settings } = mapped;
@@ -403,6 +414,11 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
           });
           dirty = true;
           if (exited) continue;
+        }
+        // SL trail instead of the profit booking. A loss-guard re-entry has an entry of its own and keeps the rules below.
+        if (row.slTrail && !(exec.lossGuardCycles ?? 0)) {
+          if (await this.followSlTrail({ ownerId, accountId, symbol, direction, mark, exec, pos, targets: row.payload.targets ?? [], rowId: String(row._id) })) dirty = true;
+          continue;
         }
         // Loss guard on its own: the profit-side steps below (ladder, book, deep close) stay off.
         if (!settings.enabled) continue;
@@ -590,6 +606,89 @@ export class TelegramProfitProtectMonitor implements OnModuleInit, OnModuleDestr
         row.tradeExecutions = executions;
         await row.save();
       }
+    }
+  }
+
+  /**
+   * SL trail (sl-trail.ts) of a Fusion trade: at TP1 half is closed (when the lot can be split) and the SL of the rest moves
+   * to the entry; the last target stays at the broker. A part the broker refused is tried again on the next pass.
+   * Returns true when `exec` changed.
+   */
+  private async followSlTrail(input: {
+    ownerId: string;
+    accountId: string;
+    symbol: string;
+    direction: 'BUY' | 'SELL';
+    mark: number;
+    exec: TelegramSignalTradeExecution;
+    pos: Pick<MetaRpcPositionInfo, 'priceOpen' | 'volume'> & { stopLoss?: number; takeProfit?: number };
+    targets: Array<{ target: number; price: number }>;
+    rowId: string;
+  }): Promise<boolean> {
+    const { ownerId, accountId, symbol, direction, mark, exec, pos } = input;
+    const ticket = exec.tradeTicket;
+    const entry = pos.priceOpen;
+    const targets = [...input.targets].sort((a, b) => a.target - b.target);
+    if (!targets.length || !(entry > 0)) return false;
+    let changed = false;
+    if (!(exec.initialOpenVolume && exec.initialOpenVolume > 0)) {
+      exec.initialOpenVolume = pos.volume;
+      changed = true;
+    }
+    const notify = (note: { title: string; body: string; voiceSpeech?: string }, key: string) => this.pushNotify.notifyOwner(ownerId, {
+      ...note, kind: 'success', source: 'fusion-agent', href: '/fusion-agent', dedupKey: `fusion:sltrail:${input.rowId}:${ticket}:${key}`,
+    });
+
+    const waiting = exec.slTrailTriedAt !== undefined && Date.now() - new Date(exec.slTrailTriedAt).getTime() < SL_TRAIL_RETRY_MS;
+    if (!exec.ladderTp1ClosedAt && !waiting) {
+      const step = slTrailStep(symbol, entry, targets[0].price, targets[targets.length - 1].price);
+      if (!exec.slTrailTries && !slTrailReached(direction, mark, step)) return changed;
+      // Smaller than at the start: half was closed by an order whose answer was lost, or the user closed a part.
+      const half = pos.volume < exec.initialOpenVolume! - 0.0005 ? 0 : partialCloseVolume(pos.volume, 50);
+      let failed = false;
+      if (half > 0) {
+        try {
+          await this.brokers.closePosition(ownerId, accountId, { ticket, volume: half, slippage: 30 });
+        } catch (error) {
+          failed = true;
+          exec.slTrailTries = (exec.slTrailTries ?? 0) + 1;
+          exec.slTrailTriedAt = new Date();
+          const msg = error instanceof Error ? error.message : String(error);
+          this.logger.warn(`Fusion SL trail half close failed ticket ${ticket}: ${msg.slice(0, 120)}`);
+        }
+      }
+      changed = true;
+      if (!failed || exec.slTrailTries! >= SL_TRAIL_TRIES) {
+        exec.ladderTp1ClosedAt = new Date();
+        exec.tp1NotifiedAt = exec.ladderTp1ClosedAt;
+        notify(formatTgSlTrailNotification({ symbol, step, entry, lotsClosed: half, failed }), 'tp1');
+      }
+    }
+
+    const dir = direction === 'BUY' ? 1 : -1;
+    if (exec.slTrailStopAt || (pos.stopLoss && pos.stopLoss > 0 && (pos.stopLoss - entry) * dir >= -1e-9)) return changed;
+    try {
+      if ((mark - entry) * dir <= 0) {
+        // Back at the entry before the SL could be moved.
+        await this.brokers.closePosition(ownerId, accountId, { ticket, volume: 0, slippage: 30 });
+        exec.positionExitNotifiedAt = new Date();
+        exec.lastExitKind = 'BREAKEVEN';
+        exec.profitProtectPhase = 'COMPLETE';
+        notify({ title: `${symbol} ${direction} closed at the entry`, body: `After TP1 the price came back to the entry ${entry}.` }, 'entry');
+        this.logger.log(`Fusion SL trail ${symbol} ${direction} ticket ${ticket} closed at the entry ${entry}`);
+      } else {
+        await this.brokers.modifyOrder(ownerId, accountId, {
+          ticket, stopLoss: entry, ...(pos.takeProfit && pos.takeProfit > 0 ? { takeProfit: pos.takeProfit } : {}),
+        });
+        exec.currentStopLoss = entry;
+        this.logger.log(`Fusion SL trail ${symbol} ${direction} ticket ${ticket} SL to entry ${entry}`);
+      }
+      exec.slTrailStopAt = new Date();
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Fusion SL trail SL to entry failed ticket ${ticket}: ${msg.slice(0, 120)}`);
+      return changed;
     }
   }
 

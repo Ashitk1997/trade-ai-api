@@ -5,6 +5,7 @@ export function serializeAlertSettings(doc: AlertSettingsDocument) {
   const rows = (lean.mt5AutoTradeAccounts as Array<Record<string, unknown>> | undefined) ?? [];
   return {
     ...lean,
+    slTrail: Boolean(lean.slTrail),
     mt5AutoTradeEnabled: Boolean(lean.mt5AutoTradeEnabled),
     mt5AutoTradeAccounts: rows.map(row => ({
       accountId: String(row.accountId),

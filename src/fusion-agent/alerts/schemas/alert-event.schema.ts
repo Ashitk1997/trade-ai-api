@@ -22,6 +22,8 @@ export class AlertEvent {
   @Prop() tp1?: number;
   @Prop() tp2?: number;
   @Prop() tp3?: number;
+  /** The rule this alert started with: at TP1 the SL moves to the entry. Switching the setting later does not change it. */
+  @Prop() slTrail?: boolean;
   @Prop() pulseSummary: string;
   @Prop() marketPulse?: string;
   @Prop() geminiExplain?: string;

@@ -117,7 +117,8 @@ export class FusionAlertMt5Service {
     const r = await this.mt5.executeWithTargets(ownerId, signal, free, {
       groupId: 'fusion-agent',
       messageId,
-      omitTakeProfit: settings.mt5AutoTradeOmitTakeProfit !== false,
+      // SL trail: the last target must be at the broker, nothing else ends the trade in profit.
+      omitTakeProfit: !settings.slTrail && settings.mt5AutoTradeOmitTakeProfit !== false,
       tolerancePoints: fusionEntryTolerancePrice(result.symbol, tolPips),
       updateLinkOnError: false,
     });

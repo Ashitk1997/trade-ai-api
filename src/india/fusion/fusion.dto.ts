@@ -13,6 +13,8 @@ export class UpdateFusionSettingDto {
   @IsOptional() @IsBoolean() aiExplain?: boolean;
   /** No new alert from this IST time. */
   @IsOptional() @IsIn([...ALERT_UNTIL_OPTIONS]) alertUntil?: AlertUntil;
+  /** SL trail: at TP1 the stop loss moves to the entry. */
+  @IsOptional() @IsBoolean() slTrail?: boolean;
 }
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;

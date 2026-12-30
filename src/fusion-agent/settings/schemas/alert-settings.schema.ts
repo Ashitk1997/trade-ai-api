@@ -38,6 +38,9 @@ export class AlertSettingsDoc {
   @Prop({ default: true }) learnedStrategyAlertsEnabled: boolean;
   @Prop({ default: 1 }) learnedStrategyMinOccurrence: number;
 
+  /** SL trail: at TP1 the SL moves to the entry, for alert replies and MT5 trades (which also close half). Missing = off. */
+  @Prop() slTrail?: boolean;
+
   /** Place MT5 orders when a new Fusion BUY/SELL alert is created. */
   @Prop({ default: false }) mt5AutoTradeEnabled?: boolean;
 

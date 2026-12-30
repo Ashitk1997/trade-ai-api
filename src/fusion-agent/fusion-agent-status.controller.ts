@@ -32,7 +32,7 @@ export class FusionAgentStatusController {
     const candleCount = await this.candles.estimatedDocumentCount();
     const journalCount = await this.journal.countDocuments({ ownerId });
     const alertCount = await this.alerts.countDocuments({ ownerId });
-    const latestCandle = await this.candles.findOne().sort({ updatedAt: -1 }).lean();
+    const latestCandle = await this.candles.findOne().sort({ time: -1 }).select('time').lean();
     const mrpcKey =
       Boolean(this.config.get('META_RPC_API_KEY')) || Boolean(this.config.get('MRPC_API_KEY'));
 

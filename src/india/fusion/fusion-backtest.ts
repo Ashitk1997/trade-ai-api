@@ -33,7 +33,7 @@ export interface FusionBacktestTrade {
   exitAt: number;
   spotExit: number;
   /** BREAKEVEN: only with the SL trail, sold at the entry after TP1. */
-  exitReason: FusionExitReason | 'BREAKEVEN';
+  exitReason: FusionExitReason;
   /** Index points in the direction of the trade, and the same in R (risk units). */
   spotPoints: number;
   r: number;

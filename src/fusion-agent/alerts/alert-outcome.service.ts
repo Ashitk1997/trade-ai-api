@@ -6,7 +6,7 @@ import { AlertEvent } from './schemas/alert-event.schema';
 import { TelegramService } from './telegram.service';
 import { MarketDataService } from '../market-data/market-data.service';
 import { SettingsService } from '../settings/settings.service';
-import { alertOutcomeSummaries, detectHits, finalizeAlertSlByLastClose } from './alert-outcome.util';
+import { alertOutcomeSummaries, detectHits, finalizeAlertSlByLastClose, untilBackAtEntry } from './alert-outcome.util';
 import { buildLevelOutcome } from '../journal/journal-outcome.util';
 import { LearnedStrategyAlertsService } from '../strategies/learned-strategy-alerts.service';
 import { filterClosedCandles } from '../market-data/journal-candles.util';
@@ -28,8 +28,15 @@ export class AlertOutcomeService {
     return this.config.get<string>('ALERT_OUTCOME_TIMEFRAME') || '5m';
   }
 
-  /** MRPC candles after alert → TP/SL hits + points for UI (not only latest bar). */
-  async refreshTradeOutcomes(limit = 50): Promise<number> {
+  private refreshing?: Promise<number>;
+
+  /** MRPC candles after alert → TP/SL hits + points for UI (not only latest bar). One run at a time; a second call joins it. */
+  refreshTradeOutcomes(limit = 50): Promise<number> {
+    this.refreshing ??= this.runRefresh(limit).finally(() => { this.refreshing = undefined; });
+    return this.refreshing;
+  }
+
+  private async runRefresh(limit: number): Promise<number> {
     const rows = await this.alertModel
       .find({
         decision: { $in: ['BUY', 'SELL'] },
@@ -61,7 +68,9 @@ export class AlertOutcomeService {
 
       const mapC = (list: typeof afterRaw) =>
         list.map(c => ({ time: c.time, o: c.open, h: c.high, l: c.low, c: c.close }));
-      const afterMapped = mapC(afterClosed);
+      const tp1 = alert.signalTp1 ?? alert.tp1;
+      const candles = mapC(afterClosed);
+      const afterMapped = alert.slTrail && tp1 != null ? untilBackAtEntry(alert.decision, entry, tp1, candles) : candles;
       let level = buildLevelOutcome({
         symbol: alert.symbol,
         side: alert.decision,
@@ -211,8 +220,12 @@ export class AlertOutcomeService {
       }
       if (!bar) continue;
 
+      // SL trail: from TP1 on the SL is at the entry.
+      const entry = alert.signalEntry ?? alert.entry;
+      const slAtEntry = Boolean(alert.slTrail && alert.telegramTp1At) && entry != null;
+      const sl = slAtEntry ? entry : alert.sl;
       const hits = detectHits(alert.decision, bar, {
-        sl: alert.sl,
+        sl,
         tp1: alert.tp1,
         tp2: alert.tp2,
         tp3: alert.tp3,
@@ -250,6 +263,7 @@ export class AlertOutcomeService {
           decision: alert.decision,
           kind: lv.kind,
           level: lv.value,
+          slMovedTo: alert.slTrail && lv.kind === 'TP1' ? entry : undefined,
           priceNow: bar.close,
           replyToMessageId: alert.telegramMessageId!,
           chatIdOverride: chatOverride || undefined,
@@ -264,7 +278,7 @@ export class AlertOutcomeService {
       if (hits.sl && !tpTouched && !alert.telegramSlAt) {
         const claimed = await this.alertModel.findOneAndUpdate(
           { _id: alert._id, telegramSlAt: null },
-          { $set: { telegramSlAt: new Date(), exitPrice: alert.sl } },
+          { $set: { telegramSlAt: new Date(), exitPrice: sl } },
         );
         if (!claimed) continue;
         // Another account's row of the same message: that one replies.
@@ -280,7 +294,8 @@ export class AlertOutcomeService {
           symbol: alert.symbol,
           decision: alert.decision,
           kind: 'SL',
-          level: alert.sl,
+          level: sl,
+          slAtEntry,
           priceNow: bar.close,
           replyToMessageId: alert.telegramMessageId!,
           chatIdOverride: chatOverride || undefined,

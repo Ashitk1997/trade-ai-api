@@ -88,6 +88,17 @@ export class TelegramSignalTradeExecution {
   @Prop()
   ladderTp2ClosedAt?: Date;
 
+  /** SL trail: failed tries to close half at TP1. */
+  @Prop()
+  slTrailTries?: number;
+
+  @Prop()
+  slTrailTriedAt?: Date;
+
+  /** SL trail: when the SL was moved to the entry. */
+  @Prop()
+  slTrailStopAt?: Date;
+
   /** Loss guard: fixed exit level (entry − buffer for BUY), kept across re-entries. */
   @Prop()
   lossGuardExitPrice?: number;

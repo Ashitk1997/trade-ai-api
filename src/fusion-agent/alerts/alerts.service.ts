@@ -108,11 +108,10 @@ export class AlertsService implements OnModuleInit {
   }
 
   async list(ownerId: string, limit = 50, symbol?: string) {
-    try {
-      await this.outcomes.refreshTradeOutcomes(Math.min(limit, 50));
-    } catch (e) {
-      this.logger.warn(`Alert outcome refresh skipped: ${(e as Error).message}`);
-    }
+    // Not awaited: for fresh alerts it can load candle history from the broker, which took longer than the page waits.
+    // The page reads the list again every 30 seconds.
+    void this.outcomes.refreshTradeOutcomes(Math.min(limit, 50)).catch((e) =>
+      this.logger.warn(`Alert outcome refresh skipped: ${(e as Error).message}`));
 
     // Alerts of switched-off symbols stay stored and show again when the symbol is turned back on.
     const { visible } = await this.settings.symbolView(ownerId);
@@ -343,7 +342,9 @@ export class AlertsService implements OnModuleInit {
       }
 
       try {
-        const doc = await this.alertModel.create({ ...fields, ...this.levelSnapshot(result) });
+        const doc = await this.alertModel.create({
+          ...fields, ...this.levelSnapshot(result), ...(settings.slTrail ? { slTrail: true } : {}),
+        });
         created++;
         if (settings.pushEnabled !== false) {
           this.notifyNewAlert(ownerId, String(doc._id), result, bias);

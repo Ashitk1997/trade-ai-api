@@ -43,6 +43,7 @@ const istTime = (at: Date) => new Intl.DateTimeFormat('en-IN', {
 
 function resultOf(alert: AlertEvent): string {
   const best = alert.telegramTp3At ? 'TP3' : alert.telegramTp2At ? 'TP2' : alert.telegramTp1At ? 'TP1' : '';
+  if (alert.telegramSlAt && alert.slTrail && best) return best === 'TP1' ? 'SL at entry' : `SL at entry (${best} ✓)`;
   if (alert.telegramSlAt) return best ? `SL (${best} ✓)` : 'SL';
   return best || 'Open';
 }

@@ -147,7 +147,7 @@ describe('India Fusion scores', () => {
 });
 
 describe('India Fusion paper-trade rules', () => {
-  const put = { optionType: 'PE' as const, spotStop: 25_030, spotTarget1: 24_970, spotTarget2: 24_940, tradingDay: '2026-12-24', target1Done: false };
+  const put = { optionType: 'PE' as const, spotEntry: 25_000, spotStop: 25_030, spotTarget1: 24_970, spotTarget2: 24_940, tradingDay: '2026-12-24', target1Done: false };
   const noon = ist(DAY2, 12, 0);
   it('exits a PE at the stop, TP2 or 15:15, and flags TP1 once', () => {
     expect(fusionExit(put, 25_000, noon)).toEqual({});
@@ -158,6 +158,15 @@ describe('India Fusion paper-trade rules', () => {
     expect(fusionExit(put, undefined, noon)).toEqual({});
     expect(fusionExit(put, 25_000, ist(DAY2, 15, 15))).toEqual({ exit: 'SQUARE_OFF' });
     expect(fusionExit(put, 25_000, noon + 86_400)).toEqual({ exit: 'SQUARE_OFF' }); // left open from another day
+  });
+  it('SL trail: the stop is the entry after TP1, and the old stop before it', () => {
+    const trail = { ...put, slTrail: true };
+    expect(fusionExit(trail, 25_010, noon)).toEqual({});
+    expect(fusionExit(trail, 25_030, noon)).toEqual({ exit: 'STOP_LOSS' });
+    expect(fusionExit({ ...trail, target1Done: true }, 24_990, noon)).toEqual({});
+    expect(fusionExit({ ...trail, target1Done: true }, 25_000, noon)).toEqual({ exit: 'BREAKEVEN' });
+    expect(fusionExit({ ...trail, target1Done: true }, 24_940, noon)).toEqual({ exit: 'TARGET' });
+    expect(fusionExit({ ...put, target1Done: true }, 25_010, noon)).toEqual({}); // switch off: nothing moved
   });
 
   it('counts points, rupees of one lot, charges and totals', () => {
@@ -177,7 +186,8 @@ describe('India Fusion service', () => {
   type Row = Record<string, any>;
   /** In-memory stand-in for the paper-trade collection: just what the service uses. */
   function tradeModel(rows: Row[]) {
-    const matches = (row: Row, filter: Row) => Object.entries(filter).every(([key, value]) => row[key] === value);
+    const matches = (row: Row, filter: Row) => Object.entries(filter)
+      .every(([key, value]) => (value && typeof value === 'object' && '$ne' in value ? row[key] !== value.$ne : row[key] === value));
     const apply = (row: Row, update: Row) => {
       const { $set, $max, ...plain } = update;
       Object.assign(row, plain, $set ?? {});
@@ -397,6 +407,40 @@ describe('India Fusion service', () => {
     await fusion.tick(ist(DAY2, 15, 15) + 1);
     expect(trades.rows[0]).toMatchObject({ status: 'CLOSED', exitReason: 'SQUARE_OFF', premiumExit: 90, points: -10, pnl: -650 });
     expect(replies.at(-1)!.text).toContain('3:15 square-off');
+  });
+
+  it('SL trail: owners with it on have their own trade, which ends at the entry after TP1; the others run on', async () => {
+    const owner = (ownerId: string, chat: string, slTrail?: boolean) => ({
+      ownerId, enabled: true, underlyings: ['NIFTY'], telegramChatId: chat, aiExplain: false, slTrail,
+    });
+    const { fusion, trades, replies, market, sent, photos } = service({ owners: [owner('plain', '-1'), owner('trail', '-2', true)] });
+    const start = ist(DAY2, 11, 55) + 25;
+    await fusion.tick(start);
+    expect(sent.map((row) => row.chat)).toEqual(['-1', '-2']);
+    expect(trades.rows.map((row) => [row.owners, row.slTrail ?? false])).toEqual([[['plain'], false], [['trail'], true]]);
+    const { spotEntry, spotTarget1, spotTarget2 } = trades.rows[0];
+
+    market.spot = spotTarget1 + 1;
+    await fusion.tick(start + 6);
+    const tp1 = (chat: string) => replies.find((row) => row.chat === chat && row.text.includes('TP1 hit'))!.text;
+    expect(tp1('-1')).toContain('TP2 or SL');
+    expect(tp1('-2')).toContain('SL moved to entry');
+
+    market.spot = spotEntry - 0.1;
+    market.ltp = 99;
+    await fusion.tick(start + 12);
+    expect(trades.rows.map((row) => [row.status, row.exitReason])).toEqual([['OPEN', undefined], ['CLOSED', 'BREAKEVEN']]);
+    expect(replies.at(-1)).toMatchObject({ chat: '-2' });
+    expect(replies.at(-1)!.text).toContain('SL at entry');
+
+    market.spot = spotTarget2 + 1;
+    market.ltp = 140;
+    await fusion.tick(start + 18);
+    expect(trades.rows[0]).toMatchObject({ status: 'CLOSED', exitReason: 'TARGET' });
+
+    await fusion.tick(ist(DAY2, 15, 31));
+    expect(photos.map((row) => [row.chat, row.caption.includes('1 trade · 1 won')])).toEqual([['-1', true], ['-2', false]]);
+    expect(buildFusionReport('2026-12-24', [trades.rows[1]] as never).rows[0].result).toBe('SL at entry');
   });
 
   it('keeps one paper trade per index: the same side is not sent again, the opposite side reverses', async () => {

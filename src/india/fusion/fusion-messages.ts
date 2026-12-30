@@ -57,20 +57,22 @@ export function fusionAlertText(snapshot: FusionAlert): string {
 
 type TradeView = Pick<import('./fusion.schema').IndiaFusionTrade,
   'underlying' | 'strike' | 'optionType' | 'premiumEntry' | 'premiumHigh' | 'premiumExit' | 'spotTarget1' | 'lastPrice'
-  | 'exitReason' | 'points' | 'netPnl'>;
+  | 'exitReason' | 'points' | 'netPnl' | 'slTrail' | 'spotEntry'>;
 
 const name = (trade: TradeView) => `${trade.underlying} ${trade.strike} ${trade.optionType}`;
 const money = (value: number) => `${value < 0 ? '−' : '+'}₹${Math.abs(Math.round(value)).toLocaleString('en-IN')}`;
 const pts = (value: number) => `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(Math.round(value * 10) / 10)} pts`;
 
-/** Reply when the index reaches TP1 (1:1). Only a message: the trade runs on to TP2 or the stop loss. */
+/** Reply when the index reaches TP1 (1:1). The trade runs on to TP2 or the stop loss, which the SL trail moves to the entry. */
 export function fusionTarget1Text(trade: TradeView): string {
   const now = trade.lastPrice ? `  ·  premium <b>${rs(trade.lastPrice)}</b>` : '';
-  return `✅ <b>TP1 hit</b> · ${name(trade)}\nIndex ${num(trade.spotTarget1)}${now}\n<i>Paper trade runs on to TP2 or SL.</i>`;
+  return `✅ <b>TP1 hit</b> · ${name(trade)}\nIndex ${num(trade.spotTarget1)}${now}\n${trade.slTrail
+    ? `🔒 SL moved to entry <b>${num(trade.spotEntry)}</b>\n<i>Paper trade runs on to TP2 or the entry.</i>`
+    : '<i>Paper trade runs on to TP2 or SL.</i>'}`;
 }
 
 const EXIT_LABEL: Record<string, string> = {
-  TARGET: '🎯 <b>TP2 hit</b>', STOP_LOSS: '🛑 <b>Stop loss</b>', SQUARE_OFF: '⏰ <b>3:15 square-off</b>', REVERSED: '🔁 <b>Closed for the opposite call</b>',
+  TARGET: '🎯 <b>TP2 hit</b>', STOP_LOSS: '🛑 <b>Stop loss</b>', BREAKEVEN: '🔒 <b>SL at entry</b> (after TP1)', SQUARE_OFF: '⏰ <b>3:15 square-off</b>', REVERSED: '🔁 <b>Closed for the opposite call</b>',
 };
 
 /** Reply when a paper trade ends: premium in and out, option points, HIGH and the net result. No lots. */
@@ -85,7 +87,7 @@ export function fusionExitText(trade: TradeView): string {
   return lines.join('\n');
 }
 
-const REPORT_REASON = { TARGET: 'TP2', STOP_LOSS: 'SL', SQUARE_OFF: '3:15', REVERSED: 'reversed' };
+const REPORT_REASON = { TARGET: 'TP2', STOP_LOSS: 'SL', BREAKEVEN: 'SL at entry', SQUARE_OFF: '3:15', REVERSED: 'reversed' };
 
 /** The day's paper trades, sent once after the close. */
 export function fusionReportText(day: string, trades: TradeView[]): string {

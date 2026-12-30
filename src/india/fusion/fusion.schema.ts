@@ -27,6 +27,8 @@ export class IndiaFusionSetting {
   /** Adds an AI explanation to alerts when an LLM key is set (it costs API usage). */
   @Prop({ default: true }) aiExplain!: boolean;
   @Prop({ type: String, default: DEFAULT_ALERT_UNTIL, enum: ALERT_UNTIL_OPTIONS }) alertUntil!: AlertUntil;
+  /** SL trail: at TP1 the stop loss of the paper trade moves to the entry; missing = off. */
+  @Prop() slTrail?: boolean;
   @Prop({ default: '' }) lastError!: string;
   /** IST day whose paper-trade report was sent, so it goes once. */
   @Prop({ default: '' }) reportDay!: string;
@@ -67,6 +69,8 @@ export class IndiaFusionSnapshot {
   @Prop({ default: '' }) explanation!: string;
   /** Sent to Telegram (a new BUY decision of a scan). */
   @Prop({ default: false }) alerted!: boolean;
+  /** Alerted only to owners with the SL trail on; the others had their trade still open. */
+  @Prop() trailOnly?: boolean;
 }
 export const IndiaFusionSnapshotSchema = SchemaFactory.createForClass(IndiaFusionSnapshot);
 IndiaFusionSnapshotSchema.index({ underlying: 1, at: -1 });
@@ -77,11 +81,14 @@ export type IndiaFusionSnapshotDocument = HydratedDocument<IndiaFusionSnapshot>;
 /** Where an alert was sent, for the replies to it. `ownerId` is missing on messages of before 30 December 2026. */
 export type FusionMessage = { ownerId?: string; chatId: string; messageId: number };
 
-export type FusionExitReason = 'TARGET' | 'STOP_LOSS' | 'SQUARE_OFF' | 'REVERSED';
+/** BREAKEVEN: only with the SL trail, sold at the entry after TP1. */
+export type FusionExitReason = 'TARGET' | 'STOP_LOSS' | 'BREAKEVEN' | 'SQUARE_OFF' | 'REVERSED';
 
 /**
- * Phase 2: the paper trade of one Fusion alert, on the ATM option at its real price (Upstox). One open trade per index.
- * Exits at TP2, the stop loss or 15:15, whichever comes first, from index levels like the backtest; TP1 is a message only.
+ * Phase 2: the paper trade of one Fusion alert, on the ATM option at its real price (Upstox). One open trade per index;
+ * owners with the SL trail on have a trade of their own, because it ends at another time.
+ * Exits at TP2, the stop loss or 15:15, whichever comes first, from index levels like the backtest. TP1 is a message only;
+ * with the SL trail it also moves the stop loss to the entry (1 lot cannot be halved, so nothing is sold).
  * Never orders anything.
  */
 @Schema({ collection: 'india_fusion_trades', timestamps: true })
@@ -107,10 +114,14 @@ export class IndiaFusionTrade {
   @Prop() lastPrice?: number;
   @Prop() lastSpot?: number;
   @Prop({ default: false }) target1Done!: boolean;
+  /** The rule this trade started with; switching the setting later does not change it. */
+  @Prop() slTrail?: boolean;
+  /** Owners the alert was for; missing on trades of before 31 December 2026. */
+  @Prop({ type: [String], default: undefined }) owners?: string[];
   @Prop() exitAt?: number;
   @Prop() spotExit?: number;
   @Prop() premiumExit?: number;
-  @Prop({ type: String, enum: ['TARGET', 'STOP_LOSS', 'SQUARE_OFF', 'REVERSED'] }) exitReason?: FusionExitReason;
+  @Prop({ type: String, enum: ['TARGET', 'STOP_LOSS', 'BREAKEVEN', 'SQUARE_OFF', 'REVERSED'] }) exitReason?: FusionExitReason;
   /** Option points (exit - entry), rupees for one lot before and after estimated charges. */
   @Prop() points?: number;
   @Prop() pnl?: number;

@@ -91,6 +91,10 @@ export class TelegramService {
     priceNow: number;
     replyToMessageId: number;
     chatIdOverride?: string;
+    /** SL trail: TP1 moved the SL here (the entry). */
+    slMovedTo?: number;
+    /** SL trail: this SL is the one at the entry. */
+    slAtEntry?: boolean;
   }): Promise<boolean> {
     const chatId = this.deliveryChatId(input.chatIdOverride);
     if (!chatId) return false;
@@ -101,8 +105,9 @@ export class TelegramService {
         : '—';
     const nowTxt = formatPriceString(input.symbol, input.priceNow);
     const kindLabel =
-      input.kind === 'SL' ? '🛑 SL' : input.kind === 'TP1' ? '✅ TP①' : input.kind === 'TP2' ? '✅ TP②' : '✅ TP③';
-    const text = `${kindLabel} · ${input.symbol} ${input.decision}\n${levelTxt} · now ${nowTxt}`;
+      input.kind === 'SL' ? (input.slAtEntry ? '🔒 SL at entry' : '🛑 SL') : input.kind === 'TP1' ? '✅ TP①' : input.kind === 'TP2' ? '✅ TP②' : '✅ TP③';
+    const moved = input.slMovedTo == null ? '' : `\n🔒 SL moved to entry ${formatPriceString(input.symbol, input.slMovedTo)}`;
+    const text = `${kindLabel} · ${input.symbol} ${input.decision}\n${levelTxt} · now ${nowTxt}${moved}`;
     try {
       const res = await telegramFetch(
         `https://api.telegram.org/bot${token}/sendMessage`,

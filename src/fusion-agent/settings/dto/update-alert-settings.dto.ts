@@ -34,6 +34,8 @@ export class UpdateFusionAlertSettingsDto {
   @IsOptional() @IsNumber() weightSocial?: number;
   @IsOptional() @IsBoolean() learnedStrategyAlertsEnabled?: boolean;
   @IsOptional() @IsNumber() @Min(1) learnedStrategyMinOccurrence?: number;
+  /** SL trail: at TP1 the SL moves to the entry. */
+  @IsOptional() @IsBoolean() slTrail?: boolean;
   @IsOptional() @IsBoolean() mt5AutoTradeEnabled?: boolean;
   @IsOptional() @IsNumber() @Min(0) @Max(50) mt5AutoTradeEntryTolerancePoints?: number;
   @IsOptional() @IsBoolean() mt5AutoTradeOmitTakeProfit?: boolean;
