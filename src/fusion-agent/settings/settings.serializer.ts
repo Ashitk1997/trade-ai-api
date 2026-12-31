@@ -7,6 +7,7 @@ export function serializeAlertSettings(doc: AlertSettingsDocument) {
     ...lean,
     slTrail: Boolean(lean.slTrail),
     mt5AutoTradeEnabled: Boolean(lean.mt5AutoTradeEnabled),
+    mt5AutoTradeEveryAlert: Boolean(lean.mt5AutoTradeEveryAlert),
     mt5AutoTradeAccounts: rows.map(row => ({
       accountId: String(row.accountId),
       volume: Number(row.volume) || 0.01,

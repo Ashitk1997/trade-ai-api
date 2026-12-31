@@ -16,6 +16,7 @@ async function run(opts: {
   live?: Record<string, { ticket: number; comment?: string }[]>;
   unreadable?: boolean;
   protect?: boolean;
+  everyAlert?: boolean;
 }) {
   const earlier = opts.noEarlier ? [] : [{ _id: OLD, mt5TradeExecutions: opts.executions ?? [] }];
   const chain: Record<string, unknown> = {};
@@ -36,6 +37,7 @@ async function run(opts: {
   );
   await service.maybeExecuteNewAlert('owner', NEW, result, {
     mt5AutoTradeEnabled: true,
+    mt5AutoTradeEveryAlert: opts.everyAlert,
     mt5AutoTradeAccounts: [{ accountId: A, volume: 0.01, profitProtect: { enabled: opts.protect } }, { accountId: B, volume: 0.01 }],
   } as never);
   return {
@@ -53,6 +55,13 @@ describe('Fusion auto-trade with a trade already running', () => {
     const r = await run({ executions: [{ accountId: A, tradeTicket: 5 }], live: { [A]: [{ ticket: 5 }] } });
     expect(r.accounts).toEqual([B]);
     expect(r.find).toHaveBeenCalledWith(expect.objectContaining({ ownerId: 'owner', symbol: 'BTCUSD', decision: 'BUY' }));
+  });
+
+  it('trades every alert when that is switched on, without asking for the open trades', async () => {
+    const r = await run({ everyAlert: true, unreadable: true, executions: [{ accountId: A, tradeTicket: 5 }], live: { [A]: [{ ticket: 5 }] } });
+    expect(r.accounts).toEqual([A, B]);
+    expect(r.error).toBeUndefined();
+    expect(r.readLiveOrders).not.toHaveBeenCalled();
   });
 
   it('trades again once the earlier trade is closed, ignoring unrelated positions', async () => {

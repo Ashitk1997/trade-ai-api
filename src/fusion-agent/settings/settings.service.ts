@@ -36,6 +36,7 @@ export type UpdateAlertSettingsDto = Partial<
     | 'pushEnabled'
     | 'slTrail'
     | 'mt5AutoTradeEnabled'
+    | 'mt5AutoTradeEveryAlert'
     | 'mt5AutoTradeAccounts'
     | 'mt5AutoTradeEntryTolerancePoints'
     | 'mt5AutoTradeOmitTakeProfit'
@@ -269,6 +270,7 @@ export class SettingsService {
     }
     if (dto.pushEnabled != null) doc.pushEnabled = dto.pushEnabled;
     if (dto.slTrail != null) doc.slTrail = dto.slTrail;
+    if (dto.mt5AutoTradeEveryAlert != null) doc.mt5AutoTradeEveryAlert = dto.mt5AutoTradeEveryAlert;
     if (dto.mt5AutoTradeEnabled != null) doc.mt5AutoTradeEnabled = dto.mt5AutoTradeEnabled;
     if (dto.mt5AutoTradeEntryTolerancePoints != null) {
       doc.mt5AutoTradeEntryTolerancePoints = Math.min(50, Math.max(0, dto.mt5AutoTradeEntryTolerancePoints));

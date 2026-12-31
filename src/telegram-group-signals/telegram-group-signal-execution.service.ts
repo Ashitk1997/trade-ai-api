@@ -34,6 +34,11 @@ import {
   trimTelegramRawMessageForDb,
 } from './telegram-signal-db.util';
 
+const INVALID_PRICE_RETRIES = 2;
+/** A clear refusal by the broker (retcode 10015). An order with an unknown outcome is never sent again. */
+const isInvalidPriceError = (error: unknown) => error instanceof Error
+  && !(error instanceof MetaRpcUnknownOutcomeError) && /TRADE_RETCODE_INVALID_PRICE|\b10015\b/.test(error.message);
+
 @Injectable()
 export class TelegramGroupSignalExecutionService {
   private readonly logger = new Logger(TelegramGroupSignalExecutionService.name);
@@ -155,6 +160,8 @@ export class TelegramGroupSignalExecutionService {
       omitTakeProfit?: boolean;
       tolerancePoints?: number;
       updateLinkOnError?: boolean;
+      /** The broker refused the price (the market moved): plan the order again on a fresh quote. Such an order was not placed. */
+      retryInvalidPrice?: boolean;
       smartOrder?: boolean;
       /** When true, append to tradeExecutions left by an earlier pass (e.g. Smart + signal on same account). */
       appendExecutions?: boolean;
@@ -363,17 +370,31 @@ export class TelegramGroupSignalExecutionService {
           intentId = begun.id;
         }
         try {
-          const placed = await this.brokers.placeOrder(ownerId, target.accountId, {
-            symbol: brokerSymbol,
-            orderType: plan.orderType,
-            side: signal.direction,
-            volume: target.volume,
-            price: plan.price,
-            stopLoss,
-            takeProfit: brokerTp,
-            comment,
-          });
-          ticket = placed.execution.order ?? undefined;
+          for (let retries = 0; ; retries += 1) {
+            try {
+              const placed = await this.brokers.placeOrder(ownerId, target.accountId, {
+                symbol: brokerSymbol,
+                orderType: plan.orderType,
+                side: signal.direction,
+                volume: target.volume,
+                price: plan.price,
+                stopLoss,
+                takeProfit: brokerTp,
+                comment,
+              });
+              ticket = placed.execution.order ?? undefined;
+              break;
+            } catch (error) {
+              if (!trace.retryInvalidPrice || retries >= INVALID_PRICE_RETRIES || !isInvalidPriceError(error)) throw error;
+              const quote = await this.brokers.symbolQuote(ownerId, target.accountId, brokerSymbol).catch(() => undefined);
+              if (!quote || !(quote.bid > 0) || !(quote.ask >= quote.bid)) throw error;
+              const refused = plan.orderType;
+              plan = planMt5Order({ signal, bid: quote.bid, ask: quote.ask, tolerancePoints });
+              this.logger.warn(
+                `TG auto-trade: ${refused} price refused, trying ${plan.orderType} at bid ${quote.bid} ask ${quote.ask} · msg ${trace.messageId}`,
+              );
+            }
+          }
         } catch (error) {
           if (!(error instanceof MetaRpcUnknownOutcomeError)) {
             if (intentId) {

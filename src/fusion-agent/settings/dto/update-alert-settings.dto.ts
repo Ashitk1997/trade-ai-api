@@ -37,6 +37,8 @@ export class UpdateFusionAlertSettingsDto {
   /** SL trail: at TP1 the SL moves to the entry. */
   @IsOptional() @IsBoolean() slTrail?: boolean;
   @IsOptional() @IsBoolean() mt5AutoTradeEnabled?: boolean;
+  /** A trade for every alert, also while an earlier one of the same side runs. */
+  @IsOptional() @IsBoolean() mt5AutoTradeEveryAlert?: boolean;
   @IsOptional() @IsNumber() @Min(0) @Max(50) mt5AutoTradeEntryTolerancePoints?: number;
   @IsOptional() @IsBoolean() mt5AutoTradeOmitTakeProfit?: boolean;
   @IsOptional() @IsNumber() @Min(0) @Max(100_000) mt5AutoTradeDailyMinProfitUsd?: number;

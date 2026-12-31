@@ -97,7 +97,9 @@ export class FusionAlertMt5Service {
       return;
     }
 
-    const { free, skipped } = await this.freeTargets(ownerId, alertId, result, targets);
+    const { free, skipped } = settings.mt5AutoTradeEveryAlert
+      ? { free: targets, skipped: [] }
+      : await this.freeTargets(ownerId, alertId, result, targets);
     if (skipped.length) {
       this.logger.log(`Fusion MT5 not opened for alert=${alertId}: ${skipped.join('; ')}`);
     }
@@ -121,6 +123,7 @@ export class FusionAlertMt5Service {
       omitTakeProfit: !settings.slTrail && free.every((t) => t.profitProtect?.enabled) && settings.mt5AutoTradeOmitTakeProfit !== false,
       tolerancePoints: fusionEntryTolerancePrice(result.symbol, tolPips),
       updateLinkOnError: false,
+      retryInvalidPrice: true,
     });
 
     const patch: Record<string, unknown> = {

@@ -44,6 +44,9 @@ export class AlertSettingsDoc {
   /** Place MT5 orders when a new Fusion BUY/SELL alert is created. */
   @Prop({ default: false }) mt5AutoTradeEnabled?: boolean;
 
+  /** A trade for every alert, also while an earlier Fusion trade of the same side runs. Missing = one per side. */
+  @Prop() mt5AutoTradeEveryAlert?: boolean;
+
   @Prop({ type: [TelegramAutoTradeAccountRow], default: [] })
   mt5AutoTradeAccounts?: TelegramAutoTradeAccountRow[];
 

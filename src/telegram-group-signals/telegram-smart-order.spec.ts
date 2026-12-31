@@ -126,6 +126,38 @@ describe('Telegram Smart Order execution', () => {
     );
   });
 
+  describe('the broker refuses the price', () => {
+    const refused = new Error('MetaRPC rejected the request | OrderSend code: 10015 String code: TRADE_RETCODE_INVALID_PRICE');
+    const target = { accountId, volume: 0.01 } as never;
+    const place = (retryInvalidPrice?: boolean) => service.executeWithTargets(
+      ownerId, { ...signal('BUY'), stopLoss: 3990 }, [target], { ...trace, omitTakeProfit: true, tolerancePoints: 3, retryInvalidPrice },
+    );
+    const types = () => (brokers.placeOrder.mock.calls as unknown as Array<[string, string, { orderType: string }]>).map((call) => call[2].orderType);
+
+    it('plans the order again on a fresh quote', async () => {
+      brokers.symbolQuote.mockResolvedValueOnce({ bid: 3994.8, ask: 3995 }).mockResolvedValue({ bid: 4000.8, ask: 4001 });
+      brokers.placeOrder.mockRejectedValueOnce(refused);
+      expect((await place(true)).executions).toMatchObject([{ tradeTicket: 123, tradePending: false }]);
+      expect(types()).toEqual(['BUY_STOP', 'MARKET_BUY']);
+    });
+
+    it('gives up after two more tries, and tries once when not asked to repeat', async () => {
+      brokers.placeOrder.mockRejectedValueOnce(refused).mockRejectedValueOnce(refused).mockRejectedValueOnce(refused);
+      expect(await place(true)).toMatchObject({ executions: [], error: expect.stringContaining('10015') });
+      expect(types()).toHaveLength(3);
+      brokers.placeOrder.mockClear();
+      brokers.placeOrder.mockRejectedValueOnce(refused);
+      expect((await place()).executions).toEqual([]);
+      expect(types()).toHaveLength(1);
+    });
+
+    it('does not send again after another refusal', async () => {
+      brokers.placeOrder.mockRejectedValueOnce(new Error('TRADE_RETCODE_NO_MONEY'));
+      expect((await place(true)).executions).toEqual([]);
+      expect(types()).toHaveLength(1);
+    });
+  });
+
   it('records an error if one of several orders fails', async () => {
     brokers.placeOrder.mockRejectedValueOnce(new Error('order rejected'));
     await service.maybeExecuteLive(ownerId, signal('BUY'), trace);
