@@ -52,12 +52,11 @@ export interface MetaRpcAdapter {
   symbolSpecification(terminalId: string, symbol: string): Promise<MetaRpcSymbolSpec>;
 }
 
-const HISTORY_PAGE = 200;
-const HISTORY_MAX_PAGES = 25;
+/** The vendor allows up to 5000 a page. */
+const HISTORY_PAGE = 1000;
+const HISTORY_MAX_PAGES = 20;
 /** No new page is asked after this long, so the page of the user does not time out. */
 const HISTORY_BUDGET_MS = 40_000;
-/** A page is by open time, so a trade held for days can close after newer ones. */
-const HISTORY_HELD_S = 7 * 86_400;
 
 abstract class BaseMetaRpcAdapter implements MetaRpcAdapter {
   protected abstract readonly platform: BrokerPlatform;
@@ -234,48 +233,38 @@ abstract class BaseMetaRpcAdapter implements MetaRpcAdapter {
     return rows.map(mapOpenedOrderRow).filter((row) => row.ticket > 0 && row.symbol.length > 0 && row.volume > 0);
   }
 
+  /** The newest closed trades, newest first. The vendor's own order is oldest first. */
   async tradeHistory(terminalId: string, input?: { pageSize?: number }): Promise<MetaRpcPositionInfo[]> {
-    const pageSize = Math.min(200, Math.max(1, Math.floor(input?.pageSize ?? 50)));
-    const result = await this.http.get<unknown>(this.platform, '/PositionsHistory', terminalId, { pageSize });
-    return mapPositionRows(result);
+    const pageSize = Math.min(HISTORY_PAGE, Math.max(1, Math.floor(input?.pageSize ?? 50)));
+    return (await this.historyPage(terminalId, pageSize)).rows;
   }
 
-  /**
-   * The closed trades page by page, back to `since` (seconds). `complete` is false when older trades can be missing.
-   * The vendor does not say if pages count from 0 or 1, so a repeated page 1 is passed over and repeated rows are dropped.
-   */
+  /** Every trade closed since `since` (seconds), or all of them. `complete` is false when older trades can be missing. */
   async tradeHistoryPages(terminalId: string, input?: { since?: number }): Promise<{ rows: MetaRpcPositionInfo[]; complete: boolean }> {
     const until = Date.now() + HISTORY_BUDGET_MS;
-    let page = await this.tradeHistory(terminalId, { pageSize: HISTORY_PAGE });
-    const rows = new Map<string, MetaRpcPositionInfo>();
-    const add = () => {
-      const before = rows.size;
-      for (const row of page) rows.set([row.ticket, row.closedAt, row.volume, row.profit].join(':'), row);
-      return rows.size > before;
-    };
-    add();
-    const done = (complete: boolean) => ({ rows: [...rows.values()], complete });
-    // More than was asked for: the page size was not used, so this is everything.
-    if (page.length !== HISTORY_PAGE) return done(true);
-    const reached = () => {
-      const [first, last] = [page[0].closedAt, page[page.length - 1].closedAt];
-      return input?.since !== undefined && first !== undefined && last !== undefined && first > last
-        && page.every((row) => row.closedAt !== undefined && row.closedAt < input.since! - HISTORY_HELD_S);
-    };
-    for (let pageNumber = 1; pageNumber <= HISTORY_MAX_PAGES && Date.now() < until; pageNumber += 1) {
-      if (reached()) return done(true);
+    let page = await this.historyPage(terminalId, HISTORY_PAGE);
+    const rows = [...page.rows];
+    for (let pages = 1; page.next; pages += 1) {
+      const oldest = page.rows.at(-1)?.closedAt;
+      if (input?.since !== undefined && oldest !== undefined && oldest < input.since) break;
+      if (pages >= HISTORY_MAX_PAGES || Date.now() >= until) return { rows, complete: false };
       try {
-        page = mapPositionRows(await this.http.get<unknown>(this.platform, '/PositionsHistory', terminalId, {
-          pageSize: HISTORY_PAGE, itemsPerPage: HISTORY_PAGE, pageNumber,
-        }));
+        page = await this.historyPage(terminalId, HISTORY_PAGE, page.next);
       } catch {
-        return done(false);
+        return { rows, complete: false };
       }
-      const isNew = add();
-      if (page.length < HISTORY_PAGE) return done(true);
-      if (!isNew && pageNumber > 1) return done(false);
+      rows.push(...page.rows);
     }
-    return done(false);
+    return { rows, complete: true };
+  }
+
+  /** Cursor paging of the vendor: `next` is the token of the following page, sent back with the same order. */
+  private async historyPage(terminalId: string, pageSize: number, pageToken?: string): Promise<{ rows: MetaRpcPositionInfo[]; next?: string }> {
+    const result = await this.http.get<unknown>(this.platform, '/PositionsHistory', terminalId, {
+      sortType: 'AH_POSITION_CLOSE_TIME_DESC', pageSize, pageToken,
+    });
+    const next = isRecord(result) ? result.nextPageToken : undefined;
+    return { rows: mapPositionRows(result), next: typeof next === 'string' && next ? next : undefined };
   }
 
   async orderClose(

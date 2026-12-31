@@ -53,37 +53,45 @@ describe('MetaRPC connection adapters', () => {
 
   describe('the whole history, page by page', () => {
     const NEWEST = 1_795_696_200;
-    /** Trades newest first, an hour apart. `firstPage`: what the vendor calls its first page; null = pages are ignored. */
-    const serve = (total: number, firstPage: 0 | 1 | null) => fetchMock.mockImplementation(async (url: URL) => {
-      const asked = url.searchParams.get('pageNumber');
-      const skip = asked === null || firstPage === null ? 0 : (Number(asked) - firstPage) * 200;
-      const historyPositions = Array.from({ length: Math.max(0, Math.min(200, total - skip)) }, (_, i) => ({
-        positionTicket: String(10_000 - skip - i), symbol: 'XAUUSD', orderType: 1, volume: 0.1, openPrice: 2600, profit: 1, closeTime: { seconds: String(NEWEST - (skip + i) * 3600) },
-      }));
-      return { ok: true, json: async () => ({ data: { historyPositions } }) };
+    /** The vendor: closed trades an hour apart, oldest first unless asked otherwise, with a token for the next page. */
+    const serve = (total: number) => fetchMock.mockImplementation(async (url: URL) => {
+      const { sortType, pageSize, pageToken, pageNumber } = Object.fromEntries(url.searchParams);
+      if (pageNumber) return { ok: true, json: async () => ({ error: { errorCode: 'POSITIONS_HISTORY_PAGING_INVALID' } }) };
+      const skip = Number(pageToken ?? 0);
+      const newestFirst = sortType === 'AH_POSITION_CLOSE_TIME_DESC';
+      const historyPositions = Array.from({ length: Math.max(0, Math.min(Number(pageSize), total - skip)) }, (_, i) => {
+        const age = newestFirst ? skip + i : total - 1 - skip - i;
+        return { positionTicket: String(100_000 - age), symbol: 'XAUUSD', orderType: 1, volume: 0.1, openPrice: 2600, profit: 1, closeTime: { seconds: String(NEWEST - age * 3600) } };
+      });
+      const end = skip + historyPositions.length;
+      return { ok: true, json: async () => ({ data: { historyPositions, nextPageToken: end < total ? String(end) : '' } }) };
     });
     const read = async (since?: number) => {
       const { rows, complete } = await new MT5Adapter(client).tradeHistoryPages('terminal-guid', { since });
-      return { trades: rows.length, tickets: new Set(rows.map((row) => row.ticket)).size, complete, calls: fetchMock.mock.calls.length };
+      return { trades: new Set(rows.map((row) => row.ticket)).size, newest: rows[0]?.closedAt, complete, calls: fetchMock.mock.calls.length };
     };
 
-    it.each([
-      [30, 0, 30, true, 1], [450, 0, 450, true, 3], [450, 1, 450, true, 4], [400, 0, 400, true, 3], [450, null, 200, false, 3],
-    ] as const)('%i trades, first page %s: %i read, complete %s, %i calls', async (total, firstPage, trades, complete, calls) => {
-      serve(total, firstPage);
-      expect(await read()).toEqual({ trades, tickets: trades, complete, calls });
+    it.each([[30, 1], [1000, 1], [2500, 3]])('%i trades are all read in %i calls', async (total, calls) => {
+      serve(total);
+      expect(await read()).toEqual({ trades: total, newest: NEWEST, complete: true, calls });
     });
 
-    it('stops once a page is well before the asked dates', async () => {
-      serve(4000, 0);
-      expect(await read(NEWEST - 86_400)).toMatchObject({ trades: 400, complete: true, calls: 2 });
+    it('stops at the asked dates', async () => {
+      serve(9000);
+      expect(await read(NEWEST - 86_400)).toMatchObject({ newest: NEWEST, complete: true, calls: 1 });
     });
 
-    it('keeps what it has when a later page fails', async () => {
-      serve(450, 0);
+    it('a short read has the newest trades, not the oldest', async () => {
+      serve(450);
+      const rows = await new MT5Adapter(client).tradeHistory('terminal-guid', { pageSize: 80 });
+      expect([rows.length, rows[0].closedAt]).toEqual([80, NEWEST]);
+    });
+
+    it('keeps what it has when a later page fails, and says it is not everything', async () => {
+      serve(2500);
       const answer = fetchMock.getMockImplementation()!;
-      fetchMock.mockImplementation(async (url: URL) => (url.searchParams.get('pageNumber') ? { ok: true, json: async () => ({ data: {} }) } : answer(url)));
-      expect(await read()).toMatchObject({ trades: 200, complete: false });
+      fetchMock.mockImplementation(async (url: URL) => (url.searchParams.get('pageToken') ? { ok: true, json: async () => ({ data: {} }) } : answer(url)));
+      expect(await read()).toMatchObject({ trades: 1000, complete: false });
     });
   });
 

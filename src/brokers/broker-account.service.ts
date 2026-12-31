@@ -524,7 +524,7 @@ export class BrokerAccountService {
           ? await this.connections.tradeHistoryPages(account.platform, account.terminalId, closedSince ? { since: closedSince.getTime() / 1000 } : {})
           : { rows: await this.connections.tradeHistory(account.platform, account.terminalId, { pageSize }), complete: true };
         const label = `${account.displayName || account.brokerName} (${account.accountLogin})`;
-        if (!complete || (!ranged && rows.length >= Math.min(200, Math.max(1, Math.floor(pageSize))))) {
+        if (!complete || (!ranged && rows.length >= Math.max(1, Math.floor(pageSize)))) {
           warnings.push(`MT5 did not send the whole history of ${label}; some older trades may be missing. The account is connected.`);
         }
         if ((closedSince || closedBefore) && rows.some((row) => !row.closedAt)) {
