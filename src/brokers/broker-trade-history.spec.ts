@@ -46,12 +46,14 @@ describe('broker trade history account filter', () => {
     symbol: 'XAUUSD', side: 'BUY' as const, volume: 0.1, priceOpen: 2600,
     priceClose: 2605, profit: 5, closedAt: Date.parse('2026-11-26T12:00:00Z') / 1000,
   }]);
+  const pages = jest.fn(async (platform: string, terminalId: string, _input?: { since?: number }) =>
+    ({ rows: await history(platform, terminalId), complete: true }));
   const accountSummary = jest.fn();
 
   const service = new BrokerAccountService(
     { find: findAccounts } as never, {} as never, {} as never,
     { find: findJournal } as never, {} as never,
-    { tradeHistory: history, accountSummary } as never, {} as never, {} as never, {} as never,
+    { tradeHistory: history, tradeHistoryPages: pages, accountSummary } as never, {} as never, {} as never, {} as never,
   );
 
   beforeEach(() => {
@@ -68,7 +70,8 @@ describe('broker trade history account filter', () => {
       fromIst: '2026-11-26', toIst: '2026-11-26', pageSize: 200,
     });
     expect(history).toHaveBeenCalledTimes(1);
-    expect(history).toHaveBeenCalledWith('MT5', 'terminal-1', { pageSize: 200 });
+    expect(pages).toHaveBeenCalledWith('MT5', 'terminal-1', { since: Date.parse('2026-11-26T00:00:00+05:30') / 1000 });
+    expect(result.warnings).toEqual([]);
     expect(String(findJournal.mock.calls[0][0].accountId)).toBe(accountIds[1]);
     expect(result.trades).toEqual([expect.objectContaining({ accountId: accountIds[1], ticket: 200, priceClose: 2605 })]);
     expect(result.summary.totalProfit).toBe(5);
@@ -96,6 +99,12 @@ describe('broker trade history account filter', () => {
     });
     expect(result.trades).toEqual([]);
     expect(result.summary.byAccount[0].tradeCount).toBe(0);
+  });
+
+  it('warns when MT5 did not send everything', async () => {
+    pages.mockResolvedValueOnce({ rows: [], complete: false });
+    const result = await service.listTradeHistory(ownerId, accountIds[0], { fromIst: '2026-11-26', toIst: '2026-11-26' });
+    expect(result.warnings).toEqual([expect.stringContaining('some older trades may be missing')]);
   });
 
   it('warns when the selected account is disconnected', async () => {

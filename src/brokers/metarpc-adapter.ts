@@ -47,9 +47,17 @@ export interface MetaRpcAdapter {
     input: { symbol: string; timeframe: number; maxBars: number; fromTime?: number; toTime?: number },
   ): Promise<MetaRpcPriceBar[]>;
   tradeHistory(terminalId: string, input?: { pageSize?: number }): Promise<MetaRpcPositionInfo[]>;
+  tradeHistoryPages(terminalId: string, input?: { since?: number }): Promise<{ rows: MetaRpcPositionInfo[]; complete: boolean }>;
   accountSummary(terminalId: string): Promise<MetaRpcAccountSummary>;
   symbolSpecification(terminalId: string, symbol: string): Promise<MetaRpcSymbolSpec>;
 }
+
+const HISTORY_PAGE = 200;
+const HISTORY_MAX_PAGES = 25;
+/** No new page is asked after this long, so the page of the user does not time out. */
+const HISTORY_BUDGET_MS = 40_000;
+/** A page is by open time, so a trade held for days can close after newer ones. */
+const HISTORY_HELD_S = 7 * 86_400;
 
 abstract class BaseMetaRpcAdapter implements MetaRpcAdapter {
   protected abstract readonly platform: BrokerPlatform;
@@ -230,6 +238,44 @@ abstract class BaseMetaRpcAdapter implements MetaRpcAdapter {
     const pageSize = Math.min(200, Math.max(1, Math.floor(input?.pageSize ?? 50)));
     const result = await this.http.get<unknown>(this.platform, '/PositionsHistory', terminalId, { pageSize });
     return mapPositionRows(result);
+  }
+
+  /**
+   * The closed trades page by page, back to `since` (seconds). `complete` is false when older trades can be missing.
+   * The vendor does not say if pages count from 0 or 1, so a repeated page 1 is passed over and repeated rows are dropped.
+   */
+  async tradeHistoryPages(terminalId: string, input?: { since?: number }): Promise<{ rows: MetaRpcPositionInfo[]; complete: boolean }> {
+    const until = Date.now() + HISTORY_BUDGET_MS;
+    let page = await this.tradeHistory(terminalId, { pageSize: HISTORY_PAGE });
+    const rows = new Map<string, MetaRpcPositionInfo>();
+    const add = () => {
+      const before = rows.size;
+      for (const row of page) rows.set([row.ticket, row.closedAt, row.volume, row.profit].join(':'), row);
+      return rows.size > before;
+    };
+    add();
+    const done = (complete: boolean) => ({ rows: [...rows.values()], complete });
+    // More than was asked for: the page size was not used, so this is everything.
+    if (page.length !== HISTORY_PAGE) return done(true);
+    const reached = () => {
+      const [first, last] = [page[0].closedAt, page[page.length - 1].closedAt];
+      return input?.since !== undefined && first !== undefined && last !== undefined && first > last
+        && page.every((row) => row.closedAt !== undefined && row.closedAt < input.since! - HISTORY_HELD_S);
+    };
+    for (let pageNumber = 1; pageNumber <= HISTORY_MAX_PAGES && Date.now() < until; pageNumber += 1) {
+      if (reached()) return done(true);
+      try {
+        page = mapPositionRows(await this.http.get<unknown>(this.platform, '/PositionsHistory', terminalId, {
+          pageSize: HISTORY_PAGE, itemsPerPage: HISTORY_PAGE, pageNumber,
+        }));
+      } catch {
+        return done(false);
+      }
+      const isNew = add();
+      if (page.length < HISTORY_PAGE) return done(true);
+      if (!isNew && pageNumber > 1) return done(false);
+    }
+    return done(false);
   }
 
   async orderClose(

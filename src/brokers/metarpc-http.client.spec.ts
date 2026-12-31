@@ -51,6 +51,42 @@ describe('MetaRPC connection adapters', () => {
     ]);
   });
 
+  describe('the whole history, page by page', () => {
+    const NEWEST = 1_795_696_200;
+    /** Trades newest first, an hour apart. `firstPage`: what the vendor calls its first page; null = pages are ignored. */
+    const serve = (total: number, firstPage: 0 | 1 | null) => fetchMock.mockImplementation(async (url: URL) => {
+      const asked = url.searchParams.get('pageNumber');
+      const skip = asked === null || firstPage === null ? 0 : (Number(asked) - firstPage) * 200;
+      const historyPositions = Array.from({ length: Math.max(0, Math.min(200, total - skip)) }, (_, i) => ({
+        positionTicket: String(10_000 - skip - i), symbol: 'XAUUSD', orderType: 1, volume: 0.1, openPrice: 2600, profit: 1, closeTime: { seconds: String(NEWEST - (skip + i) * 3600) },
+      }));
+      return { ok: true, json: async () => ({ data: { historyPositions } }) };
+    });
+    const read = async (since?: number) => {
+      const { rows, complete } = await new MT5Adapter(client).tradeHistoryPages('terminal-guid', { since });
+      return { trades: rows.length, tickets: new Set(rows.map((row) => row.ticket)).size, complete, calls: fetchMock.mock.calls.length };
+    };
+
+    it.each([
+      [30, 0, 30, true, 1], [450, 0, 450, true, 3], [450, 1, 450, true, 4], [400, 0, 400, true, 3], [450, null, 200, false, 3],
+    ] as const)('%i trades, first page %s: %i read, complete %s, %i calls', async (total, firstPage, trades, complete, calls) => {
+      serve(total, firstPage);
+      expect(await read()).toEqual({ trades, tickets: trades, complete, calls });
+    });
+
+    it('stops once a page is well before the asked dates', async () => {
+      serve(4000, 0);
+      expect(await read(NEWEST - 86_400)).toMatchObject({ trades: 400, complete: true, calls: 2 });
+    });
+
+    it('keeps what it has when a later page fails', async () => {
+      serve(450, 0);
+      const answer = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: URL) => (url.searchParams.get('pageNumber') ? { ok: true, json: async () => ({ data: {} }) } : answer(url)));
+      expect(await read()).toMatchObject({ trades: 200, complete: false });
+    });
+  });
+
   it('reports an unrecognized history response instead of returning an empty history', async () => {
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ data: { unexpected: [] } }) });
     await expect(new MT5Adapter(client).tradeHistory('terminal-guid')).rejects.toThrow('does not contain a positions list');

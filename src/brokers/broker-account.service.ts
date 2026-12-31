@@ -518,10 +518,14 @@ export class BrokerAccountService {
       connectedAccounts += 1;
       if (!currency && account.currency) currency = account.currency;
       try {
-        const rows = await this.connections.tradeHistory(account.platform, account.terminalId, { pageSize });
+        // A date range needs every trade in it; without one, only the newest `pageSize` are asked for.
+        const ranged = Boolean(closedSince || closedBefore);
+        const { rows, complete } = ranged
+          ? await this.connections.tradeHistoryPages(account.platform, account.terminalId, closedSince ? { since: closedSince.getTime() / 1000 } : {})
+          : { rows: await this.connections.tradeHistory(account.platform, account.terminalId, { pageSize }), complete: true };
         const label = `${account.displayName || account.brokerName} (${account.accountLogin})`;
-        if (rows.length >= Math.min(200, Math.max(1, Math.floor(pageSize)))) {
-          warnings.push(`MT5 history for ${label} reached the request limit; older trades may be missing.`);
+        if (!complete || (!ranged && rows.length >= Math.min(200, Math.max(1, Math.floor(pageSize))))) {
+          warnings.push(`MT5 did not send the whole history of ${label}; some older trades may be missing. The account is connected.`);
         }
         if ((closedSince || closedBefore) && rows.some((row) => !row.closedAt)) {
           warnings.push(`Some MT5 trades for ${label} have no close time and cannot be included in the date filter.`);

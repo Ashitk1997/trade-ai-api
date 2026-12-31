@@ -135,6 +135,14 @@ export class MetaRpcConnectionService {
     return this.adapter(platform).tradeHistory(terminalId, input);
   }
 
+  tradeHistoryPages(
+    platform: BrokerPlatform,
+    terminalId: string,
+    input?: { since?: number },
+  ): Promise<{ rows: MetaRpcPositionInfo[]; complete: boolean }> {
+    return this.adapter(platform).tradeHistoryPages(terminalId, input);
+  }
+
   symbolSpecification(platform: BrokerPlatform, terminalId: string, symbol: string): Promise<MetaRpcSymbolSpec> {
     return this.adapter(platform).symbolSpecification(terminalId, symbol);
   }
