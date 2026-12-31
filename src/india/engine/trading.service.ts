@@ -132,7 +132,7 @@ export class TradingService {
         strategies: tradingStrategies().filter(({ id }) => shown(id)).map((
           { id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, reverses, entryUntil, feature, noSlBuffer, partExits, configurable, fvgEntries, flips, fixedTarget },
         ) => ({
-          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, sellsByLots: Boolean(partExits) && !flips, configurable, fvgEntries, fixedTarget,
+          id, name, summary, side, timeframes, evenLots, defaultSlBuffer, expiryDayOnly, sellsByLots: Boolean(partExits) && !flips, noTrail: Boolean(partExits), configurable, fvgEntries, fixedTarget,
           reverses: Boolean(reverses), entryUntil: entryUntil ? [...entryUntil] : undefined, noSlBuffer: Boolean(noSlBuffer), feature,
           /** Auto trade only: not in India alerts (India Fusion AI has its own alerts). */
           tradeOnly: !STRATEGIES.some((one) => one.id === id),
@@ -181,8 +181,16 @@ export class TradingService {
   async update(ownerId: string, id: string, input: UpdateDeploymentDto, staff = false) {
     const row = await this.findDeployment(ownerId, id);
     const options = optionsOf(input);
-    const problem = input.lots === undefined && input.entryUntil === undefined && !Object.keys(options).length ? null
-      : settingsProblem(row.strategyId, row.timeframe, input.lots ?? row.lots, { entryUntil: input.entryUntil, ...(Object.keys(options).length ? { ...optionsOf(row), ...options } : {}) });
+    const trailOn = typeof input.trailDistanceR === 'number';
+    const trail = input.trailDistanceR === undefined ? {} : {
+      trailStartR: trailOn ? input.trailStartR : undefined,
+      trailDistanceR: input.trailDistanceR ?? undefined,
+      trailRemoveTarget: trailOn && Boolean(input.trailRemoveTarget),
+    };
+    const problem = input.lots === undefined && input.entryUntil === undefined && !trailOn && !Object.keys(options).length ? null
+      : settingsProblem(row.strategyId, row.timeframe, input.lots ?? row.lots, {
+        entryUntil: input.entryUntil, ...trail, ...(Object.keys(options).length ? { ...optionsOf(row), ...options } : {}),
+      });
     if (problem) throw new BadRequestException(problem);
     if (input.enabled) {
       await this.rules?.assertStrategy(ownerId, 'INDIA', row.strategyId);
@@ -204,7 +212,7 @@ export class TradingService {
     if (input.lots !== undefined) row.lots = input.lots;
     if (input.slBufferPoints !== undefined && !findStrategy(row.strategyId)?.noSlBuffer) row.slBufferPoints = input.slBufferPoints;
     if (input.entryUntil !== undefined) row.entryUntil = input.entryUntil;
-    row.set(options);
+    row.set({ ...options, ...trail });
     await row.save();
     if (input.enabled === false) await this.cancelWaiting({ ownerId, deploymentId: id });
     return row;

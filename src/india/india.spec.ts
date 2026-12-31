@@ -1435,6 +1435,26 @@ describe('India paper trading', () => {
     })).status).toBe(400);
   });
 
+  it('changes the trailing stop of an added strategy and turns it off', async () => {
+    const id = String((await deployments.findOne().lean())!._id);
+    const patch = (body: Record<string, unknown>) => call('PATCH', `/india/deployments/${id}`, body);
+    const on = { trailStartR: 0, trailDistanceR: 0.5, trailRemoveTarget: true };
+    expect((await patch(on)).body).toMatchObject(on);
+    await patch({ lots: 2 }); // another setting leaves it as it is
+    expect(await deployments.findById(id).lean()).toMatchObject({ lots: 2, ...on });
+    expect((await patch({ trailStartR: 1, trailDistanceR: 1 })).body).toMatchObject({ trailStartR: 1, trailDistanceR: 1, trailRemoveTarget: false });
+    for (const wrong of [{ trailStartR: 1 }, { trailDistanceR: 1 }, { trailRemoveTarget: true }, { trailStartR: 1, trailDistanceR: 0 }]) {
+      expect((await patch(wrong)).status).toBe(400);
+    }
+    expect((await patch({ trailDistanceR: null })).status).toBe(200);
+    const off = await deployments.findById(id).lean();
+    expect(off).toMatchObject({ trailRemoveTarget: false });
+    expect(off).not.toHaveProperty('trailStartR');
+    expect(off).not.toHaveProperty('trailDistanceR');
+    await deployments.updateOne({ _id: id }, { $set: { strategyId: 'ICHIMOKU_CLOUD' } });
+    expect((await patch({ trailStartR: 1, trailDistanceR: 1 })).body.message).toMatch(/trailing stop off/);
+  });
+
   it.each([[1, undefined, 65], [2, 65, 130], [3, 65, 195]])('SL trail with %i lots: TP1 is halfway, whole lots are sold there and the stop goes to the entry', async (lots, sold, quantity) => {
     const id = String((await deployments.findOne().lean())!._id);
     expect((await call('PATCH', `/india/deployments/${id}`, { lots, slTrail: true })).body).toMatchObject({ slTrail: true });

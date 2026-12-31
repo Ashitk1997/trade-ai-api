@@ -77,6 +77,12 @@ export class UpdateDeploymentDto extends StrategyOptionsDto {
   @IsOptional() @IsBoolean() confirmLive?: boolean;
   @IsOptional() @IsInt() @Min(1) @Max(1000) lots?: number;
   @IsOptional() @IsNumber() @Min(0) @Max(1000) slBufferPoints?: number;
+  /** Trailing stop, as in CreateDeploymentDto. A `trailDistanceR` of null turns it off; left out, it stays as it is. */
+  @ValidateIf((dto: UpdateDeploymentDto) => typeof dto.trailDistanceR === 'number')
+  @IsNumber({}, { message: 'Enter when the trailing stop starts, in R.' }) @Min(0) @Max(20) trailStartR?: number;
+  @ValidateIf((dto: UpdateDeploymentDto) => dto.trailDistanceR !== null && (dto.trailDistanceR !== undefined || dto.trailStartR !== undefined || dto.trailRemoveTarget !== undefined))
+  @IsNumber({}, { message: 'Enter how far the trailing stop stays behind, in R.' }) @Min(0.1) @Max(20) trailDistanceR?: number | null;
+  @IsOptional() @IsBoolean() trailRemoveTarget?: boolean;
   @IsOptional() @Matches(/^\d{2}:\d{2}$/) entryUntil?: string;
 }
 
