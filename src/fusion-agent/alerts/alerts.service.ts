@@ -13,6 +13,7 @@ import { SettingsService } from '../settings/settings.service';
 import { defaultSymbols } from '../common/config.helpers';
 import { shouldSkipSymbolAlerts } from '../common/market-hours';
 import { tfMs } from '../market-data/journal-candles.util';
+import { AlertFilter, alertFilterQuery } from './alert-result.util';
 import { AlertOutcomeService } from './alert-outcome.service';
 import { PushNotificationService } from '../../notifications/push-notification.service';
 import { FusionDirectionService } from '../direction/fusion-direction.service';
@@ -107,7 +108,7 @@ export class AlertsService implements OnModuleInit {
     return n;
   }
 
-  async list(ownerId: string, limit = 50, symbol?: string) {
+  async list(ownerId: string, limit = 50, symbol?: string, filter: AlertFilter = {}) {
     // Not awaited: for fresh alerts it can load candle history from the broker, which took longer than the page waits.
     // The page reads the list again every 30 seconds.
     void this.outcomes.refreshTradeOutcomes(Math.min(limit, 50)).catch((e) =>
@@ -116,7 +117,7 @@ export class AlertsService implements OnModuleInit {
     // Alerts of switched-off symbols stay stored and show again when the symbol is turned back on.
     const { visible } = await this.settings.symbolView(ownerId);
     const stored = symbol ? [symbol.toUpperCase()] : ((await this.alertModel.distinct('symbol', { ownerId })) as string[]);
-    const match = { ownerId, symbol: { $in: stored.filter(visible) } };
+    const match = { ownerId, symbol: { $in: stored.filter(visible) }, ...alertFilterQuery(filter) };
 
     return this.alertModel.find(match).sort({ createdAt: -1 }).limit(limit).lean();
   }

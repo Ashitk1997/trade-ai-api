@@ -1789,6 +1789,18 @@ export class BrokerAccountService {
     }
   }
 
+  /** Profit of each closed trade in the account's MT5 history, by ticket. Empty when the account is not connected. */
+  async closedTradeProfits(ownerId: string, accountId: string): Promise<Map<number, number>> {
+    const account = await this.findOwned(ownerId, accountId);
+    if (account.platform !== 'MT5' || account.connectionStatus !== 'CONNECTED' || !account.terminalId) return new Map();
+    const rows = await this.connections.tradeHistory(account.platform, account.terminalId, { pageSize: 200 });
+    const profits = new Map<number, number>();
+    for (const row of rows) {
+      if ((row.closedAt ?? 0) > 0 && row.profit !== undefined) profits.set(row.ticket, roundBrokerUsd((profits.get(row.ticket) ?? 0) + row.profit));
+    }
+    return profits;
+  }
+
   async findClosedHistoryTicket(
     ownerId: string,
     accountId: string,

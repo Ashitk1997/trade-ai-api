@@ -45,6 +45,10 @@ export class StoredPosition {
   @Prop()
   profit?: number;
 
+  /** Profit in the account's MT5 history after the close; `profit` is the last value seen while it was open. */
+  @Prop()
+  settledProfit?: number;
+
   @Prop()
   swap?: number;
 

@@ -9,6 +9,10 @@ import {
   JOURNAL_STUDY_TIMEFRAMES,
   tfMs,
 } from './journal-candles.util';
+import { fromBrokerTime, toBrokerTime } from './broker-clock.util';
+
+/** Stored candles are on the broker clock; everything that is compared with a call gets real UTC times. */
+const withUtcTime = <T extends { time: Date }>(rows: T[]): T[] => rows.map((row) => ({ ...row, time: fromBrokerTime(row.time) }));
 
 @Injectable()
 export class MarketDataService {
@@ -56,19 +60,34 @@ export class MarketDataService {
     return rows.reverse();
   }
 
-  /** Candles at or before the call time (for journal study). */
+  /** Candles at or before the call time (for journal study). Times come back in UTC. */
   async getCandlesAroundCall(symbol: string, timeframe: string, callAt: Date, limit = 80) {
     const rows = await this.candleModel
       .find({
         symbol: symbol.toUpperCase(),
         timeframe,
         provider: 'mrpc',
-        time: { $lte: callAt },
+        time: { $lte: toBrokerTime(callAt) },
       })
       .sort({ time: -1 })
       .limit(limit)
       .lean();
-    return rows.reverse();
+    return withUtcTime(rows.reverse());
+  }
+
+  /** Bars of a period, oldest first, times in UTC. */
+  async barsBetween(symbol: string, timeframe: string, from: Date, to: Date) {
+    const rows = await this.candleModel
+      .find({
+        symbol: symbol.toUpperCase(),
+        timeframe,
+        provider: 'mrpc',
+        time: { $gte: toBrokerTime(from), $lte: toBrokerTime(to) },
+      })
+      .select('time high low')
+      .sort({ time: 1 })
+      .lean();
+    return withUtcTime(rows);
   }
 
   private lookbackMs(timeframe: string, bars: number): number {
@@ -84,18 +103,19 @@ export class MarketDataService {
         symbol: symbol.toUpperCase(),
         timeframe,
         provider: 'mrpc',
-        time: { $gte: new Date(callAt.getTime() - padBefore), $lte: new Date(callAt.getTime() + padAfter) },
+        time: { $gte: toBrokerTime(new Date(callAt.getTime() - padBefore)), $lte: toBrokerTime(new Date(callAt.getTime() + padAfter)) },
       })
       .sort({ time: 1 })
       .limit(limit)
       .lean();
-    return rows;
+    return withUtcTime(rows);
   }
 
   private async syncRangeForCall(symbol: string, timeframe: string, callAt: Date) {
     const lookbackDays = 60;
     const from = new Date(callAt.getTime() - lookbackDays * 86400000).toISOString();
-    const to = new Date(callAt.getTime() + tfMs(timeframe, 4)).toISOString();
+    // The broker reads the end on its own clock.
+    const to = toBrokerTime(new Date(callAt.getTime() + tfMs(timeframe, 4))).toISOString();
     try {
       await this.syncHistory({
         symbol: symbol.toUpperCase(),
@@ -130,27 +150,27 @@ export class MarketDataService {
         symbol: symbolU,
         timeframe,
         provider: 'mrpc',
-        time: { $gt: callAt, $lte: new Date(callAt.getTime() + padAfter) },
+        time: { $gt: toBrokerTime(callAt), $lte: toBrokerTime(new Date(callAt.getTime() + padAfter)) },
       })
       .sort({ time: 1 })
       .limit(maxBars)
       .lean();
-    if (rows.length >= 5) return rows;
+    if (rows.length >= 5) return withUtcTime(rows);
     try {
       await this.syncRangeForCall(symbolU, timeframe, callAt);
     } catch {
       /* ignore */
     }
-    return this.candleModel
+    return withUtcTime(await this.candleModel
       .find({
         symbol: symbolU,
         timeframe,
         provider: 'mrpc',
-        time: { $gt: callAt, $lte: new Date(callAt.getTime() + padAfter) },
+        time: { $gt: toBrokerTime(callAt), $lte: toBrokerTime(new Date(callAt.getTime() + padAfter)) },
       })
       .sort({ time: 1 })
       .limit(maxBars)
-      .lean();
+      .lean());
   }
 
   /** Last N bars ending at/near call time (not “latest market” unless call is recent). */

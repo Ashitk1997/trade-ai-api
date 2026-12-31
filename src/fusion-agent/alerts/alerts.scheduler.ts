@@ -3,6 +3,7 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AlertsService } from './alerts.service';
 import { AlertOutcomeService } from './alert-outcome.service';
+import { AlertPerformanceService } from './alert-performance.service';
 import { DailyReportService } from './daily-report.service';
 import { fusionAgentIntervalMs, FusionAgentIntervalJob } from '../fusion-agent-scheduler.util';
 
@@ -15,6 +16,7 @@ export class FusionAgentAlertsScheduler extends FusionAgentIntervalJob implement
     private readonly alerts: AlertsService,
     private readonly outcomes: AlertOutcomeService,
     private readonly dailyReport: DailyReportService,
+    private readonly performance: AlertPerformanceService,
     config: ConfigService,
   ) {
     super(config);
@@ -43,6 +45,7 @@ export class FusionAgentAlertsScheduler extends FusionAgentIntervalJob implement
     const outcomeMs = fusionAgentIntervalMs(this.config, 'FUSION_AGENT_OUTCOME_MS', 60_000);
     setInterval(() => {
       void this.outcomes.checkOpenAlerts().catch((e) => this.logger.error((e as Error).message));
+      void this.performance.refreshResults().catch((e) => this.logger.error((e as Error).message));
     }, outcomeMs).unref();
     if (this.config.get('FUSION_AGENT_DAILY_REPORT') !== 'false') {
       setInterval(() => {

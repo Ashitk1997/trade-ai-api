@@ -14,6 +14,8 @@ import { FusionAgentAlertsScheduler } from './alerts.scheduler';
 import { FusionAgentMarketDataModule } from '../market-data/market-data.module';
 import { FusionAgentStrategiesModule } from '../strategies/strategies.module';
 import { AlertOutcomeService } from './alert-outcome.service';
+import { AlertPerformanceService } from './alert-performance.service';
+import { StoredPosition, StoredPositionSchema } from '../../positions/schemas/position.schema';
 import { DailyReportService } from './daily-report.service';
 import { DailyReportRun, DailyReportRunSchema } from './schemas/daily-report-run.schema';
 import { TelegramGroupSignalsModule } from '../../telegram-group-signals/telegram-group-signals.module';
@@ -29,6 +31,7 @@ import { AlertSettingsDoc, AlertSettingsSchema } from '../settings/schemas/alert
     MongooseModule.forFeature([
       { name: AlertEvent.name, schema: AlertEventSchema },
       { name: DailyReportRun.name, schema: DailyReportRunSchema },
+      { name: StoredPosition.name, schema: StoredPositionSchema },
       { name: AlertSettingsDoc.name, schema: AlertSettingsSchema },
     ]),
     FusionAgentSentimentModule,
@@ -43,6 +46,7 @@ import { AlertSettingsDoc, AlertSettingsSchema } from '../settings/schemas/alert
     TelegramService,
     FusionAgentAlertsScheduler,
     AlertOutcomeService,
+    AlertPerformanceService,
     DailyReportService,
     FusionAlertMt5Service,
   ],

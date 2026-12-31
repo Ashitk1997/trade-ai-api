@@ -2,6 +2,16 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument } from 'mongoose';
 import { TelegramSignalTradeExecution } from '../../../telegram-group-signals/schemas/telegram-ingested-signal.schema';
 
+/** Highest target reached before the SL, with the profit of closing there: 0.01 lot, usual spread taken off. */
+export type AlertResult = {
+  status: 'LIVE' | 'TP1' | 'TP2' | 'TP3' | 'SL' | 'NO_DATA';
+  /** Still running: a higher target can follow. */
+  open: boolean;
+  points?: number;
+  usd?: number;
+  endedAt?: Date;
+};
+
 @Schema({ collection: 'fusion_agent_alerts', timestamps: true })
 export class AlertEvent {
   @Prop({ required: true, index: true }) ownerId: string;
@@ -77,6 +87,9 @@ export class AlertEvent {
     summaryEn?: string;
     computedAt?: Date;
   };
+  @Prop({ type: Object })
+  result?: AlertResult;
+
   createdAt?: Date;
   updatedAt?: Date;
 }

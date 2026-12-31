@@ -3,6 +3,8 @@ import { Observable, interval, map, mergeMap, startWith } from 'rxjs';
 import { AuthGuard, AuthenticatedRequest } from '../../auth/auth.guard';
 import { AlertsService } from './alerts.service';
 import { AlertOutcomeService } from './alert-outcome.service';
+import { AlertPerformanceService } from './alert-performance.service';
+import { parseAlertFilter } from './alert-result.util';
 import { RequiresFeature } from '../../billing/plan-feature.guard';
 
 @Controller('fusion-agent/alerts')
@@ -11,6 +13,7 @@ export class FusionAgentAlertsController {
   constructor(
     private readonly alerts: AlertsService,
     private readonly outcomes: AlertOutcomeService,
+    private readonly results: AlertPerformanceService,
   ) {}
 
   @Post('refresh-outcomes')
@@ -19,8 +22,27 @@ export class FusionAgentAlertsController {
   }
 
   @Get()
-  list(@Req() request: AuthenticatedRequest, @Query('limit') limit?: string, @Query('symbol') symbol?: string) {
-    return this.alerts.list(request.user.id, limit ? Number(limit) : 50, symbol);
+  list(
+    @Req() request: AuthenticatedRequest,
+    @Query('limit') limit?: string,
+    @Query('symbol') symbol?: string,
+    @Query('days') days?: string,
+    @Query('timeframe') timeframe?: string,
+    @Query('side') side?: string,
+  ) {
+    const rows = Math.min(500, Math.max(1, Math.floor(Number(limit)) || 50));
+    return this.alerts.list(request.user.id, rows, symbol, parseAlertFilter({ days, timeframe, side }));
+  }
+
+  /** P&L and win rate: real MT5 trades and the alerts themselves. */
+  @Get('performance')
+  performance(
+    @Req() request: AuthenticatedRequest,
+    @Query('days') days?: string,
+    @Query('timeframe') timeframe?: string,
+    @Query('side') side?: string,
+  ) {
+    return this.results.performance(request.user.id, parseAlertFilter({ days, timeframe, side }));
   }
 
   @RequiresFeature('fusion_agent')
