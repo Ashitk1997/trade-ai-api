@@ -1,3 +1,4 @@
+import { usdInrRate } from '../usd-inr/usd-inr';
 import { enforceReentryStop, planReentryStop, reentryStopProblem, type EnforcedStop, type ReentryStop } from '../brokers/reentry-stop.util';
 import {
   BadRequestException,
@@ -1050,7 +1051,7 @@ export class AutoTradeService {
     const summary = summarizeTelegramDay(trades, targetDay);
     const strategyLabel = [...strategies].map((id) => id.replaceAll('_', ' ')).join(' + ');
     const lots = telegramReportLots();
-    const usdInr = Number(process.env.TELEGRAM_REPORT_USD_INR ?? 84) || 84;
+    const usdInr = await usdInrRate();
     const svg = buildTelegramDailyReportSvg({
       dayKey: targetDay,
       symbol,
@@ -1108,7 +1109,7 @@ export class AutoTradeService {
       const summary = summarizeTelegramDay(trades, reportDay);
       const strategyLabel = [...strategies].map((id) => id.replaceAll('_', ' ')).join(' + ');
       const lots = telegramReportLots();
-      const usdInr = Number(process.env.TELEGRAM_REPORT_USD_INR ?? 84) || 84;
+      const usdInr = await usdInrRate();
       const svg = buildTelegramDailyReportSvg({
         dayKey: reportDay,
         symbol,

@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { jest } from '@jest/globals';
 import { validateSync } from 'class-validator';
 import type { PriceBar } from '../strategies/strategy.types';
 import { runCandlestickStrategyBacktest } from './candlestick-backtest.engine';
@@ -34,6 +35,10 @@ function serviceOf(all: PriceBar[]) {
 
 describe('candlestick backtest dates and realistic result', () => {
   const all = candles(1_400);
+  beforeAll(() => {
+    jest.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => ({ chart: { result: [{ meta: { regularMarketPrice: 93.58 } }] } }) } as Response);
+  });
+  afterAll(() => { jest.restoreAllMocks(); });
   const run = (service: CandlestickStrategiesService, dates: object) =>
     service.runBacktest('owner', 'BULLISH_ENGULFING', { symbol: 'XAUUSD', timeframe: '1H', lots: 0.01, ...dates } as CandlestickBacktestDto);
 
@@ -47,7 +52,7 @@ describe('candlestick backtest dates and realistic result', () => {
     expect(part.trades.length).toBeLessThan(whole.trades.length);
     expect(part.trades.every((trade) => trade.entryTime >= from && trade.entryTime <= to)).toBe(true);
     expect(asked[0].fromTime).toBeLessThan(from);
-    expect(part).toMatchObject({ fromDate: '2026-10-20', toDate: '2026-11-05' });
+    expect(part).toMatchObject({ fromDate: '2026-10-20', toDate: '2026-11-05', usdInr: 93.58 });
     expect(part.dataWarning).toBeUndefined();
     expect(part.report.totalTrades).toBeLessThanOrEqual(part.trades.length);
   });

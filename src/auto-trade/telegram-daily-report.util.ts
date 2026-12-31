@@ -360,7 +360,8 @@ function formatPnlUsd(usd: number): string {
   return `${sign}$${Math.abs(usd).toFixed(2)}`;
 }
 
-function formatPnlInr(usd: number, usdInr: number): string {
+function formatPnlInr(usd: number, usdInr: number | undefined): string {
+  if (usdInr === undefined) return '—';
   const inr = usd * usdInr;
   const sign = inr < 0 ? '-' : '';
   const body = Math.abs(inr).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -391,7 +392,7 @@ function sheetRowsForTrades(
   trades: TelegramAlertRecord[],
   symbol: string,
   lots: number,
-  usdInr: number,
+  usdInr: number | undefined,
 ): SheetRow[] {
   const sorted = [...trades].sort((a, b) => a.openedAt - b.openedAt);
   const rows: SheetRow[] = [];
@@ -492,10 +493,11 @@ export function buildTelegramDailyReportSvg(input: {
   summary: TelegramDailySummary;
   trades: TelegramAlertRecord[];
   lots?: number;
+  /** Missing: no rate is known, and the INR column shows a dash. */
   usdInr?: number;
 }): string {
   const lots = input.lots ?? telegramReportLots();
-  const usdInr = input.usdInr ?? 84;
+  const { usdInr } = input;
   const width = 1760;
   const margin = 20;
   const tableWidth = width - margin * 2;

@@ -261,7 +261,8 @@ export class TradeJournalService {
     return { from, to, ...strategyResults(rows, (id) => getStrategyDefinition(id)?.name) };
   }
 
-  async report(ownerId: string, period: 'day' | 'week', usdInr: number) {
+  async report(ownerId: string, period: 'day' | 'week', usdInr: number | undefined) {
+    const inrOf = (usd: number) => inrAt(usd, usdInr);
     const from = istPeriodStart(period);
     const rows = await this.journals
       .find({
@@ -307,7 +308,7 @@ export class TradeJournalService {
         ...row,
         pips: round2(row.pips),
         usd: round2(row.usd),
-        inr: round2(row.usd * usdInr),
+        inr: inrOf(row.usd),
       }))
       .sort((a, b) => b.trades - a.trades || b.usd - a.usd);
     return {
@@ -323,20 +324,20 @@ export class TradeJournalService {
         losses: trades.filter((row) => row.usd <= 0).length,
         pips: round2(totalPips),
         usd: round2(totalUsd),
-        inr: round2(totalUsd * usdInr),
+        inr: inrOf(totalUsd),
         /** Over the trades that have a HIGH; missed = HIGH − what they made. */
         high: withHigh.length ? {
           trades: withHigh.length,
           pips: round2(withHigh.reduce((sum, row) => sum + row.highPips!, 0)),
           usd: round2(highUsd),
-          inr: round2(highUsd * usdInr),
+          inr: inrOf(highUsd),
           missedUsd: round2(highUsd - withHigh.reduce((sum, row) => sum + row.usd, 0)),
         } : undefined,
       },
     };
   }
 
-  private toRow(row: TradeJournalDocument, usdInr: number) {
+  private toRow(row: TradeJournalDocument, usdInr: number | undefined) {
     const usd = row.usd ?? 0;
     return {
       ticket: row.ticket,
@@ -356,16 +357,21 @@ export class TradeJournalService {
       points: round2(row.points ?? 0),
       pips: round2(row.pips ?? 0),
       usd: round2(usd),
-      inr: round2(usd * usdInr),
+      inr: inrAt(usd, usdInr),
       highPrice: row.highPrice,
       highPoints: row.highPoints === undefined ? undefined : round2(row.highPoints),
       highPips: row.highPips === undefined ? undefined : round2(row.highPips),
       highUsd: row.highUsd === undefined ? undefined : round2(row.highUsd),
-      highInr: row.highUsd === undefined ? undefined : round2(row.highUsd * usdInr),
+      highInr: row.highUsd === undefined ? undefined : inrAt(row.highUsd, usdInr),
       openedAt: row.openedAt,
       closedAt: row.closedAt,
     };
   }
+}
+
+/** Undefined when no rate is known. */
+function inrAt(usd: number, usdInr: number | undefined): number | undefined {
+  return usdInr === undefined ? undefined : round2(usd * usdInr);
 }
 
 function round2(value: number): number {

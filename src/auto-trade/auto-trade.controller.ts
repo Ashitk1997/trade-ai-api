@@ -6,6 +6,7 @@ import { AuthGuard, AuthenticatedRequest } from '../auth/auth.guard';
 import { AutoTradeService } from './auto-trade.service';
 import { UpdateAutoTradeDto } from './dto/update-auto-trade.dto';
 import { TradeJournalService } from './trade-journal.service';
+import { usdInrRate } from '../usd-inr/usd-inr';
 import { StrategyId } from '../strategies/strategy.types';
 import { readPeriod } from '../strategy-performance/performance-period';
 import { RequiresFeature } from '../billing/plan-feature.guard';
@@ -57,14 +58,10 @@ export class AutoTradeController {
 
   @RequiresFeature('reports')
   @Get('reports')
-  reports(
-    @Req() request: AuthenticatedRequest,
-    @Query('period') period?: string,
-    @Query('usdInr') usdInr?: string,
-  ) {
+  async reports(@Req() request: AuthenticatedRequest, @Query('period') period?: string) {
     const range = period === 'week' ? 'week' : 'day';
-    const rate = Number(usdInr);
-    return this.journal.report(request.user.id, range, Number.isFinite(rate) && rate > 0 ? rate : 84);
+    // Older apps send a fixed `usdInr`; the live rate is used for all.
+    return this.journal.report(request.user.id, range, await usdInrRate());
   }
 
   @RequiresFeature('auto_trade', { onlyWhenEnabling: true })

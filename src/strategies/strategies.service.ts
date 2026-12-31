@@ -1,5 +1,6 @@
 import { backtestTimeframeLabel, formatIst } from './backtest-report';
 import { type CandleSeries, isGold } from './realistic-exit';
+import { usdInrRate } from '../usd-inr/usd-inr';
 import { usesSharedExit } from './shared-exit';
 import {
   BadRequestException,
@@ -375,6 +376,7 @@ export class StrategiesService {
     const firstBar = bars[0] && (bars[0].timeUtc || bars[0].time);
     if (firstBar && firstBar > fromSec + 3 * 86_400) lateFrames.set(frame, firstBar);
     const late = [...lateFrames].sort((a, b) => b[1] - a[1])[0];
+    const usdInr = await usdInrRate();
     return buildBacktestReport({
       finer, brokerSpread,
       ...(late ? { dataWarning: `${backtestTimeframeLabel(late[0])} candles start only on ${formatIst(late[1])} IST. Trades before that are missing or not complete in this result.` } : {}),
@@ -396,8 +398,9 @@ export class StrategiesService {
       fromSec,
       toSec,
       lots: input.lots ?? 0.01,
-      usdInr: 1,
-      rateSource: 'manual',
+      // 1 = no rate known: the pages then show no INR.
+      usdInr: usdInr ?? 1,
+      rateSource: usdInr ? 'live' : 'manual',
       spread: input.spread ?? 0,
       slippage: input.slippage ?? 0,
       exitMode: input.exitMode,

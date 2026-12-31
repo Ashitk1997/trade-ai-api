@@ -18,6 +18,7 @@ import { type CandleSeries, isGold, REALISTIC_GOLD_SPREAD } from '../strategies/
 import { istCalendarDate } from '../strategies/strategy-ist-calendar.util';
 import { runCandlestickStrategyBacktest, summarizeBacktest } from './candlestick-backtest.engine';
 import { candlestickRealistic } from './candlestick-realistic';
+import { usdInrRate } from '../usd-inr/usd-inr';
 import {
   CANDLESTICK_STRATEGY_CATALOG,
   candlestickStrategyMeta,
@@ -232,6 +233,7 @@ export class CandlestickStrategiesService {
         realisticNote: `Same entries as the backtest, followed on smaller candles where there are any; ${spread > 0 || cost > 0 ? `a spread of ${Number((spread || cost).toFixed(5))} is paid on every trade` : 'no spread is known for this symbol'}. For days without M1 candles it is a rougher estimate.`,
       }),
       symbol,
+      usdInr: await usdInrRate(),
       barsUsed: bars.length,
       fromDate: input.fromDate ?? day(first),
       toDate: input.toDate ?? day(toUtc(bars[bars.length - 1].time)),
